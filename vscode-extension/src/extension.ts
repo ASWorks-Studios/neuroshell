@@ -1,13 +1,12 @@
 // Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-// Proprietary and Confidential - see LICENSE.txt
+// SPDX-License-Identifier: Apache-2.0
 /**
- * NeuroShell Enterprise VS Code Integration Extension v5.5.7
+ * NeuroShell VS Code Integration Extension v5.18.0
  * Features:
- * - 1-Click Automatic Binary Downloader & Profile Setup (Windows, macOS, Linux)
- * - Native Terminal Profile Provider & Default Terminal Injection
+ * - Verified SHA-256 Binary Downloader & Opt-In Profile Setup (Windows, macOS, Linux)
+ * - Native Terminal Profile Provider
  * - Direct TypeScript IPC JSON-RPC 2.0 Client (Named Pipes & Unix Sockets)
- * - CodeLens & Editor Context Menu Actions (Ask AI, Explain Selection, Fix Error)
- * - Status Bar Model Indicator with Interactive Switcher
+ * - Editor & Terminal Context Menu Actions (Ask AI, Explain Selection, Fix Error)
  */
 
 import * as vscode from 'vscode';
@@ -17,8 +16,10 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as cp from 'child_process';
 import * as https from 'https';
+import * as crypto from 'crypto';
+import { pipeline } from 'stream/promises';
 
-const REPO = 'abneeshsingh21/neuroshell';
+const REPO = 'ASWorks-Studios/neuroshell';
 const GITHUB_DOWNLOAD_BASE = `https://github.com/${REPO}/releases/latest/download`;
 
 // ═══════════════════════════════════════════════════════════
@@ -111,27 +112,21 @@ function getTargetInstallPath(context?: vscode.ExtensionContext): string {
 
 function findNeuroShellExecutable(context?: vscode.ExtensionContext): string | null {
     const config = vscode.workspace.getConfiguration('neuroshell');
-    const customPath = config.get<string>('executablePath');
-    if (customPath && fs.existsSync(customPath)) {
+    // Security: NEVER honor workspace-scoped executablePath (.vscode/settings.json)
+    // and NEVER execute binaries from <workspace>/dist/ — prevents untrusted-repo RCE.
+    const inspected = config.inspect<string>('executablePath');
+    const customPath = inspected?.globalValue;
+    if (customPath && path.isAbsolute(customPath) && fs.existsSync(customPath)) {
         return customPath;
     }
 
     const isWindows = process.platform === 'win32';
-    const workspaceFolders = vscode.workspace.workspaceFolders || [];
 
-    // 1. Workspace dist folder (development mode)
-    for (const folder of workspaceFolders) {
-        const localExe = isWindows
-            ? path.join(folder.uri.fsPath, 'dist', 'NeuroShell.exe')
-            : path.join(folder.uri.fsPath, 'dist', 'neuroshell');
-        if (fs.existsSync(localExe)) return localExe;
-    }
-
-    // 2. Standard user installation path
+    // 1. Standard user installation path
     const userTarget = getTargetInstallPath(context);
     if (fs.existsSync(userTarget)) return userTarget;
 
-    // 3. Extension global storage path
+    // 2. Extension global storage path
     if (context) {
         const storageExe = isWindows
             ? path.join(context.globalStorageUri.fsPath, 'bin', 'NeuroShell.exe')
@@ -139,12 +134,11 @@ function findNeuroShellExecutable(context?: vscode.ExtensionContext): string | n
         if (fs.existsSync(storageExe)) return storageExe;
     }
 
-    // 4. System-wide standard paths
+    // 3. System-wide standard paths
     if (isWindows) {
         const searchPaths = [
             path.join(process.env.ProgramFiles || '', 'NeuroShell', 'NeuroShell.exe'),
             'C:\\Program Files\\NeuroShell\\NeuroShell.exe',
-            path.join(os.homedir(), 'Desktop', 'LLM model train', 'neuroshell', 'dist', 'NeuroShell.exe'),
         ];
         for (const p of searchPaths) {
             if (fs.existsSync(p)) return p;
@@ -161,11 +155,13 @@ function findNeuroShellExecutable(context?: vscode.ExtensionContext): string | n
         }
     }
 
-    // 5. System PATH
+    // 4. System PATH (non-shell execFileSync)
     try {
-        const whichCmd = isWindows ? 'where NeuroShell.exe' : 'which neuroshell';
-        const found = cp.execSync(whichCmd, { encoding: 'utf-8', timeout: 2000 }).trim().split('\n')[0].trim();
-        if (found && fs.existsSync(found)) return found;
+        const finder = isWindows ? 'where.exe' : 'which';
+        const targetBin = isWindows ? 'NeuroShell.exe' : 'neuroshell';
+        const found = cp.execFileSync(finder, [targetBin], { encoding: 'utf-8', timeout: 2000, windowsHide: true })
+            .trim().split(/\r?\n/)[0].trim();
+        if (found && path.isAbsolute(found) && fs.existsSync(found)) return found;
     } catch {
         // Not in PATH
     }
@@ -221,124 +217,84 @@ async function configureTerminalProfile(exePath: string): Promise<void> {
 // Enterprise Engine Downloader with Live Progress
 // ═══════════════════════════════════════════════════════════
 
-function downloadFileWithProgress(url: string, destPath: string, progress: vscode.Progress<{ message?: string; increment?: number }>, token: vscode.CancellationToken): Promise<void> {
-    return new Promise((resolve, reject) => {
-        try {
-            fs.mkdirSync(path.dirname(destPath), { recursive: true });
-        } catch (e: any) {
-            reject(new Error(`Failed to create directory ${path.dirname(destPath)}: ${e.message}`));
-            return;
-        }
-
-        let redirectCount = 0;
-        const maxRedirects = 6;
-
-        const executeGet = (requestUrl: string) => {
-            if (redirectCount++ > maxRedirects) {
-                reject(new Error('Too many HTTP redirects.'));
-                return;
-            }
-
-            const req = https.get(requestUrl, { headers: { 'User-Agent': 'NeuroShell-VSCode-Extension' } }, (res) => {
-                if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                    executeGet(res.headers.location);
-                    return;
-                }
-
-                if (res.statusCode !== 200) {
-                    reject(new Error(`Server returned HTTP ${res.statusCode}`));
-                    return;
-                }
-
-                const totalBytes = parseInt(res.headers['content-length'] || '0', 10);
-                let receivedBytes = 0;
-                let lastReportedPercent = 0;
-
-                const fileStream = fs.createWriteStream(destPath);
-
-                res.on('data', (chunk: Buffer) => {
-                    if (token.isCancellationRequested) {
-                        res.destroy();
-                        fileStream.destroy();
-                        fs.unlink(destPath, () => {});
-                        reject(new Error('Download cancelled by user.'));
-                        return;
-                    }
-
-                    receivedBytes += chunk.length;
-                    fileStream.write(chunk);
-
-                    if (totalBytes > 0) {
-                        const currentPercent = Math.floor((receivedBytes / totalBytes) * 100);
-                        const increment = currentPercent - lastReportedPercent;
-                        if (increment >= 1) {
-                            lastReportedPercent = currentPercent;
-                            const currentMb = (receivedBytes / (1024 * 1024)).toFixed(1);
-                            const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
-                            progress.report({
-                                increment: increment,
-                                message: `${currentMb} MB / ${totalMb} MB (${currentPercent}%)`
-                            });
-                        }
-                    } else {
-                        const currentMb = (receivedBytes / (1024 * 1024)).toFixed(1);
-                        progress.report({
-                            message: `Downloaded ${currentMb} MB`
-                        });
-                    }
+async function releaseAsset(name: string): Promise<{ url: string; digest: string }> {
+    const data = await new Promise<string>((resolve, reject) => {
+        const req = https.get(`https://api.github.com/repos/${REPO}/releases/latest`,
+            { headers: { 'User-Agent': 'NeuroShell-VSCode-Extension', 'Accept': 'application/vnd.github+json' } }, res => {
+                if (res.statusCode !== 200) { res.resume(); reject(new Error('Release metadata unavailable')); return; }
+                let body = '';
+                res.on('data', chunk => {
+                    body += chunk;
+                    if (body.length > 2 * 1024 * 1024) res.destroy(new Error('Release metadata too large'));
                 });
-
-                res.on('end', () => {
-                    fileStream.end();
-                });
-
-                fileStream.on('finish', () => {
-                    fileStream.close(() => {
-                        if (!process.platform.startsWith('win')) {
-                            try {
-                                fs.chmodSync(destPath, 0o755);
-                            } catch {}
-                        }
-                        resolve();
-                    });
-                });
-
-                fileStream.on('error', (err) => {
-                    fileStream.destroy();
-                    fs.unlink(destPath, () => {});
-                    reject(err);
-                });
-
-                res.on('error', (err) => {
-                    fileStream.destroy();
-                    fs.unlink(destPath, () => {});
-                    reject(err);
-                });
+                res.on('end', () => resolve(body));
+                res.on('error', reject);
             });
-
-            req.on('error', (err) => {
-                reject(err);
-            });
-        };
-
-        executeGet(url);
+        req.setTimeout(30000, () => req.destroy(new Error('Release lookup timed out')));
+        req.on('error', reject);
     });
+    const asset = JSON.parse(data).assets?.find((item: any) => item.name === name);
+    if (!asset || !/^sha256:[a-f0-9]{64}$/i.test(asset.digest || '')) {
+        throw new Error('Release has no verifiable SHA-256 digest for this asset');
+    }
+    return { url: asset.browser_download_url, digest: asset.digest.slice(7).toLowerCase() };
+}
+
+async function downloadFileWithProgress(url: string, destPath: string, progress: vscode.Progress<{ message?: string; increment?: number }>, token: vscode.CancellationToken, expectedDigest: string): Promise<void> {
+    const allowed = new Set(['github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com']);
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    const staging = `${destPath}.${crypto.randomBytes(8).toString('hex')}.part`;
+    const digest = crypto.createHash('sha256');
+    let cancellation: vscode.Disposable | undefined;
+    try {
+        const fetch = (address: string, redirects = 0): Promise<void> => new Promise((resolve, reject) => {
+            const parsed = new URL(address);
+            if (parsed.protocol !== 'https:' || !allowed.has(parsed.hostname) || redirects > 6) {
+                reject(new Error('Untrusted download destination')); return;
+            }
+            if (token.isCancellationRequested) { reject(new Error('Download cancelled')); return; }
+            const req = https.get(parsed, { headers: { 'User-Agent': 'NeuroShell-VSCode-Extension' } }, res => {
+                if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                    res.resume();
+                    cancellation?.dispose();
+                    fetch(new URL(res.headers.location, parsed).toString(), redirects + 1).then(resolve, reject);
+                    return;
+                }
+                if (res.statusCode !== 200) { res.resume(); reject(new Error(`HTTP ${res.statusCode}`)); return; }
+                let bytes = 0;
+                const expectedSize = Number(res.headers['content-length'] || 0);
+                res.on('data', (chunk: Buffer) => {
+                    bytes += chunk.length;
+                    if (bytes > 512 * 1024 * 1024) { res.destroy(new Error('Download exceeds size limit')); return; }
+                    digest.update(chunk);
+                    progress.report({ message: `${(bytes / 1048576).toFixed(1)} MB received` });
+                });
+                pipeline(res, fs.createWriteStream(staging, { flags: 'wx' })).then(() => {
+                    if (expectedSize && bytes !== expectedSize) reject(new Error('Truncated download'));
+                    else resolve();
+                }, reject);
+            });
+            req.setTimeout(30000, () => req.destroy(new Error('Download timed out')));
+            req.on('error', reject);
+            cancellation = token.onCancellationRequested(() => req.destroy(new Error('Download cancelled')));
+        });
+        await fetch(url);
+        if (token.isCancellationRequested) throw new Error('Download cancelled');
+        if (digest.digest('hex') !== expectedDigest) throw new Error('Downloaded artifact checksum mismatch');
+        if (process.platform !== 'win32') fs.chmodSync(staging, 0o755);
+        fs.renameSync(staging, destPath);
+    } finally {
+        cancellation?.dispose();
+        if (fs.existsSync(staging)) fs.unlinkSync(staging);
+    }
 }
 
 async function triggerEngineDownload(context?: vscode.ExtensionContext): Promise<boolean> {
     const isWindows = process.platform === 'win32';
-    const isMac = process.platform === 'darwin';
-    let assetName: string;
-    if (isWindows) {
-        assetName = 'NeuroShell.exe';
-    } else if (isMac) {
-        assetName = 'NeuroShell-macos-universal.tar.gz';
-    } else {
-        assetName = 'NeuroShell-linux-x86_64.tar.gz';
-    }
-
-    const downloadUrl = `${GITHUB_DOWNLOAD_BASE}/${assetName}`;
-    const destPath = getTargetInstallPath(context);
+    const platform = isWindows ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux';
+    const architecture = process.arch === 'arm64' ? 'arm64' : 'x86_64';
+    const assetName = `NeuroShell-${platform}-${architecture}.zip`;
+    let destPath = getTargetInstallPath(context);
 
     return await vscode.window.withProgress(
         {
@@ -348,32 +304,27 @@ async function triggerEngineDownload(context?: vscode.ExtensionContext): Promise
         },
         async (progress, token) => {
             try {
-                progress.report({ increment: 0, message: 'Connecting to GitHub CDN...' });
-                if (isWindows) {
-                    await downloadFileWithProgress(downloadUrl, destPath, progress, token);
-                } else {
-                    const tmpArchive = path.join(os.tmpdir(), assetName);
-                    await downloadFileWithProgress(downloadUrl, tmpArchive, progress, token);
-
-                    const appDir = path.join(os.homedir(), '.local', 'share', 'neuroshell');
-                    const binDir = path.join(os.homedir(), '.local', 'bin');
-                    fs.mkdirSync(appDir, { recursive: true });
-                    fs.mkdirSync(binDir, { recursive: true });
-
-                    cp.execSync(`tar -xzf "${tmpArchive}" -C "${appDir}"`);
-                    try { fs.unlinkSync(tmpArchive); } catch {}
-
-                    const targetBin = path.join(appDir, 'neuroshell');
-                    fs.chmodSync(targetBin, 0o755);
-
-                    const linkBin = path.join(binDir, 'neuroshell');
-                    try { fs.unlinkSync(linkBin); } catch {}
-                    try {
-                        fs.symlinkSync(targetBin, linkBin);
-                    } catch {
-                        fs.copyFileSync(targetBin, linkBin);
+                progress.report({ increment: 0, message: 'Verifying release metadata...' });
+                const asset = await releaseAsset(assetName);
+                const python = isWindows ? 'py' : 'python3.12';
+                const prefix = isWindows ? ['-3.12'] : [];
+                cp.execFileSync(python, [...prefix, '-c', 'import sys; assert sys.version_info[:2] == (3,12)'], { windowsHide: true });
+                const installRoot = path.join(context?.globalStorageUri.fsPath || path.dirname(destPath), 'runtimes');
+                fs.mkdirSync(installRoot, { recursive: true });
+                const candidate = fs.mkdtempSync(path.join(installRoot, 'release-'));
+                const archive = `${candidate}.zip`;
+                await downloadFileWithProgress(asset.url, archive, progress, token, asset.digest);
+                try {
+                    cp.execFileSync(python, [...prefix, '-m', 'zipfile', '-e', archive, candidate], { windowsHide: true });
+                    progress.report({ message: 'Installing and checking the bundled runtime...' });
+                    cp.execFileSync(python, [...prefix, path.join(candidate, 'install_runtime.py')], { windowsHide: true, timeout: 300000 });
+                    destPath = path.join(candidate, isWindows ? 'NeuroShell.exe' : 'neuroshell');
+                    if (!isWindows) {
+                        fs.chmodSync(destPath, 0o755);
+                        fs.chmodSync(path.join(candidate, 'neuroshell-host'), 0o755);
                     }
-                    fs.chmodSync(linkBin, 0o755);
+                } finally {
+                    fs.unlinkSync(archive);
                 }
 
                 // Auto-configure terminal profiles across all settings
@@ -402,54 +353,25 @@ async function triggerEngineDownload(context?: vscode.ExtensionContext): Promise
     );
 }
 
-let g_downloadPromptTimer: NodeJS.Timeout | null = null;
 let g_isDownloading: boolean = false;
+let g_outputChannel: vscode.OutputChannel | null = null;
 
-function stopDownloadPromptLoop() {
-    if (g_downloadPromptTimer) {
-        clearInterval(g_downloadPromptTimer);
-        g_downloadPromptTimer = null;
-    }
-}
+function promptInstallOnce(context: vscode.ExtensionContext) {
+    if (g_isDownloading) return;
+    if (findNeuroShellExecutable(context)) return;
 
-function startDownloadPromptLoop(context: vscode.ExtensionContext) {
-    if (g_downloadPromptTimer) return;
-
-    const showPrompt = () => {
-        const exe = findNeuroShellExecutable(context);
-        if (exe) {
-            stopDownloadPromptLoop();
-            configureTerminalProfile(exe);
-            return;
+    vscode.window.showInformationMessage(
+        '⌬ NeuroShell Engine is not installed yet. Download verified release now?',
+        'Download NeuroShell',
+        'Dismiss'
+    ).then((selection) => {
+        if (selection === 'Download NeuroShell') {
+            g_isDownloading = true;
+            triggerEngineDownload(context).finally(() => {
+                g_isDownloading = false;
+            });
         }
-
-        if (g_isDownloading) return;
-
-        vscode.window.showInformationMessage(
-            '⌬ NeuroShell Engine is required to power the AI terminal. Download & setup now in 1-click.',
-            '⚡ Download & Setup NeuroShell'
-        ).then((selection) => {
-            if (selection === '⚡ Download & Setup NeuroShell') {
-                g_isDownloading = true;
-                stopDownloadPromptLoop();
-                triggerEngineDownload(context).then((success) => {
-                    g_isDownloading = false;
-                    if (!success) {
-                        // If user cancelled or error, resume prompting after brief interval
-                        startDownloadPromptLoop(context);
-                    }
-                });
-            }
-        });
-    };
-
-    // Initial prompt
-    showPrompt();
-
-    // Re-prompt every 6 seconds until downloaded
-    g_downloadPromptTimer = setInterval(() => {
-        showPrompt();
-    }, 6000);
+    });
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -457,15 +379,14 @@ function startDownloadPromptLoop(context: vscode.ExtensionContext) {
 // ═══════════════════════════════════════════════════════════
 
 export function activate(context: vscode.ExtensionContext) {
-    console.log('NeuroShell Enterprise VS Code Extension active.');
+    console.log('NeuroShell VS Code Extension active.');
+    g_outputChannel = vscode.window.createOutputChannel('NeuroShell AI');
+    context.subscriptions.push(g_outputChannel);
 
-    // 1. Check if Engine is installed, otherwise start 6-second recurring prompt loop
-    const installedExe = findNeuroShellExecutable(context);
-    if (!installedExe) {
-        startDownloadPromptLoop(context);
-    } else {
-        stopDownloadPromptLoop();
-        configureTerminalProfile(installedExe);
+    // 1. Never silently overwrite global terminal.integrated.defaultProfile on startup,
+    // and never prompt/execute in untrusted workspaces.
+    if (vscode.workspace.isTrusted && !findNeuroShellExecutable(context)) {
+        promptInstallOnce(context);
     }
 
     // 2. Status Bar Item
@@ -525,36 +446,34 @@ export function activate(context: vscode.ExtensionContext) {
             const result = await g_ipc.call('translate', { query, cwd });
 
             if (result && result.command) {
+                if (!['SAFE', 'CAUTION', 'DANGER'].includes(result.risk_level)) {
+                    vscode.window.showErrorMessage(result.explanation || 'Command blocked by policy');
+                    return;
+                }
                 const selection = await vscode.window.showQuickPick(
                     [
-                        { label: `$(play) Run: ${result.command}`, description: result.explanation || '', picked: true },
+                        { label: `$(edit) Insert: ${result.command}`, description: result.explanation || '', picked: true },
                         { label: `$(copy) Copy Command`, description: result.command },
                         { label: `$(close) Dismiss` }
                     ],
-                    { placeHolder: `Translated [${result.risk_level || 'SAFE'}]: ${result.command}` }
+                    { placeHolder: `Translated [${result.risk_level || 'BLOCKED'}]: ${result.command}` }
                 );
 
-                if (selection?.label.startsWith('$(play)')) {
+                if (selection?.label.startsWith('$(edit)')) {
                     const terminal = vscode.window.activeTerminal || vscode.window.createTerminal({
                         name: 'NeuroShell',
                         shellPath: findNeuroShellExecutable(context) || getTargetInstallPath(context),
                         iconPath: new vscode.ThemeIcon('terminal')
                     });
                     terminal.show();
-                    terminal.sendText(result.command);
+                    terminal.sendText(result.command, false);
                 } else if (selection?.label.startsWith('$(copy)')) {
                     await vscode.env.clipboard.writeText(result.command);
                     vscode.window.showInformationMessage(`Copied: ${result.command}`);
                 }
             }
         } catch (err: any) {
-            const terminal = vscode.window.activeTerminal || vscode.window.createTerminal({
-                name: 'NeuroShell',
-                shellPath: findNeuroShellExecutable(context) || getTargetInstallPath(context),
-                iconPath: new vscode.ThemeIcon('terminal')
-            });
-            terminal.show();
-            terminal.sendText(query);
+            vscode.window.showErrorMessage(`Translation unavailable: ${err.message}`);
         }
     });
 
@@ -580,7 +499,7 @@ export function activate(context: vscode.ExtensionContext) {
                         input_text: selection
                     });
 
-                    const outputChannel = vscode.window.createOutputChannel('NeuroShell AI');
+                    const outputChannel = g_outputChannel || vscode.window.createOutputChannel('NeuroShell AI');
                     outputChannel.clear();
                     outputChannel.appendLine(`⌬ NeuroShell AI Explanation:\n${'='.repeat(40)}\n`);
                     outputChannel.appendLine(result.response || 'No explanation generated.');
@@ -611,9 +530,14 @@ export function activate(context: vscode.ExtensionContext) {
             });
 
             if (diag && diag.auto_fix) {
+                const candidateFix = String(diag.auto_fix);
+                if (/[\r\n\0]/.test(candidateFix)) {
+                    vscode.window.showErrorMessage('Refused suggested fix containing control/newline characters.');
+                    return;
+                }
                 const pick = await vscode.window.showQuickPick(
                     [
-                        { label: `$(tools) Apply Auto-Fix: ${diag.auto_fix}`, description: diag.root_cause, picked: true },
+                        { label: `$(tools) Insert Fix (review before Enter): ${candidateFix}`, description: diag.root_cause, picked: true },
                         { label: `$(copy) Copy Fix Command` }
                     ],
                     { placeHolder: `Diagnosed: ${diag.root_cause}` }
@@ -626,9 +550,9 @@ export function activate(context: vscode.ExtensionContext) {
                         iconPath: new vscode.ThemeIcon('terminal')
                     });
                     term.show();
-                    term.sendText(diag.auto_fix);
+                    term.sendText(candidateFix, false);
                 } else if (pick?.label.startsWith('$(copy)')) {
-                    await vscode.env.clipboard.writeText(diag.auto_fix);
+                    await vscode.env.clipboard.writeText(candidateFix);
                 }
             } else {
                 vscode.window.showInformationMessage(`Diagnosis: ${diag.root_cause || 'No auto-fix available.'}`);
@@ -674,7 +598,10 @@ async function checkRemoteUpdates(context: vscode.ExtensionContext, silent: bool
             { headers: { 'User-Agent': 'NeuroShell-VSCode-Extension' } },
             (res) => {
                 let body = '';
-                res.on('data', (c) => (body += c.toString()));
+                res.on('data', (c) => {
+                    body += c.toString();
+                    if (body.length > 2 * 1024 * 1024) res.destroy();
+                });
                 res.on('end', async () => {
                     try {
                         const parsed = JSON.parse(body);
@@ -684,7 +611,7 @@ async function checkRemoteUpdates(context: vscode.ExtensionContext, silent: bool
                         // Read our own version from package.json (single source
                         // of truth) and compare numerically — string comparison
                         // would treat "10.0.0" as older than "5.8.0".
-                        const currentVer: string = (context.extension?.packageJSON?.version) || '5.8.0';
+                        const currentVer: string = (context.extension?.packageJSON?.version) || '5.18.0';
                         const isNewer = (a: string, b: string): boolean => {
                             const pa = a.split('.').map((x) => parseInt(x, 10) || 0);
                             const pb = b.split('.').map((x) => parseInt(x, 10) || 0);
@@ -719,5 +646,6 @@ async function checkRemoteUpdates(context: vscode.ExtensionContext, silent: bool
 }
 
 export function deactivate() {
-    stopDownloadPromptLoop();
+    g_outputChannel?.dispose();
+    g_outputChannel = null;
 }

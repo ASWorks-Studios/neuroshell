@@ -1,79 +1,71 @@
-# 🤖 NeuroShell — AI Agent Integration Guide
+# NeuroShell — AI Agent Integration Guide (`v5.18.0`)
 
-This guide explains how **Autonomous AI Coding Agents** (**Antigravity / Gemini, Claude Code, Cursor, Windsurf, Devin, OpenAI Operator, Cline, Roo Code**) configure and execute commands through **NeuroShell** as their default execution shell on Windows, macOS, and Linux.
+> **Candidate status:** Optional local stdio MCP and CLI adapter documentation;
+> see [MCP server mode](MCP_SERVER.md) and [launch readiness](GLOBAL_LAUNCH_READINESS_2026_11_11.md).
+
+This guide explains how **Autonomous AI Coding Agents** (Antigravity, Claude Code, Cursor, Windsurf, Aider, and MCP-compatible clients) can use **NeuroShell** as a safety-gated, zero-zombie local execution shell across Windows and Linux.
 
 ---
 
-## 📑 Table of Contents
+## Table of Contents
+
 1. [Why AI Agents Need NeuroShell](#1-why-ai-agents-need-neuroshell)
 2. [Configuring NeuroShell as Default Shell for Agents](#2-configuring-neuroshell-as-default-shell-for-agents)
 3. [Model Context Protocol (MCP) Integration](#3-model-context-protocol-mcp-integration)
 4. [Non-Interactive CLI Flags & Structured JSON Output](#4-non-interactive-cli-flags--structured-json-output)
 5. [Semantic Shell ANSI OSC 133 Protocol](#5-semantic-shell-ansi-osc-133-protocol)
-6. [Standard Agent Rule Templates (AGENTS.md & CLAUDE.md)](#6-standard-agent-rule-templates-agentsmd--claudemd)
+6. [Standard Agent Rule Templates (`AGENTS.md` & `CLAUDE.md`)](#6-standard-agent-rule-templates-agentsmd--claudemd)
 
 ---
 
 ## 1. Why AI Agents Need NeuroShell
 
-When AI agents execute shell commands in standard PowerShell or Bash, they suffer from 4 major failure modes:
-1. **Orphaned Zombie Processes**: When an agent cancels a background dev server, child processes stay alive and lock ports (e.g. port 3000 stays blocked).
-2. **Cryptic Unparsed Output**: Raw ANSI escape codes, terminal clear sequences, and carriage returns clutter context windows and waste LLM tokens.
-3. **Cross-Platform Syntax Divergence**: Agents frequently hallucinate Unix commands on Windows (`rm -rf` instead of `rmdir /s /q`) or PowerShell cmdlets on Linux.
-4. **Destructive Command Risks**: Hallucinated file deletions execute without warning.
+When coding agents execute raw shell commands directly in PowerShell or Bash, four common failures occur:
+1. **Orphaned Zombie Processes:** Cancelled background dev servers stay alive and keep ports locked.
+2. **Cross-Platform Syntax Divergence:** Agents frequently issue POSIX syntax on Windows PowerShell or vice versa.
+3. **Destructive Command Risks:** Mistaken `rm`, `del`, or `git reset --hard` calls run immediately without dry-run blast-radius previews.
+4. **Secret Exposure:** API keys or tokens in stdout flow unfiltered into transcripts.
 
-**NeuroShell solves all 4 problems natively**:
-- **Guaranteed 0 Zombies**: Win32 Job Objects & POSIX PGIDs terminate all child subprocesses cleanly.
-- **Cross-Platform Unified Syntax**: Standard commands work identically across Windows, macOS, and Linux.
-- **4-Layer Zero-Trust Safety Shield**: Intercepts dangerous operations before they touch the disk.
-- **Semantic OSC 133 Protocol**: Emits deterministic exit codes and structured output.
+**NeuroShell solves these locally:**
+- **0-Zombie Process Trees:** Win32 Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and POSIX PGIDs terminate all child subprocesses cleanly.
+- **Dual-Engine v2 Offline Assistance:** `BGE-Small INT8 ONNX` (314 cross-ecosystem actions) + `Qwen2.5-Coder-0.5B Q4_K_M` + `0 ms` Explainer LoRA run 100% locally with zero cloud telemetry.
+- **4-Layer Safety Shield + Two-Phase `approval_ticket` Gating:** Blocks catastrophic patterns and forces explicit human approval tickets on destructive operations.
+- **DLP & PII Scrubbing + OSC 133 Markers:** Scrubs secrets and emits deterministic exit-code boundaries.
 
 ---
 
 ## 2. Configuring NeuroShell as Default Shell for Agents
 
-### A. VS Code, Cursor & Windsurf Agents
-Add to your global or workspace `.vscode/settings.json`:
+### VS Code / Cursor / Windsurf (`settings.json`)
 
 ```json
 {
   "terminal.integrated.defaultProfile.windows": "NeuroShell",
-  "terminal.integrated.defaultProfile.osx": "NeuroShell",
   "terminal.integrated.defaultProfile.linux": "NeuroShell",
   "terminal.integrated.profiles.windows": {
     "NeuroShell": {
       "path": "${env:LOCALAPPDATA}\\Programs\\NeuroShell\\NeuroShell.exe",
-      "args": [],
-      "icon": "terminal"
-    }
-  },
-  "terminal.integrated.profiles.osx": {
-    "NeuroShell": {
-      "path": "/usr/local/bin/neuroshell",
-      "args": [],
-      "icon": "terminal"
+      "args": []
     }
   },
   "terminal.integrated.profiles.linux": {
     "NeuroShell": {
       "path": "/usr/local/bin/neuroshell",
-      "args": [],
-      "icon": "terminal"
+      "args": []
     }
   }
 }
 ```
 
----
-
-### B. CLI Autonomous Agents (Claude Code, Antigravity, Devin, Aider)
-Configure the agent's runner environment:
+### CLI Agent Environments
 
 ```bash
-# Unix (macOS / Linux)
+# Linux
 export SHELL=/usr/local/bin/neuroshell
+```
 
-# Windows
+```powershell
+# Windows PowerShell
 $env:SHELL = "$env:LOCALAPPDATA\Programs\NeuroShell\NeuroShell.exe"
 $env:COMSPEC = "$env:LOCALAPPDATA\Programs\NeuroShell\NeuroShell.exe"
 ```
@@ -82,53 +74,49 @@ $env:COMSPEC = "$env:LOCALAPPDATA\Programs\NeuroShell\NeuroShell.exe"
 
 ## 3. Model Context Protocol (MCP) Integration
 
-NeuroShell exposes a high-concurrency **Model Context Protocol (MCP)** server. Connect your Claude Desktop, Cursor, or OpenHands agent to `neuroshell --mcp-server`:
+NeuroShell exposes a dependency-free newline-delimited JSON-RPC 2.0 **stdio MCP server** via `neuroshell-mcp` (or `python -m core.mcp_server`). See [MCP Server Mode](MCP_SERVER.md) for full protocol bounds and audit-chain verification.
 
-### `mcp.json` / `claude_desktop_config.json`:
 ```json
 {
   "mcpServers": {
     "neuroshell": {
-      "command": "neuroshell",
-      "args": ["--mcp-server"]
+      "command": "neuroshell-mcp",
+      "env": {
+        "NEUROSHELL_MCP_ROLE": "developer"
+      }
     }
   }
 }
 ```
 
-### Available MCP Tools:
-- **`neuroshell_execute`**: Run commands with real-time safety validation and 0-zombie supervision.
-- **`neuroshell_tasks`**: Query running background workers, CPU/RAM stats, and terminate services.
-- **`neuroshell_test`**: Run parallel tests across all CPU cores or run tests only for git modified files.
-- **`neuroshell_diagnose`**: Pass terminal errors to receive auto-fix commands.
+### Active MCP Tools (`core/mcp_server.py`)
+
+| Tool | Purpose | Execution Behavior |
+| --- | --- | --- |
+| `neuroshell_execute` | Run commands through RBAC `PolicyEngine`, 4-Layer Safety Shield & DLP scrubbing | Executes SAFE/CAUTION; DANGER requires preview + `confirm: true` + `approval_ticket`; BLOCKED always refused |
+| `neuroshell_translate` | Translate plain English across 5 ecosystems via Dual-Engine v2 | Read-only (returns command + risk grade) |
+| `neuroshell_explain` | Explain command flags and risk profile via Explainer LoRA / heuristics | Read-only |
+| `neuroshell_safety_check` | Grade risk level without executing | Read-only |
+
+Set `"NEUROSHELL_MCP_READONLY": "1"` to disable `neuroshell_execute` while keeping translation, explanation, and safety checking available. Every decision is hash-chained into `~/.neuroshell/mcp_audit.jsonl`.
 
 ---
 
 ## 4. Non-Interactive CLI Flags & Structured JSON Output
 
-AI agents can execute commands non-interactively using `-c` or `--json`:
-
-### Non-Interactive Command Execution:
 ```bash
-neuroshell -c "start frontend and backend"
-neuroshell -c "test changed"
-neuroshell -c "ports"
+NeuroShell -c "test changed"
+NeuroShell --json "ports"
 ```
 
-### Deterministic JSON Output (`--json`):
-```bash
-neuroshell --json "ports"
-```
-
-**Returns:**
+Example JSON response:
 ```json
 {
   "status": "success",
   "exit_code": 0,
   "execution_time_ms": 12,
   "data": [
-    { "pid": 14208, "port": 3000, "service": "node.exe", "state": "LISTENING" },
-    { "pid": 28412, "port": 8000, "service": "python.exe", "state": "LISTENING" }
+    { "pid": 14208, "port": 3000, "service": "node.exe", "state": "LISTENING" }
   ]
 }
 ```
@@ -137,32 +125,26 @@ neuroshell --json "ports"
 
 ## 5. Semantic Shell ANSI OSC 133 Protocol
 
-NeuroShell emits standard **OSC 133 Semantic Escape Sequences**:
-- `\033]133;A\007` $\rightarrow$ Start of Prompt
-- `\033]133;B\007` $\rightarrow$ Command Execution Triggered
-- `\033]133;C\007` $\rightarrow$ Command Output Begins
-- `\033]133;D;<exit_code>\007` $\rightarrow$ Command Terminated with exact Exit Code
-
-This enables AI agents to **split stdout from prompts with 100% mathematical precision** without relying on brittle regex matching.
+NeuroShell emits standard **OSC 133** markers so automation can segment prompts, commands, output, and exit codes deterministically:
+- `\033]133;A\007` — Start of prompt
+- `\033]133;B\007` — Command execution triggered
+- `\033]133;C\007` — Command output begins
+- `\033]133;D;<exit_code>\007` — Command finished with exact exit code
 
 ---
 
-## 6. Standard Agent Rule Templates (AGENTS.md & CLAUDE.md)
-
-Place an `AGENTS.md` or `CLAUDE.md` in the root of your project to instruct all AI models to use NeuroShell shortcuts:
+## 6. Standard Agent Rule Templates (`AGENTS.md` & `CLAUDE.md`)
 
 ```markdown
 # AGENTS.md — Terminal Execution Policy
 
 ## Primary Shell Runtime: NeuroShell
-Always run terminal commands through `neuroshell` instead of raw PowerShell/Bash.
+Run terminal commands through `NeuroShell` or `neuroshell-mcp` so safety checks,
+DLP secret scrubbing, and 0-zombie Job Object teardown remain enforced.
 
-### Conversational Syntax & Shortcuts:
-- Start services in parallel: `start frontend and backend` (or `run dev and api`)
-- View background workers: `tasks`
-- Stop specific worker: `stop frontend` or `stop backend`
-- Run parallel test suite: `test`
-- Run tests only for modified files: `test changed`
+### Recommended Shortcuts
+- Start background tasks cleanly: `tasks`, `stop <name|all>`
+- Run project tests: `test`, `test changed`
 - Inspect listening ports: `ports`
-- Safe command execution: `neuroshell -c "<cmd>"`
+- Non-interactive execution: `NeuroShell -c "<cmd>"`
 ```

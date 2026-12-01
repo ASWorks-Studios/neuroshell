@@ -52,7 +52,12 @@ private:
             DLPRedactionStyle::PEEK_EDGES
         });
 
-        // 3. High-Entropy LLM API Keys (OpenAI, Groq, Anthropic, Gemini)
+        // 3. High-Entropy LLM API Keys (Anthropic must precede generic OpenAI sk-)
+        patterns_.push_back({
+            "Anthropic API Key",
+            std::regex(R"(\bsk-ant-[a-zA-Z0-9_\-]{40,128}\b)"),
+            DLPRedactionStyle::PEEK_EDGES
+        });
         patterns_.push_back({
             "OpenAI API Key",
             std::regex(R"(\bsk-(?:proj-|svcacct-)?[a-zA-Z0-9_\-]{32,128}\b)"),
@@ -61,11 +66,6 @@ private:
         patterns_.push_back({
             "Groq API Key",
             std::regex(R"(\bgsk_[a-zA-Z0-9]{48,64}\b)"),
-            DLPRedactionStyle::PEEK_EDGES
-        });
-        patterns_.push_back({
-            "Anthropic API Key",
-            std::regex(R"(\bsk-ant-[a-zA-Z0-9_\-]{40,128}\b)"),
             DLPRedactionStyle::PEEK_EDGES
         });
 
@@ -117,9 +117,16 @@ public:
             return input;
         }
 
-        // Quick heuristic check before executing heavy regex matches
+        // Quick heuristic check covering every registered pattern prefix
         if (input.find("AKIA") == std::string::npos &&
+            input.find("ASIA") == std::string::npos &&
+            input.find("ABIA") == std::string::npos &&
+            input.find("ACCA") == std::string::npos &&
             input.find("ghp_") == std::string::npos &&
+            input.find("gho_") == std::string::npos &&
+            input.find("ghu_") == std::string::npos &&
+            input.find("ghs_") == std::string::npos &&
+            input.find("ghr_") == std::string::npos &&
             input.find("github_pat_") == std::string::npos &&
             input.find("sk-") == std::string::npos &&
             input.find("gsk_") == std::string::npos &&

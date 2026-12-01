@@ -18,7 +18,12 @@
 // the native host only ever consumes JSON produced by other components.
 #pragma once
 
+#include <cerrno>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
@@ -86,12 +91,12 @@ public:
 
 class Parser {
 public:
-    // Parse `input` (bounded by max_bytes) into a Value tree.
-    // Returns nullptr on any syntax violation, depth breach, or size breach.
+    // Parse `input` (bounded by max_bytes, max_depth, and max_nodes) into a Value tree.
+    // Returns nullptr on any syntax violation, depth breach, node breach, or size breach.
     static ValuePtr Parse(const std::string& input, size_t max_bytes = 4 * 1024 * 1024,
-                          int max_depth = 32) {
-        if (input.size() > max_bytes) return nullptr;
-        Parser p(input, max_depth);
+                          int max_depth = 32, size_t max_nodes = 100000) {
+        if (max_depth < 0 || input.size() > max_bytes) return nullptr;
+        Parser p(input, max_depth, max_nodes);
         p.skip_ws();
         ValuePtr v = p.parse_value(0);
         if (!v) return nullptr;
@@ -104,8 +109,11 @@ private:
     const std::string& s_;
     size_t pos_ = 0;
     int max_depth_;
+    size_t max_nodes_;
+    size_t nodes_ = 0;
 
-    Parser(const std::string& s, int max_depth) : s_(s), max_depth_(max_depth) {}
+    Parser(const std::string& s, int max_depth, size_t max_nodes)
+        : s_(s), max_depth_(max_depth), max_nodes_(max_nodes) {}
 
     bool eof() const { return pos_ >= s_.size(); }
     char peek() const { return s_[pos_]; }
@@ -128,6 +136,7 @@ private:
 
     ValuePtr parse_value(int depth) {
         if (depth > max_depth_ || eof()) return nullptr;
+        if (++nodes_ > max_nodes_) return nullptr;
         char c = peek();
         switch (c) {
             case '{': return parse_object(depth);
@@ -275,6 +284,7 @@ private:
                     case 'u': {
                         uint32_t cp;
                         if (!parse_hex4(cp)) return false;
+                        if (cp == 0) return false; // reject embedded NUL to prevent C-string truncation
                         if (cp >= 0xD800 && cp <= 0xDBFF) {
                             // high surrogate — must be followed by \uDC00-\uDFFF
                             if (pos_ + 2 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u')
@@ -325,8 +335,22 @@ private:
         auto v = std::make_shared<Value>();
         v->type = Type::Number;
         v->raw_num = s_.substr(start, pos_ - start);
+#if defined(_MSC_VER) || (defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L)
+        double parsed = 0.0;
+        auto fc = std::from_chars(v->raw_num.data(), v->raw_num.data() + v->raw_num.size(), parsed);
+        if (fc.ec != std::errc{} || fc.ptr != v->raw_num.data() + v->raw_num.size() || !std::isfinite(parsed)) {
+            return nullptr;
+        }
+        v->num_v = parsed;
+#else
         errno = 0;
-        v->num_v = std::strtod(v->raw_num.c_str(), nullptr);
+        char* end = nullptr;
+        double parsed = std::strtod(v->raw_num.c_str(), &end);
+        if (errno == ERANGE || end != v->raw_num.c_str() + v->raw_num.size() || !std::isfinite(parsed)) {
+            return nullptr;
+        }
+        v->num_v = parsed;
+#endif
         return v;
     }
 };

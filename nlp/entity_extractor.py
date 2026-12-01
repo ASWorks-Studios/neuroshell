@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell NLP Entity Extractor — Production Grade
 Git ref, Docker entity, IP/port, regex pattern, environment variable extraction.

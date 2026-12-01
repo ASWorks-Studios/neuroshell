@@ -1,5 +1,8 @@
 # NeuroShell MCP Server Mode
 
+> Optional local stdio adapter; not a restored cloud agent or production certification.
+> [Transport hardening checkpoint](MCP_TRANSPORT_AUDIT_2026_11_10.md).
+
 NeuroShell can run as a **Model Context Protocol (MCP) tool provider**, so AI
 clients — Claude Desktop, Cursor, agent frameworks — execute shell commands
 **through** NeuroShell's safety stack instead of a raw shell:
@@ -26,8 +29,9 @@ JSON-RPC 2.0 over stdio, implemented natively.
 ### Execution gating
 
 - **SAFE / CAUTION** commands run immediately.
-- **DANGER** commands are refused with a structured reason; the client must
-  re-call with `confirm: true` after the human approves (two-phase confirm).
+- **DANGER** commands require an exact preview, human approval, and a re-call
+  with `confirm: true` **and the preview's `approval_ticket`**. Tickets are one-use,
+  context-bound, expiring and discarded when the stdio session ends.
 - **BLOCKED** commands (e.g. `rm -rf /`, raw disk writes, fork bombs) can
   **never** be executed through this server — there is no override parameter.
 - All stdout/stderr is scrubbed for secrets (AWS keys, tokens, PEM keys,
@@ -36,6 +40,23 @@ JSON-RPC 2.0 over stdio, implemented natively.
   `~/.neuroshell/mcp_audit.jsonl`, where each entry embeds the SHA-256 of the
   previous one. Tampering with any line breaks verification of the chain from
   that point forward.
+
+## Stdio admission and lifecycle
+
+- UTF-8 newline-delimited JSON, maximum **262,144 bytes including LF/CRLF**.
+- At most **32** nested containers and **16,384** decoded nodes, including keys.
+- Duplicate members, non-finite numbers, malformed UTF-8 and lone surrogates fail.
+- Invalid complete frames receive a generic JSON-RPC error; the next frame may run.
+- Oversized or EOF-truncated frames close the session; they never execute. No
+  unbounded drain is attempted. Request text/secrets are not echoed in parse errors.
+- Notifications never call tools or create approval tickets. Calls need an ID
+  (string, integer or null); booleans, arrays, objects and fractional IDs are refused.
+- EOF, input/output failure and Ctrl+C clear approval tickets, restore protocol
+  output state, and close only already-initialized engine-owned resources.
+- Transport is sequential: disconnect cannot preempt an already-running tool, and
+  a peer holding an incomplete sub-limit frame open can still block a read. Idle
+  deadlines, asynchronous cancellation, audit growth and output backpressure remain
+  qualification work; the byte cap is not a complete denial-of-service defense.
 
 ## Claude Desktop setup
 

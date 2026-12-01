@@ -1,309 +1,174 @@
-# 📚 NeuroShell — Complete Command & Syntax Reference Manual
+# NeuroShell — Complete Command Reference (`v5.18.0` Dual-Engine v2)
 
-This document is the exhaustive reference manual for all built-in commands, natural language queries, 1-word shortcuts, task supervisor controls, AI directives, and keyboard shortcuts in **NeuroShell v5.18.0**.
-
----
-
-## 📑 Table of Contents
-1. [Natural Language Translation Prompts](#1-natural-language-translation-prompts)
-2. [1-Word Productivity Shortcuts](#2-1-word-productivity-shortcuts)
-3. [Multi-Process Task Supervisor Syntax](#3-multi-process-task-supervisor-syntax)
-4. [Polyglot Parallel Test Orchestrator](#4-polyglot-parallel-test-orchestrator)
-5. [AI Directives & Output Pipes](#5-ai-directives--output-pipes)
-6. [Universal Undo & Snapshot Controls](#6-universal-undo--snapshot-controls)
-7. [Kernel-Level Sandboxing Controls](#7-kernel-level-sandboxing-controls)
-8. [Remote SSH Execution (`nsh`)](#8-remote-ssh-execution-nsh)
-9. [WASM Plugin Manager (`neuroshell-plugin`)](#9-wasm-plugin-manager-neuroshell-plugin)
-10. [Model Context Protocol (MCP) Mode (`neuroshell-mcp`)](#10-model-context-protocol-mcp-mode-neuroshell-mcp)
-11. [Intelligent Navigation & Jumper](#11-intelligent-navigation--jumper)
-12. [Complete Slash Command Directory](#12-complete-slash-command-directory)
-13. [Hotkeys & Keybindings](#13-hotkeys--keybindings)
+This reference covers active natural-language capabilities, interactive review keys, slash commands, shell shortcuts, keyboard hotkeys, CLI flags, JSON-RPC 2.0 IPC methods, environment variables, and explicitly retired directives.
 
 ---
 
-## 1. Natural Language Translation Prompts
+## 1. 314-Action Natural-Language Catalog (5 Ecosystems)
 
-You can type commands in plain conversational English. NeuroShell uses its sub-millisecond offline phrase dictionary (2,550+ phrases) or your configured LLM (Groq, OpenAI, Ollama) to translate them.
+Tier-1 (`bge_small_int8.onnx`) indexes **314 actions** (`1,152` English templates) tailored cleanly to **PowerShell 5.1/7**, **Windows CMD**, **Linux Bash**, **macOS Zsh**, and **Git + GitHub CLI (`gh`)**, with **Tier-2 `Qwen2.5-Coder-0.5B Q4_K_M`** handling open-ended single commands and `2–4` step plans:
 
-### 📁 File & Directory Operations
-| Natural Language Prompt | Target Generated Command |
-| :--- | :--- |
-| `find all large mp4 files and sort by size` | `Get-ChildItem -Filter *.mp4 -Recurse \| Sort Length -Desc` / `find . -name "*.mp4" -exec ls -lh {} +` |
-| `count lines of code in python files` | `Get-ChildItem -Filter *.py -Recurse \| Get-Content \| Measure-Object -Line` |
-| `delete all node_modules folders recursively` | `Get-ChildItem -Include node_modules -Recurse \| Remove-Item -Recurse -Force` |
-| `create a folder called test and enter it` | `mkdir test && cd test` |
-| `show total disk space free on drive c` | `Get-PSDrive C` / `df -h /` |
-| `compress all pdf files into documents.zip` | `Compress-Archive -Path *.pdf -DestinationPath documents.zip` |
+| Catalog Category | Action Count | Example Plain-English Prompts |
+| --- | ---: | --- |
+| `GIT` | 85 | `git status`, `undo last commit keep staged`, `list open pull requests`, `create branch feat/cache`, `show git stash list` |
+| `FILESYSTEM` | 47 | `find files larger than 100MB`, `compress folder logs into backup.tar.gz`, `count lines in app.py`, `compute sha256 hash of README.md` |
+| `SYSTEM` | 36 | `show system specs`, `check disk space`, `show uptime`, `show environment variables`, `check battery status` |
+| `NETWORK` | 35 | `show my device ip address`, `show listening ports`, `flush dns cache`, `ping example.com 4 times`, `show wifi password` |
+| `POLYGLOT_DEV` | 34 | `create python virtual environment`, `run pytest`, `format python code`, `install dependencies`, `build release cmake` |
+| `DOCKER` | 30 | `list running docker containers`, `show stopped docker containers`, `build docker image`, `show docker logs` |
+| `SYSADMIN_CORE` | 17 | `show failed systemd services`, `check tail of syslog`, `show active firewall rules`, `check disk inode usage` |
+| `K8S` | 16 | `list all kubernetes pods`, `describe pod`, `show cluster nodes`, `tail logs from pod` |
+| `PROCESS` | 14 | `show top 10 cpu processes`, `list top 5 memory processes`, `kill whatever is on port 8080`, `find process matching python` |
 
-### 🌿 Git Operations
-| Natural Language Prompt | Target Generated Command |
-| :--- | :--- |
-| `undo my last commit but keep changes` | `git reset --soft HEAD~1` |
-| `show commits from the last 3 days` | `git log --since="3 days ago" --oneline` |
-| `discard all local uncommitted changes` | `git restore . && git clean -fd` |
-| `create and switch to branch feature/login`| `git checkout -b feature/login` |
-| `show visual graph of all git branches` | `git log --graph --oneline --all --decorate` |
-| `stash untracked files with message backup`| `git stash push -u -m "backup"` |
-
-### 🐳 Docker & Container Management
-| Natural Language Prompt | Target Generated Command |
-| :--- | :--- |
-| `run a postgres container with password secret` | `docker run -d --name pg -e POSTGRES_PASSWORD=secret -p 5432:5432 postgres` |
-| `stop and remove all running containers` | `docker stop $(docker ps -q) && docker rm $(docker ps -aq)` |
-| `show real-time memory and cpu of containers` | `docker stats` |
-| `build docker image tagged myapp:latest` | `docker build -t myapp:latest .` |
-| `clean up all dangling images and volumes` | `docker system prune -af --volumes` |
-
-### 🌐 Network & Port Diagnostics
-| Natural Language Prompt | Target Generated Command |
-| :--- | :--- |
-| `kill whatever process is on port 8080` | `Stop-Process -Id (Get-NetTCPConnection -LocalPort 8080).OwningProcess -Force` |
-| `find my public and private ip address` | `curl -s ifconfig.me && ipconfig` |
-| `test if google.com responds on port 443` | `Test-NetConnection -ComputerName google.com -Port 443` |
-| `show active network connections` | `netstat -ano` |
+Total Tier-1 canonical actions: **`314`**.
 
 ---
 
-## 2. 1-Word Productivity Shortcuts
+## 2. Interactive Review & Multi-Step Plan Controls
 
-NeuroShell includes ultra-fast, 1-word aliases for common everyday tasks:
+### Single-Command Review Prompt
 
-| Shortcut | Description | Target Action |
-| :--- | :--- | :--- |
-| **`ports`** | Port Inspector | Scans and displays all active listening TCP ports, PIDs, and process names in a clean table |
-| **`specs`** | Hardware Telemetry | Displays CPU cores, RAM usage, OS version, GPU model, and disk space |
-| **`wifi`** | Wi-Fi Password Viewer | Lists all saved Wi-Fi SSID profiles and reveals passwords safely |
-| **`repos`** | GitHub Repo Catalog | Displays your repositories in an enterprise-aligned box table with index numbers `1..N` |
-| **`audit`** | Security Scanner | Runs a Zero-Trust secret leak, dependency CVE, and safety scan on current folder |
-| **`undo`** | Filesystem Rollback | Restores modified or deleted files using the most recent pre-execution snapshot |
-
----
-
-## 3. Multi-Process Task Supervisor Syntax
-
-Manage background processes, daemons, and microservices with zero zombie leakage:
-
-```bash
-# Start background jobs:
-npm run dev &
-python -m uvicorn server:app &
-
-# Inspect active workers:
-jobs
-
-# Stop a background task:
-kill %1
+```text
+[y] Run   [e] Edit   [x] Explain   [n] Cancel
 ```
 
----
+| Key | Action | Security Behavior |
+| --- | --- | --- |
+| `y` / `Enter` (when default) | Execute proposed command | Passes Safety Shield, scope check, Blast-Radius Preview, Undo snapshot; records safe hits into `learned_translations` |
+| `e` | Edit command inline | Sends edited command to `assess_command` IPC RPC before execution; never bypasses safety checks |
+| `x` | Explain command offline | Hot-swaps `neuroshell-explain-lora.gguf` (`0 ms`), displays breakdown, returns to prompt |
+| `n` / `Esc` | Abort | Cancels with zero side effects and does not update semantic cache |
 
-## 4. Polyglot Parallel Test Orchestrator
+### Multi-Step Plan Prompt (`2–4` Steps)
 
-NeuroShell detects project manifests (`package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `pom.xml`, `build.gradle`) and runs parallel test runners:
-
-```bash
-# Auto-detect ecosystem and run test suite:
-test
-
-# Smart Git Impact Analysis (runs tests only for files touched in git):
-test changed
-
-# Polyglot repo filters:
-test python       # Runs pytest / unittest
-test node         # Runs npm test / vitest / jest
-test rust         # Runs cargo test
-test go           # Runs go test ./...
-test java         # Runs mvn test / gradle test
+```text
+[y] Run plan   [x] Explain steps   [n] Cancel
 ```
+
+- Multi-step plans always set `needs_confirmation: true`.
+- Pre-flight Blast-Radius and Scope validation runs across every step prior to step 1.
+- Execution stops immediately if any step returns a non-zero exit code.
 
 ---
 
-## 5. AI Directives & Output Pipes
+## 3. Built-In Slash Commands
 
-Pipe output from any command directly into AI models or trigger autonomous workflows:
-
-### A. Pipe Command Output to AI (`| @ai <query>`)
-```bash
-# Ask AI to summarize git commit logs:
-git log -n 10 --oneline | @ai summarize the major architectural changes in 3 bullets
-
-# Analyze build errors:
-npm run build | @ai what is causing the TypeScript compilation failure?
-
-# Inspect JSON payloads:
-curl -s https://api.github.com/users/octocat | @ai extract public repo count and bio
-```
-
-### B. Automatic Error Auto-Fixer (`| @fix`)
-```bash
-# Auto-diagnose and generate a 1-click fix command:
-cargo build | @fix
-python manage.py migrate | @fix
-```
-
-### C. Autonomous Multi-Step Agent Mode (`@agent <goal>`)
-```bash
-# Autonomous planner breaks the goal into verified safe steps:
-@agent create a full-stack Next.js and FastAPI app with SQLite database
-```
-
-### D. Deep Command Explanation (`@explain <cmd>`)
-```bash
-@explain tar -czvf archive.tar.gz /var/log/
-@explain awk -F: '{ print $1 }' /etc/passwd
-```
-
-### E. Cluster Command Broadcast (`@cluster <cmd>`)
-```bash
-# Broadcasts a command across all open split panes simultaneously:
-@cluster git pull origin main
-@cluster clear
-```
+| Command | Behavior |
+| --- | --- |
+| `/help` (or `help`) | Displays the native C++20 quick-reference box |
+| `/status`, `/doctor`, `/health` | Runs a bounded, read-only diagnostics check (`provider`, `model`, `edition`, `platform`, Tier-1/Tier-2 status) |
+| `/model` | Displays active Dual-Engine v2 model info (`neuroshell-coder-0.5b` + `bge-small-en-v1.5`) or selects compatible local config |
+| `/theme` | Opens terminal theme selector (`cyberpunk`, `tokyo_night`, `dracula`, `matrix`, `nord`, `monokai`, etc.) |
+| `/dlp` | Displays Viewport DLP redaction statistics and active secret rules |
+| `/mode`, `/edition`, `/standard`, `/scope` | Inspects active edition/session state and authorized scope |
+| `/plan start` | Enables read-only Plan Mode (blocks new command execution across native batch, Python, network, and mutating features) |
+| `/plan finish` | Exits Plan Mode and restores assessed execution |
+| `/repos`, `/gh`, `/github` | GitHub CLI (`gh`) repository/PR/issue helpers using explicit user-configured local `gh` auth |
+| `/download <url>` | Integrity-verified download staged beside destination with SHA-256 verification and resume support |
+| `/update` | Ed25519 signature-verified binary self-updater (fails closed unless build includes a provisioned release public key) |
+| `/config` | Inspects or updates runtime configuration settings in `~/.neuroshell/config.toml` |
 
 ---
 
-## 6. Universal Undo & Snapshot Controls
+## 4. Native Shell Shortcuts & Governance Utilities
 
-NeuroShell automatically captures pre-execution CoW/reflink snapshots before running destructive commands:
-
-```bash
-# Roll back the most recent operation:
-undo
-# or via slash command:
-/snapshots undo
-
-# List all available snapshots:
-/snapshots list
-
-# Create a manual named snapshot:
-/snapshots create "pre-refactor"
-```
-
----
-
-## 7. Kernel-Level Sandboxing Controls
-
-Confinement enforcement using Linux Landlock LSM + seccomp-BPF filters:
-
-```bash
-# Set sandboxing mode:
-/sandbox project      # Confines AI-translated commands only (default)
-/sandbox strict       # Confines all non-interactive commands
-/sandbox off          # Disables kernel sandboxing
-
-# Run a command unconfined explicitly:
-!sudo systemctl restart nginx
-```
+| Command | Category | Description |
+| --- | --- | --- |
+| `z <dir>` | Navigation | Fuzzy frecency jump to matching directory in history |
+| `..` / `...` / `cd -` | Navigation | Jump up 1 level / 2 levels / return to previous working directory |
+| `undo` / `undo list` | Rollback | Restore last transaction files from `~/.neuroshell/undo/` or list snapshots |
+| `ports` | Diagnostics | Display active TCP/UDP listening sockets & owning processes |
+| `wifi` | Diagnostics | Inspect active Wi-Fi interface / saved network info |
+| `specs` | Diagnostics | Summarize CPU, RAM, OS, and disk statistics |
+| `tasks` | Supervisor | List running supervised background workers & resource metrics |
+| `stop <name\|all>` | Supervisor | Terminate one worker or full process tree via Job Object / PGID |
+| `test` / `test changed` | Dev Workflow | Auto-detect and run project test suite (all or Git-changed files) |
+| `policy` | Governance | Inspect/set profile (`dev`/`staging`/`production`), role (`admin`/`developer`/`operator`/`viewer`), or export/verify audit CSV/JSON |
+| `scope show` / `scope reset` / `scope clear` / `scope add <ip/cidr>` | Governance | Manage session target scope |
+| `sync export [file]` / `sync import "file"` | Config Transfer | Transfer `~/.neuroshell/config.toml` locally with masked diff preview & backup retention |
 
 ---
 
-## 8. Remote SSH Execution (`nsh`)
+## 5. Keyboard Shortcuts (Native C++20 Host)
 
-Execute commands on remote systems with local safety verification and local DLP data scrubbing:
+| Key | Action |
+| --- | --- |
+| `Tab` | Accept ghost-text completion from SQLite FTS5 history / native completer |
+| `Ctrl+R` | Interactive FTS5 fuzzy command history search |
+| `Ctrl+U` | Toggle temporary Viewport DLP unmasking / re-masking |
+| `Ctrl+L` | Clear terminal screen cleanly |
+| `Ctrl+C` | Interrupt current foreground command (or cancel input line) |
+| `F1` | Open native Command Palette |
+| `Esc` | Cancel prompt / exit search or review |
 
-```bash
-# Interactive remote REPL:
-nsh user@hostname
-
-# One-shot command execution:
-nsh user@hostname "cat /etc/nginx/nginx.conf"
-
-# Auto-approve CAUTION/DANGER commands:
-nsh --yes user@hostname "docker restart web"
-```
-
----
-
-## 9. WASM Plugin Manager (`neuroshell-plugin`)
-
-Run third-party WebAssembly/WASI plugins inside an isolated sandbox with zero ambient authority:
-
-```bash
-# Install a plugin with interactive consent:
-neuroshell-plugin install ./formatter.wasm --yes
-
-# List installed plugins:
-neuroshell-plugin list
-
-# Inspect granted permissions:
-neuroshell-plugin info formatter
-
-# Execute plugin:
-neuroshell-plugin run formatter -- file.py
-
-# Uninstall plugin:
-neuroshell-plugin uninstall formatter
-```
+*(Note: In Python fallback REPL mode, `F2` displays session metrics & trace summary via `HelpSystem`.)*
 
 ---
 
-## 10. Model Context Protocol (MCP) Mode (`neuroshell-mcp`)
+## 6. CLI Flags (`NeuroShell.exe` / `neuroshell` & Companion Binaries)
 
-Run NeuroShell as an MCP-compliant JSON-RPC 2.0 tool server for AI agents (e.g. Claude Desktop, Cursor):
-
-```bash
-# Launch stdio server:
-neuroshell-mcp
-
-# Supported MCP Tools:
-# - neuroshell_translate: Translates NL to shell commands
-# - neuroshell_safety_check: Pre-execution risk assessment
-# - neuroshell_execute: Runs command through 4-layer safety shield
-# - neuroshell_undo: Rolls back recent file modifications
-```
-
----
-
-## 11. Intelligent Navigation & Jumper
-
-| Navigation Command | Description | Example |
-| :--- | :--- | :--- |
-| **`z <folder>`** | Smart Deep Jumper (Fuzzy Directory Jump) | `z neuro` $\rightarrow$ Jumps directly to project folder |
-| **`..`** | Move 1 folder up | `cd ..` |
-| **`...`** | Move 2 folders up | `cd ../..` |
-| **`....`** | Move 3 folders up | `cd ../../..` |
-| **`cd -`** | Return to previous directory | Jumps back to last working directory |
+| Invocation | Mode | Behavior |
+| --- | --- | --- |
+| `NeuroShell.exe` | Interactive TTY | Launches C++20 ConPTY host + async Python intelligence daemon |
+| `NeuroShell.exe --help` | Native Read-Only | Prints usage immediately with zero model load or daemon launch |
+| `NeuroShell.exe --version` | Native Read-Only | Prints `5.18.0` and exits `0` |
+| `NeuroShell.exe --slash /` | Native Read-Only | Lists supported slash directives and exits `0` |
+| `NeuroShell.exe --status` (or `--doctor`) | Bounded Diagnostics | Single read-only status RPC (`0` healthy, `1` unhealthy/missing; never loads SLM weights) |
+| `NeuroShell.exe -c "<cmd>"` | Non-Interactive | Evaluates and executes single command/request under active safety/policy rules |
+| `NeuroShell.exe --json "<cmd>"` | Structured JSON | Emits structured JSON result + exit code for scripts/automation |
+| `neuroshell-mcp` (or `python -m core.mcp_server`) | MCP Server | Runs newline-delimited JSON-RPC 2.0 MCP server over stdio (`docs/MCP_SERVER.md`) |
+| `neuroshell-plugin <subcmd>` | WASI Plugins | Manages capability-scoped `.wasm` plugins (`docs/PLUGINS.md`) |
 
 ---
 
-## 12. Complete Slash Command Directory
+## 7. JSON-RPC 2.0 IPC Methods (`core/ipc_server.py`)
 
-| Slash Command | Description |
-| :--- | :--- |
-| **`/help`**, **`/?`** | Displays interactive categorized documentation |
-| **`/api-key`** | Configure AI API keys (Groq, OpenAI, Gemini, Claude) |
-| **`/model`** | Interactive LLM model switcher menu |
-| **`/swarm`** | Orchestrates complex multi-agent goals across tools |
-| **`/agent`** | Autonomous agent mode with step-by-step approval |
-| **`/plan`** | Interactive planning mode |
-| **`/undo`**, **`/snapshots`** | File rollback & snapshot management |
-| **`/sandbox`** | Inspect & toggle Linux kernel sandboxing modes |
-| **`/scan`**, **`/security`** | Zero-trust security, CVE & secret scanner |
-| **`/theme`** | Interactive TrueColor color theme picker |
-| **`/config`** | Show, set, save, or reset configuration keys |
-| **`/profile`** | Switch workspace environment profiles |
-| **`/plugins`** | Manage WASM and Python extensions |
-| **`/dream`** | Trigger AutoDream memory consolidation |
-| **`/backup`** | Encrypted config & session backup export |
-| **`/record`** | Record terminal session stream for playback |
-| **`/clip`** | Manage clipboard intelligence |
-| **`/voice`** | Voice-to-command Whisper bridge |
-| **`/git`** | Git operations dashboard |
-| **`/notebook`** | Interactive command notebook & markdown exporter |
-| **`/stats`** | Execution performance & token usage metrics |
-| **`/update`** | In-place cryptographic self-updater |
-| **`/clear`** | Clear console viewport |
-| **`/exit`** | Clean shutdown of shell and child processes |
+Transport: Named Pipe `\\.\pipe\neuroshell_ipc` (Windows) or Unix Domain Socket `~/.neuroshell/ipc.sock` (`0600`, POSIX).
+
+| Method | Purpose | Notable Behavior |
+| --- | --- | --- |
+| `ping` | Liveness check | Non-blocking concurrent read path |
+| `status` | Daemon health | Reports `status`, `provider`, `model`, `edition`, `platform` |
+| `translate` | NL -> Command / Plan | Runs Tier-0 -> Cache -> Tier-1 (`BGE-Small`) -> Tier-2 (`Coder-0.5B`) or Multi-Step Planner; returns `command`, `steps`, `risk_level`, `source`, `confidence`, `latency_ms`, `explanation`, `needs_confirmation` |
+| `explain_command` | Offline Explanation | Hot-swaps `neuroshell-explain-lora.gguf` (`0 ms`), falls back safely to heuristic explanation if SLM disabled |
+| `assess_command` | Pre-Execution Assessment | Evaluates edited/proposed command via `PolicyEngine` + `SafetyChecker`; returns `allowed`, `risk_level`, `needs_confirmation`, `is_destructive`, `reason` |
+| `record_translation` | Semantic Cache Write | Persists verified non-destructive `(query, shell, command)` + `384-d` vector into `learned_translations` |
+| `diagnose_error` | Error Analysis & Fix | Runs `ErrorFixer` heuristics + `0 ms` Fixer LoRA; suppresses `BLOCKED` repairs |
+| `slash` | Stateful Slash Dispatch | Runs validated `/commands` (blocks security/training/backup mutations over IPC) |
+| `settings` | Runtime Settings Read/Write | Queries or updates runtime configuration manager |
+| `session` / `scope_check` / `scope_validate` | Session Scope Authority | Shared session edition, plan-mode state, and scope validation |
+| `ai_pipe` / `ai_pipe_stream` | Local Analysis Stream | Local SLM analysis with PII scrubbing (plus SHM ring token streaming) |
+| `agent_plan` | **Tombstoned** | Returns explicit retirement error (`"Agent planning is retired; use supported local commands."`) |
 
 ---
 
-## 13. Hotkeys & Keybindings
+## 8. Key Environment Variables
 
-| Key Combo | Function | Description |
-| :--- | :--- | :--- |
-| **`[F1]`** / **`[Ctrl+Shift+P]`** | **Command Palette** | Searchable overlay containing all commands & features |
-| **`[Ctrl+R]`** | **Ranked History Search** | SQLite FTS5 frecency + CWD ranked history search modal |
-| **`[Ctrl+T]`** | **New Tab** | Create a new isolated terminal tab |
-| **`[Ctrl+W]`** | **Close Tab** | Close currently active terminal tab |
-| **`[Up]` / `[Down]`** | **History Traversal** | Cycle through previous executed commands |
-| **`[Ctrl+C]`** | **Cancel Process** | Interrupt current foreground running task |
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `NEUROSHELL_MODEL_DIR` | `models/native_ai` | Override path to verified Dual-Engine v2 model bundle |
+| `NEUROSHELL_LLAMA_DIR` | `bin/llama` | Override path to `llama-server.exe` / `llama-server` directory |
+| `NEUROSHELL_DISABLE_SLM` | unset (`0`) | Set to `1` to force Tier-1 ONNX + rule/cache only (never spawns `llama-server`, disables Tier-2 multi-step fallback) |
+| `NEUROSHELL_SLM_BACKEND` | `cpu` (`[llm].slm_backend`) | Override Tier-2 backend (`cpu`, `vulkan`, `auto`) |
+| `NEUROSHELL_SHELL` | `powershell` (Win) / `bash` (POSIX) | Override target shell dialect (`powershell`, `cmd`, `bash`, `zsh`) |
+| `NEUROSHELL_DATA_DIR` | `~/.neuroshell` | Override config, SQLite `history.db`, `logs`, `undo`, `secrets` base directory |
+| `NEUROSHELL_IPC_ENDPOINT` | Default pipe/socket | Custom Named Pipe or Unix socket path for host <-> daemon |
+| `NEUROSHELL_POLICY_PROFILE` / `NEUROSHELL_USER_ROLE` | `dev` / `developer` | Initial safety profile and RBAC role |
+| `NEUROSHELL_MCP_ROLE` / `NEUROSHELL_MCP_READONLY` | `guest` / `0` | Per-client RBAC role or read-only mode for `neuroshell-mcp` |
+
+---
+
+## 9. Explicitly Retired Commands & Directives
+
+These directives remain documented solely so users migrating from legacy `v5.x` versions recognize their retirement behavior:
+
+| Legacy Directive | Former Behavior | Current `v5.18.0` Status |
+| --- | --- | --- |
+| `/api-key` | Configure Groq/OpenAI/Anthropic/Gemini/OpenRouter keys | **Retired** — notifies user that NeuroShell runs offline on local models |
+| `@agent <goal>` / `agent_plan` | Autonomous multi-turn agent & multi-agent swarm | **Retired** — replaced by user-confirmed Safe Multi-Step Planner (`2–4` steps) |
+| `<cmd> \| @ai ...` / `\| @fix` (cloud) | Remote LLM stdout piping | **Retired** for hosted LLMs — use interactive `[x] Explain`, automatic Smart Error Shield, or local `ai_pipe` |
+| `/plugins` | In-process arbitrary Python plugin loader | **Retired** — replaced by capability-scoped WASI tooling (`docs/PLUGINS.md`) |
+| `/cyber`, `/payload`, `/stage`, `/rag`, `/target`, `/report` | Offensive / cyber-toolkit automation | **Retired** from Standard Edition scope (`docs/CYBER_RETIREMENT_AUDIT_2026_11_10.md`) |
+| `/scrape`, `/harvest` | Automated bulk web scraping/harvesting | **Retired** (`docs/FEATURE_RETIREMENT_AUDIT_2026_11_10.md`) |
+| Conversational scheduler (`remind me every...`) | Natural-language cron / schtasks installer | **Retired** (`docs/SCHEDULER_RETIREMENT_AUDIT_2026_11_10.md`) |
+| `uvicorn server:app` | Browser HTTP/WebSocket terminal UI | **Retired** (`docs/WEB_ADAPTER_RETIREMENT_AUDIT_2026_11_10.md`) |

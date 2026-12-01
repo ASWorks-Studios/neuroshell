@@ -1,0 +1,87 @@
+{
+  "schema_version": 2,
+  "record_type": "local-artifact-integrity-observation",
+  "recorded_at_utc": "2026-11-27T08:35:00+00:00",
+  "project_repository": "https://github.com/ASWorks-Studios/neuroshell",
+  "provenance_document": "MODEL_PROVENANCE.md",
+  "source_model_directory": "models/native_ai",
+  "scope": "Dual-engine v2 runtime artifacts: Tier-1 BGE-Small INT8 ONNX (314 actions) + Tier-2 Qwen2.5-Coder-0.5B Q4_K_M (SFT+DPO) + r=8 0 ms hot-swap Multi-LoRA.",
+  "validation": {
+    "runtime_manifest_validated": true,
+    "runtime_manifest_schema_version": 2,
+    "encoding_contract": {
+      "dimension": 384,
+      "max_tokens": 128,
+      "output": "sentence_embedding",
+      "normalization": "l2",
+      "encoder": "bge-small-en-v1.5-int8",
+      "query_normalization": "slots-v2"
+    }
+  },
+  "reported_lineage": {
+    "tier1_base_model": "BAAI/bge-small-en-v1.5",
+    "tier1_license": "MIT",
+    "tier2_base_model": "Qwen/Qwen2.5-Coder-0.5B-Instruct",
+    "tier2_license": "Apache-2.0",
+    "slm_runtime": "ggml-org/llama.cpp b12785 (cpu-x64)",
+    "runtime_manifest_provenance_statement": "neuroshell-standard-5.18.0-bge-coder05b-v2"
+  },
+  "total_size_bytes": 439479519,
+  "artifacts": [
+    {
+      "file": "action_vectors.db",
+      "source_repository_path": "models/native_ai/action_vectors.db",
+      "size_bytes": 3125248,
+      "sha256": "c788cd14f173fbcc6284a27069c598d1f495a969835a0e6ad462ee6a67286876",
+      "manifest_sha256_match": true
+    },
+    {
+      "file": "bge_small_int8.onnx",
+      "source_repository_path": "models/native_ai/bge_small_int8.onnx",
+      "size_bytes": 33802239,
+      "sha256": "7907358b4675aa4b6aa5148bc1fb09631b3ad97cea034eb26604c96f1f119380",
+      "manifest_sha256_match": true
+    },
+    {
+      "file": "canonical_recipes.json",
+      "source_repository_path": "models/native_ai/canonical_recipes.json",
+      "size_bytes": 159033,
+      "sha256": "4ce8abdc4d31fd1ed6fa6e7b94e954f6add80aad376739796fa0873f782c373a",
+      "manifest_sha256_match": true
+    },
+    {
+      "file": "vocab.txt",
+      "source_repository_path": "models/native_ai/vocab.txt",
+      "size_bytes": 231508,
+      "sha256": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+      "manifest_sha256_match": true
+    },
+    {
+      "file": "neuroshell-coder-0.5b-q4_k_m.gguf",
+      "source_repository_path": "models/native_ai/neuroshell-coder-0.5b-q4_k_m.gguf",
+      "size_bytes": 397807616,
+      "sha256": "a0794280484aba98416eee7d7b2c182fc0bbfa9e62ba4443573ffc22e26d1eb2",
+      "manifest_sha256_match": true
+    },
+    {
+      "file": "neuroshell-fixer-lora.gguf",
+      "source_repository_path": "models/native_ai/neuroshell-fixer-lora.gguf",
+      "size_bytes": 2176416,
+      "sha256": "db8f869c8dbaed574644c8c395089a3918cd4c6433595aa845a4d75cb6585c80",
+      "manifest_sha256_match": true
+    },
+    {
+      "file": "neuroshell-explain-lora.gguf",
+      "source_repository_path": "models/native_ai/neuroshell-explain-lora.gguf",
+      "size_bytes": 2176416,
+      "sha256": "2b592718a925da7727f775c6b3178851c20bd11e6e4dc2f3ae3ccce2ef752cef",
+      "manifest_sha256_match": true
+    },
+    {
+      "file": "manifest.json",
+      "source_repository_path": "models/native_ai/manifest.json",
+      "size_bytes": 1043,
+      "sha256": "910bf8cc42afec4b4700fc7fbb1d397dc2fe102da9a1da71fad0fcb1da6f37c8"
+    }
+  ]
+}

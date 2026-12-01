@@ -1,19 +1,23 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Production Dual-Engine Cross-Platform IPC Server.
 Supports Windows Named Pipes (\\.\\pipe\\neuroshell_ipc) on NT and
 Unix Domain Sockets (~/.neuroshell/ipc.sock) on Linux & macOS.
-Full JSON-RPC 2.0 Specification Compliance, Multi-Client ThreadPool,
+Bounded JSON-RPC 2.0 request/notification support, Multi-Client ThreadPool,
 Dynamic Buffer Chunking, and DACL/Permission Access Control.
 """
 
 from __future__ import annotations
 
+import ctypes
 import json
+import math
 import os
+import re
 import select
 import socket
+import struct
 import sys
 import threading
 import time
@@ -21,13 +25,25 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from core.ipc_protocol import decode_message
+
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 if os.name == "nt":
-    import ctypes
-    from ctypes import wintypes
+    from core import windows_pipe
+
+    _kernel32 = windows_pipe.kernel32
 
 PIPE_NAME = r"\\.\pipe\neuroshell_ipc"
 UNIX_SOCKET_PATH = Path.home() / ".neuroshell" / "ipc.sock"
 BUFFER_SIZE = 65536
+MAX_BATCH_SIZE = 128
 MAX_PAYLOAD_SIZE = 10 * 1024 * 1024  # 10 MB max request threshold
 
 # Windows Constants
@@ -35,7 +51,7 @@ PIPE_ACCESS_DUPLEX = 0x00000003
 PIPE_TYPE_MESSAGE = 0x00000004
 PIPE_READMODE_MESSAGE = 0x00000002
 PIPE_WAIT = 0x00000000
-INVALID_HANDLE_VALUE = -1
+INVALID_HANDLE_VALUE = windows_pipe.INVALID_HANDLE_VALUE if os.name == "nt" else -1
 ERROR_PIPE_CONNECTED = 535
 ERROR_MORE_DATA = 234
 ERROR_BROKEN_PIPE = 109
@@ -48,12 +64,31 @@ class NamedPipeServer:
     Compliant with JSON-RPC 2.0 standard across Windows, Linux & macOS.
     """
 
-    def __init__(self, neuroshell_instance, max_workers: int = 16):
+    def __init__(self, neuroshell_instance, max_workers: int = 16, *,
+                 pipe_name: str | None = None, socket_path: Path | None = None,
+                 client_timeout: float = 30.0, local_authority: bool = False):
+        if (type(max_workers) is not int or not 1 <= max_workers <= 254
+                or type(client_timeout) not in (int, float)
+                or not math.isfinite(client_timeout) or client_timeout <= 0):
+            raise ValueError("IPC requires 1-254 workers and a positive client timeout")
         self.shell = neuroshell_instance
         self.max_workers = max_workers
+        endpoint = os.environ.get("NEUROSHELL_IPC_ENDPOINT")
+        self.pipe_name = pipe_name or (endpoint if os.name == "nt" else None) or PIPE_NAME
+        self.socket_path = socket_path or (Path(endpoint) if endpoint and os.name != "nt" else UNIX_SOCKET_PATH)
+        self.client_timeout = client_timeout
+        self.local_authority = local_authority
+        self._stopped = threading.Event()
+        self._socket_identity = None
+        self._start_error = ""
+        self._startup_complete = threading.Event()
+        self.owns_endpoint = False
         self.running = False
         self._listener_thread: threading.Thread | None = None
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="IPCWorker")
+        self._client_slots = threading.BoundedSemaphore(max_workers)
+        self._clients: set[Any] = set()
+        self._clients_lock = threading.Lock()
         # Phase 2 (v5.10): daemon → host token-stream ring (lazy attach — the
         # C++ host owns the ring; if it isn't running we degrade gracefully
         # to the blocking ai_pipe response).
@@ -65,69 +100,162 @@ class NamedPipeServer:
         # (slash-command mutation) now take the lock; read-mostly methods
         # (ping/status/translate/diagnose/ai_pipe) run concurrently.
         self._state_lock = threading.Lock()
-        self._STATEFUL_METHODS = frozenset({"slash"})
+        self._STATEFUL_METHODS = frozenset({"slash", "settings", "session", "scope_check", "scope_validate"})
         self._server_sock: socket.socket | None = None
+        self._models_loading = False
+        self._models_lock = threading.Lock()
 
     def start(self):
         """Start the IPC listener daemon on Windows or POSIX."""
         if self.running:
             return
+        if self._stopped.is_set():
+            raise RuntimeError("Create a new IPC server after stopping it")
         self.running = True
         if os.name == "nt":
             self._listener_thread = threading.Thread(
-                target=self._listen_loop_windows, daemon=True, name="IPCListenerWin"
+                target=self._serve, daemon=True, name="IPCListenerWin"
             )
         else:
             self._listener_thread = threading.Thread(
-                target=self._listen_loop_unix, daemon=True, name="IPCListenerUnix"
+                target=self._serve, daemon=True, name="IPCListenerUnix"
             )
         self._listener_thread.start()
+
+    def _serve(self):
+        try:
+            (self._listen_loop_windows if os.name == 'nt' else self._listen_loop_unix)()
+        except Exception as exc:
+            self._start_error = str(exc)
+        finally:
+            self.running = False
+            self._startup_complete.set()
+
+    def wait_started(self, timeout=5.0):
+        if not self._startup_complete.wait(timeout):
+            raise TimeoutError('IPC listener startup timed out')
+        return self.running and self.owns_endpoint
+
+    def active_client_count(self) -> int:
+        with self._clients_lock:
+            return len(self._clients)
+
+    def _acquired_endpoint(self):
+        self.owns_endpoint = True
+        if self.local_authority:
+            from core.scope_client import bind_local_server
+            bind_local_server(self)
+        self._startup_complete.set()
 
     def stop(self):
         """Gracefully terminate IPC server."""
         self.running = False
-        if os.name == "nt":
-            # Unblock ConnectNamedPipe
-            try:
-                with open(PIPE_NAME, "r+b"):
+        self._stopped.set()
+        with self._clients_lock:
+            for client in self._clients:
+                try:
+                    if os.name != "nt":
+                        client.shutdown(socket.SHUT_RDWR)
+                except OSError:
                     pass
-            except Exception:
-                pass
-        else:
+        if os.name != "nt":
             if self._server_sock:
                 try:
                     self._server_sock.close()
                 except Exception:
                     pass
             try:
-                UNIX_SOCKET_PATH.unlink(missing_ok=True)
+                if self._socket_identity is not None:
+                    current = self.socket_path.stat()
+                    if (current.st_dev, current.st_ino) == self._socket_identity:
+                        self.socket_path.unlink(missing_ok=True)
             except Exception:
                 pass
+        if self._listener_thread and self._listener_thread is not threading.current_thread():
+            self._listener_thread.join(timeout=2)
+        with self._stream_ring_lock:
+            if self._stream_ring is not None:
+                try:
+                    self._stream_ring.close()
+                except Exception:
+                    pass
+                self._stream_ring = None
         self._pool.shutdown(wait=False)
+        try:
+            from intelligence.local_slm import shutdown_local_slm
+            shutdown_local_slm()
+        except Exception:
+            pass
+
+    def _submit_client(self, handler, client):
+        """Bound active connections as well as workers; never queue open sockets."""
+        if self._stopped.is_set() or not self._client_slots.acquire(blocking=False):
+            if os.name == "nt":
+                _kernel32.DisconnectNamedPipe(client)
+                _kernel32.CloseHandle(client)
+            else:
+                client.close()
+            return
+        with self._clients_lock:
+            self._clients.add(client)
+
+        def run():
+            try:
+                handler(client)
+            finally:
+                with self._clients_lock:
+                    self._clients.discard(client)
+                self._client_slots.release()
+        try:
+            self._pool.submit(run)
+        except RuntimeError:
+            with self._clients_lock:
+                self._clients.discard(client)
+            self._client_slots.release()
+            if os.name == "nt":
+                _kernel32.DisconnectNamedPipe(client)
+                _kernel32.CloseHandle(client)
+            else:
+                client.close()
 
     # ── Unix Domain Sockets Engine (Linux / macOS) ────────────
 
     def _listen_loop_unix(self):
         """High-performance Unix Domain Socket listener with strict permissions."""
-        UNIX_SOCKET_PATH.parent.mkdir(parents=True, exist_ok=True)
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if UNIX_SOCKET_PATH.exists():
+        if self.socket_path.exists():
             try:
-                test_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                test_sock.connect(str(UNIX_SOCKET_PATH))
-                test_sock.close()
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as test_sock:
+                    test_sock.settimeout(1)
+                    test_sock.connect(str(self.socket_path))
+                self.running = False
+                self._start_error = "Another IPC server already owns this socket"
                 return  # Another active server is already bound
-            except (ConnectionRefusedError, OSError):
-                UNIX_SOCKET_PATH.unlink(missing_ok=True)
+            except ConnectionRefusedError:
+                self.socket_path.unlink(missing_ok=True)
+            except OSError as exc:
+                self.running = False
+                self._start_error = str(exc)
+                return
 
         old_umask = os.umask(0o077)
         try:
             self._server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._server_sock.bind(str(UNIX_SOCKET_PATH))
+            self._server_sock.bind(str(self.socket_path))
+            identity = self.socket_path.stat()
+            self._socket_identity = (identity.st_dev, identity.st_ino)
             self._server_sock.listen(128)
-            os.chmod(str(UNIX_SOCKET_PATH), 0o600)
+            os.chmod(str(self.socket_path), 0o600)
+        except OSError as exc:
+            self.running = False
+            self._start_error = str(exc)
+            self._server_sock.close()
+            return
         finally:
             os.umask(old_umask)
+
+        self._acquired_endpoint()
 
         while self.running:
             try:
@@ -135,142 +263,208 @@ class NamedPipeServer:
                 if not r or not self.running:
                     continue
                 client_sock, _ = self._server_sock.accept()
-                self._pool.submit(self._handle_unix_client, client_sock)
+                self._submit_client(self._handle_unix_client, client_sock)
             except Exception:
                 break
 
+    @staticmethod
+    def _verify_unix_peer(client_sock: socket.socket) -> bool:
+        """Verify connecting Unix socket peer runs as the same effective UID."""
+        if not isinstance(client_sock, socket.socket):
+            return True
+        if client_sock.family != getattr(socket, "AF_UNIX", -1):
+            return True
+        euid = getattr(os, "geteuid", None)
+        if euid is None:
+            return True
+        expected_uid = euid()
+        try:
+            if hasattr(socket, "SO_PEERCRED"):
+                creds = client_sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                _pid, peer_uid, _gid = struct.unpack("3i", creds)
+                return peer_uid == expected_uid
+            if hasattr(socket, "LOCAL_PEERCRED"):
+                # macOS/BSD xucred: uint32 cr_version, uint32 cr_uid, ...
+                raw = client_sock.getsockopt(0, socket.LOCAL_PEERCRED, 8)
+                _ver, peer_uid = struct.unpack("2I", raw[:8])
+                return peer_uid == expected_uid
+        except OSError:
+            return False
+        return True
+
     def _handle_unix_client(self, client_sock: socket.socket):
         """Handle streaming newline-delimited JSON-RPC over Unix socket."""
-        buffer = ""
+        buffer = b""
         try:
             with client_sock:
+                if not self._verify_unix_peer(client_sock):
+                    return
+                deadline = time.monotonic() + self.client_timeout
                 while self.running:
-                    data = client_sock.recv(65536).decode("utf-8", errors="replace")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    client_sock.settimeout(remaining)
+                    data = client_sock.recv(65536)
                     if not data:
                         break
                     buffer += data
 
-                    # DoS guard: an unbounded buffer previously allowed any
-                    # local client to exhaust daemon memory with a single
-                    # newline-free stream.
-                    if len(buffer) > MAX_PAYLOAD_SIZE:
-                        err = {
-                            "jsonrpc": "2.0",
-                            "error": {"code": -32600, "message": "Payload size exceeded"},
-                            "id": None,
-                        }
-                        client_sock.sendall((json.dumps(err) + "\n").encode("utf-8"))
-                        break
-
-                    while "\n" in buffer:
-                        line, buffer = buffer.split("\n", 1)
+                    while b"\n" in buffer:
+                        line, buffer = buffer.split(b"\n", 1)
+                        if len(line) > MAX_PAYLOAD_SIZE:
+                            client_sock.sendall(self._payload_error() + b"\n")
+                            return
                         if line.strip():
-                            resp = self._process_raw_json(line.strip())
+                            try:
+                                request = line.decode("utf-8", errors="strict")
+                            except UnicodeDecodeError:
+                                client_sock.sendall(b'{"jsonrpc":"2.0","error":{"code":-32700,"message":"Invalid UTF-8"},"id":null}\n')
+                                return
+                            resp = self._process_raw_json(request.strip())
                             if resp:
-                                client_sock.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                                client_sock.settimeout(self.client_timeout)
+                                client_sock.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                        deadline = time.monotonic() + self.client_timeout
+                    if len(buffer) > MAX_PAYLOAD_SIZE:
+                        client_sock.sendall(self._payload_error() + b"\n")
+                        return
         except Exception:
             pass
 
     # ── Windows Named Pipes Engine (Windows) ──────────────────
 
     def _listen_loop_windows(self):
-        """Windows Named Pipe accept loop."""
-        kernel32 = ctypes.windll.kernel32
-        while self.running:
-            h_pipe = kernel32.CreateNamedPipeW(
-                PIPE_NAME,
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-                self.max_workers,
-                BUFFER_SIZE,
-                BUFFER_SIZE,
-                0,
-                None,
-            )
+        """Windows Named Pipe accept loop with owner-only Protected DACL."""
+        kernel32 = _kernel32
+        sa, sd_ptr = windows_pipe.create_owner_only_security_attributes()
+        first = True
+        try:
+            while self.running:
+                h_pipe = kernel32.CreateNamedPipeW(
+                    self.pipe_name,
+                    PIPE_ACCESS_DUPLEX | windows_pipe.FILE_FLAG_OVERLAPPED |
+                    (windows_pipe.FILE_FLAG_FIRST_PIPE_INSTANCE if first else 0),
+                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | 0x8,  # reject remote clients
+                    self.max_workers + 1,
+                    BUFFER_SIZE,
+                    BUFFER_SIZE,
+                    0,
+                    ctypes.byref(sa),
+                )
 
-            if h_pipe == INVALID_HANDLE_VALUE:
-                time.sleep(0.1)
-                continue
+                if h_pipe == INVALID_HANDLE_VALUE:
+                    if first:
+                        self._start_error = "Cannot own the IPC pipe (another server may be running)"
+                        self.running = False
+                        return
+                    self._stopped.wait(0.1)
+                    continue
+                if first:
+                    self._acquired_endpoint()
+                first = False
+                try:
+                    windows_pipe.connect(h_pipe, self._stopped)
+                except OSError:
+                    kernel32.CloseHandle(h_pipe)
+                    continue
 
-            connected = kernel32.ConnectNamedPipe(h_pipe, None)
-            if not connected and kernel32.GetLastError() != ERROR_PIPE_CONNECTED:
-                kernel32.CloseHandle(h_pipe)
-                continue
+                if not self.running:
+                    kernel32.DisconnectNamedPipe(h_pipe)
+                    kernel32.CloseHandle(h_pipe)
+                    break
 
-            if not self.running:
-                kernel32.DisconnectNamedPipe(h_pipe)
-                kernel32.CloseHandle(h_pipe)
-                break
-
-            self._pool.submit(self._handle_win_client, h_pipe)
+                self._submit_client(self._handle_win_client, h_pipe)
+        finally:
+            windows_pipe.free_security_descriptor(sd_ptr)
 
     def _handle_win_client(self, h_pipe):
         """Process incoming messages from a connected Windows Named Pipe client."""
-        kernel32 = ctypes.windll.kernel32
-        read_buf = ctypes.create_string_buffer(BUFFER_SIZE)
-        bytes_read = wintypes.DWORD()
+        kernel32 = _kernel32
         chunks = []
         total_bytes = 0
-
+        rejected = False
+        deadline = time.monotonic() + self.client_timeout
         try:
             while self.running:
-                success = kernel32.ReadFile(
-                    h_pipe, read_buf, BUFFER_SIZE, ctypes.byref(bytes_read), None
-                )
-                err = kernel32.GetLastError()
-
-                if bytes_read.value > 0:
-                    chunks.append(read_buf.raw[: bytes_read.value])
-                    total_bytes += bytes_read.value
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                data, more = windows_pipe.read(h_pipe, BUFFER_SIZE, self._stopped,
+                                               remaining)
+                if rejected:
+                    # DisconnectNamedPipe discards unread outbound bytes, even
+                    # after WriteFile succeeds. Keep the terminal error queued
+                    # until the client closes or the fixed deadline expires.
+                    # Further input is discarded without dispatch or accumulation.
+                    continue
+                if data:
+                    chunks.append(data)
+                    total_bytes += len(data)
 
                     if total_bytes > MAX_PAYLOAD_SIZE:
-                        err_resp = json.dumps(
-                            {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Payload size exceeded"}, "id": None}
-                        ).encode("utf-8")
-                        self._write_win_pipe(h_pipe, err_resp)
-                        break
-
-                if success:
-                    full_payload = b"".join(chunks).decode("utf-8", errors="replace")
+                        self._write_win_pipe(h_pipe, self._payload_error())
+                        chunks.clear()
+                        rejected = True
+                        deadline = time.monotonic() + self.client_timeout
+                        continue
+                if not more:
+                    try:
+                        full_payload = b"".join(chunks).decode("utf-8", errors="strict")
+                    except UnicodeDecodeError:
+                        self._write_win_pipe(h_pipe, b'{"jsonrpc":"2.0","error":{"code":-32700,"message":"Invalid UTF-8"},"id":null}')
+                        chunks.clear()
+                        rejected = True
+                        deadline = time.monotonic() + self.client_timeout
+                        continue
                     chunks.clear()
                     total_bytes = 0
 
                     resp = self._process_raw_json(full_payload)
                     if resp:
-                        resp_bytes = json.dumps(resp).encode("utf-8")
+                        resp_bytes = json.dumps(resp, ensure_ascii=False).encode("utf-8")
                         self._write_win_pipe(h_pipe, resp_bytes)
-                elif err == ERROR_MORE_DATA:
-                    continue
-                elif err in (ERROR_BROKEN_PIPE, ERROR_NO_DATA):
-                    break
-                else:
-                    break
+                    deadline = time.monotonic() + self.client_timeout
+        except OSError:
+            pass  # timeout, cancellation, or a disconnected peer
         finally:
-            kernel32.FlushFileBuffers(h_pipe)
             kernel32.DisconnectNamedPipe(h_pipe)
             kernel32.CloseHandle(h_pipe)
 
     def _write_win_pipe(self, h_pipe, data: bytes):
         """Write response bytes into Windows pipe."""
-        kernel32 = ctypes.windll.kernel32
-        bytes_written = wintypes.DWORD()
-        kernel32.WriteFile(h_pipe, data, len(data), ctypes.byref(bytes_written), None)
+        windows_pipe.write(h_pipe, data, self._stopped, self.client_timeout)
+
+    @staticmethod
+    def _payload_error() -> bytes:
+        return b'{"jsonrpc":"2.0","error":{"code":-32600,"message":"Payload size exceeded"},"id":null}'
 
     # ── Unified JSON-RPC 2.0 Protocol Processing ──────────────
 
     def _process_raw_json(self, raw_str: str) -> dict | list | None:
         """Parse raw JSON string into single or batch request."""
         try:
-            parsed = json.loads(raw_str)
-        except json.JSONDecodeError:
+            parsed = decode_message(raw_str)
+        except (ValueError, UnicodeError):
             return {"jsonrpc": "2.0", "error": {"code": -32700, "message": "Parse error (Invalid JSON)"}, "id": None}
 
         if isinstance(parsed, list):
-            if not parsed:
+            if not parsed or len(parsed) > MAX_BATCH_SIZE:
                 return {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid batch request"}, "id": None}
-            responses = [self._execute_single_request(req) for req in parsed]
-            filtered = [r for r in responses if r is not None]
-            return filtered if filtered else None
+            deadline = time.monotonic() + 30.0
+            responses: list[dict[str, Any]] = []
+            for req in parsed:
+                if time.monotonic() > deadline:
+                    responses.append({
+                        "jsonrpc": "2.0",
+                        "error": {"code": -32000, "message": "Batch execution deadline exceeded"},
+                        "id": req.get("id") if isinstance(req, dict) else None,
+                    })
+                    break
+                resp = self._execute_single_request(req)
+                if resp is not None:
+                    responses.append(resp)
+            return responses if responses else None
         elif isinstance(parsed, dict):
             return self._execute_single_request(parsed)
         else:
@@ -284,6 +478,10 @@ class NamedPipeServer:
         req_id = req.get("id")
         is_notification = "id" not in req
 
+        if (isinstance(req_id, bool) or not isinstance(req_id, (str, int, float, type(None)))
+                or (isinstance(req_id, float) and not math.isfinite(req_id))):
+            return {"jsonrpc": "2.0", "error": {"code": -32600, "message": "Invalid request ID"}, "id": None}
+
         if req.get("jsonrpc") != "2.0":
             return {
                 "jsonrpc": "2.0",
@@ -294,7 +492,7 @@ class NamedPipeServer:
         method = req.get("method")
         params = req.get("params", {})
 
-        if not isinstance(method, str):
+        if not isinstance(method, str) or not method:
             return {
                 "jsonrpc": "2.0",
                 "error": {"code": -32600, "message": "Method must be a string"},
@@ -302,6 +500,8 @@ class NamedPipeServer:
             }
 
         if not isinstance(params, dict):
+            if is_notification:
+                return None
             return {
                 "jsonrpc": "2.0",
                 "error": {"code": -32602, "message": "Params must be an object"},
@@ -309,6 +509,21 @@ class NamedPipeServer:
             }
 
         try:
+            # Wait for module readiness OUTSIDE _state_lock so startup stalls
+            # never deadlock concurrent stateful callers.
+            if method not in ("ping", "readiness", "format_cyber_output"):
+                if hasattr(self.shell, "_wait_for_modules"):
+                    ready = self.shell._wait_for_modules(timeout=30.0)
+                elif hasattr(self.shell, "wait_for_modules"):
+                    ready = self.shell.wait_for_modules(timeout=30.0)
+                else:
+                    ready = True
+                if ready is False or isinstance(getattr(self.shell, "_load_error", None), str):
+                    if method == "status":
+                        result = {"status": "unavailable", "error": getattr(self.shell, "_load_error", None) or "Modules are still loading"}
+                        return None if is_notification else {"jsonrpc": "2.0", "result": result, "id": req_id}
+                    raise RuntimeError("NeuroShell modules are unavailable or still loading")
+
             if method in self._STATEFUL_METHODS:
                 with self._state_lock:
                     result = self._dispatch_method(method, params)
@@ -361,7 +576,50 @@ class NamedPipeServer:
             self._stream_ring = None
             return None
 
-    def _run_token_stream(self, stream_id: int, full_prompt: str, directive: str) -> dict:
+    @staticmethod
+    def _generation_result(response, directive: str) -> dict:
+        """Normalize the LLMResponse contract and legacy string providers."""
+        error = getattr(response, "error", "")
+        text = response if isinstance(response, str) else getattr(response, "text", "")
+        if error:
+            return {"response": f"AI analysis failed: {error}", "directive": directive, "error": True}
+        if not isinstance(text, str) or not text.strip():
+            return {"response": "No response generated.", "directive": directive, "error": True}
+        return {"response": text.strip(), "directive": directive}
+
+    def _try_local_slm_pipe(self, directive: str, safe_prompt: str, safe_input: str) -> dict | None:
+        if os.environ.get("NEUROSHELL_DISABLE_SLM", "").strip().lower() in {"1", "true", "yes"}:
+            return None
+        llm = getattr(self.shell, "llm", None)
+        is_avail = getattr(llm, "is_available", None)
+        if callable(is_avail) and is_avail() is not False:
+            return None
+        try:
+            from core.shell_syntax import shell_name
+            from intelligence.local_slm import get_local_slm
+
+            slm = get_local_slm()
+            if not slm.is_available():
+                return None
+            cfg = getattr(self.shell, "config", None)
+            target_shell = shell_name(getattr(cfg, "default_shell", None), sys.platform)
+            if directive == "@fix":
+                fix = slm.fix_error("", safe_input, shell=target_shell)
+                if fix and (fix.fix_command or fix.explanation):
+                    text = fix.fix_command if not fix.explanation else f"{fix.fix_command}\n{fix.explanation}".strip()
+                    return {"response": text, "directive": directive}
+            else:
+                text, _ = slm.explain_command(safe_input or safe_prompt, shell=target_shell)
+                if text:
+                    return {"response": text, "directive": directive}
+        except Exception:
+            return None
+        return None
+
+    def _run_token_stream(
+        self, stream_id: int, full_prompt: str, directive: str,
+        *, safe_prompt: str = "", safe_input: str = "",
+    ) -> dict:
         """Stream LLM tokens onto the SHM stream ring with cooperative cancel.
 
         Contract (mirrors cpp_engine/launcher/stream_reader.hpp):
@@ -377,6 +635,15 @@ class NamedPipeServer:
         from core.shm_bridge import FRAME_END, FRAME_ERROR, FRAME_TOKEN
 
         ring = self._get_stream_ring()
+        local_slm_res = self._try_local_slm_pipe(directive, safe_prompt or full_prompt, safe_input)
+        if local_slm_res is not None:
+            text = local_slm_res["response"]
+            if ring is not None:
+                ring.write_frame(FRAME_TOKEN, stream_id, text)
+                ring.write_frame(FRAME_END, stream_id, json.dumps({"cancelled": False, "tokens": 1}))
+                return {**local_slm_res, "streamed": True, "cancelled": False, "tokens": 1}
+            return {**local_slm_res, "streamed": False}
+
         system_prompt = (
             "You are NeuroShell AI Assistant. Provide precise, actionable developer analysis."
         )
@@ -384,11 +651,7 @@ class NamedPipeServer:
         if ring is None:
             # Graceful degradation: no ring, no streaming — behave like ai_pipe.
             response = self.shell.llm.generate(full_prompt, system_prompt=system_prompt)
-            return {
-                "response": (response or "").strip() or "No response generated.",
-                "directive": directive,
-                "streamed": False,
-            }
+            return {**self._generation_result(response, directive), "streamed": False}
 
         cancelled = threading.Event()
         chunks: list[str] = []
@@ -416,6 +679,10 @@ class NamedPipeServer:
             result = self.shell.llm.generate_streaming(
                 full_prompt, system_prompt=system_prompt, callback=on_token
             )
+            if getattr(result, "error", "") and not cancelled.is_set():
+                failure = self._generation_result(result, directive)
+                ring.write_frame(FRAME_ERROR, stream_id, failure["response"])
+                return {**failure, "streamed": True}
             full_text = "".join(chunks) or (getattr(result, "text", "") or "")
         except InterruptedError:
             full_text = "".join(chunks)
@@ -440,60 +707,223 @@ class NamedPipeServer:
             "tokens": len(chunks),
         }
 
+    def _model_status_snapshot(self) -> dict[str, Any]:
+        """Return non-blocking Tier-1/Tier-2 model readiness for desktop HUD."""
+        if getattr(self, "_models_loading", False):
+            return {
+                "tier1_ready": False,
+                "tier2_ready": False,
+                "model_state": "loading",
+                "model_label": "Model Loading...",
+                "models_dir": "",
+            }
+
+        tier1_ready = False
+        tier2_ready = False
+        models_dir = ""
+
+        try:
+            from intelligence.native_engine import get_native_engine
+
+            translator = getattr(self.shell, "translator", None)
+            eng = getattr(translator, "_native_engine", None) if translator is not None else None
+            if eng is None:
+                eng = get_native_engine()
+            st = eng.get_status() if hasattr(eng, "get_status") else {}
+            tier1_ready = bool(st.get("ready"))
+            models_dir = str(st.get("models_dir") or "")
+        except Exception:
+            tier1_ready = False
+
+        try:
+            from intelligence.local_slm import get_local_slm
+
+            slm = get_local_slm()
+            tier2_ready = bool(slm.is_available())
+            if not models_dir:
+                models_dir = str(getattr(slm, "models_dir", "") or "")
+        except Exception:
+            tier2_ready = False
+
+        if tier1_ready and tier2_ready:
+            model_state = "ready"
+            model_label = "Dual-Engine v2"
+        elif tier1_ready:
+            model_state = "tier1_only"
+            model_label = "BGE-Small (Tier-1)"
+        else:
+            model_state = "missing"
+            model_label = "Setup Required"
+
+        return {
+            "tier1_ready": tier1_ready,
+            "tier2_ready": tier2_ready,
+            "model_state": model_state,
+            "model_label": model_label,
+            "models_dir": models_dir,
+        }
+
     def _dispatch_method(self, method: str, params: dict) -> Any:
         """Route to NeuroShell sub-engines."""
-        if hasattr(self.shell, "_wait_for_modules"):
-            self.shell._wait_for_modules(timeout=30.0)
-        elif hasattr(self.shell, "wait_for_modules"):
-            self.shell.wait_for_modules(timeout=30.0)
+        if method == "ping":
+            return "pong"
+
+        if method == 'readiness':
+            event = getattr(self.shell, '_modules_ready', None)
+            failed = isinstance(getattr(self.shell, '_load_error', None), str)
+            status = 'failed' if failed else 'loading' if event is not None and not event.is_set() else 'ready'
+            return {'protocol': 1, 'status': status}
+
+        if method == "format_cyber_output":
+            return {"formatted": params.get("output", ""), "was_formatted": False,
+                    "error": "Cyber formatting and target ingestion are retired"}
 
         if method == "translate":
+            from core.command_policy import CommandPlan, assess_command
+            from intelligence.action_contract import destructive_command
             query = params.get("query", "")
-            if not hasattr(self.shell, "translator") or self.shell.translator is None:
-                return {
-                    "command": query,
-                    "explanation": "Direct shell passthrough",
-                    "risk_level": "SAFE",
-                    "confidence": 1.0,
-                }
-            translation = self.shell.translator.translate(query)
-            if translation and translation.command:
-                safety_fn = getattr(self.shell.safety, "check", getattr(self.shell.safety, "assess", None))
-                assessment = safety_fn(translation.command) if safety_fn else None
-                risk = "SAFE"
-                if assessment is not None and hasattr(assessment, "risk_level"):
-                    risk = getattr(assessment.risk_level, "value", "SAFE")
-                if getattr(translation, "is_destructive", False) and risk == "SAFE":
-                    risk = "DESTRUCTIVE"
+            if not isinstance(query, str) or len(query) > 10000:
+                return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
+                        "explanation": "Invalid translation request"}
+            translator = getattr(self.shell, "translator", None)
+            if translator is None:
+                return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
+                        "explanation": "Translation service is unavailable"}
+            from intelligence.translator import Translator
+            if isinstance(translator, Translator):
+                directory = os.path.abspath(str(params.get("cwd") or os.getcwd()))
+                if not os.path.isdir(directory):
+                    return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
+                            "explanation": "Working directory is unavailable"}
+                requested_shell = params.get("shell")
+                if requested_shell is not None:
+                    from core.shell_syntax import shell_name
+                    if not isinstance(requested_shell, str) or shell_name(requested_shell) not in {"powershell", "pwsh", "cmd", "bash", "sh", "zsh", "fish", "dash", "ksh"}:
+                        return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
+                                "explanation": "Unsupported shell"}
+                translator = translator.for_directory(
+                    directory,
+                    shell=requested_shell,
+                    screen_entities=params.get("screen_entities"),
+                )
+            translation = translator.translate(query)
+            suggestions = list(getattr(translation, "disambiguation", []) or [])
+            if not translation or not translation.command or getattr(translation, "needs_disambiguation", False):
+                return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
+                        "needs_clarification": bool(getattr(translation, "needs_disambiguation", False)),
+                        "suggestions": suggestions,
+                        "explanation": getattr(translation, "explanation", "Could not translate request")}
+            destructive = bool(getattr(translation, "is_destructive", False)) or destructive_command(translation.command)
+            target_cwd = str(params.get("cwd") or os.getcwd())
+            target_shell = str(params.get("shell") or getattr(getattr(self.shell, "config", None), "default_shell", ""))
+            source_name = str(getattr(translation, "source", "translation"))
+            from core.policy_engine import PolicyEngine
+            policy_obj = getattr(self.shell, "policy", None)
+            active_policy = policy_obj if isinstance(policy_obj, PolicyEngine) else None
+            safety_obj = getattr(self.shell, "safety", None)
 
+            raw_steps = list(getattr(translation, "steps", []) or [])
+            if getattr(translation, "is_multi_step", False) and raw_steps:
+                if not (2 <= len(raw_steps) <= 4):
+                    return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
+                            "explanation": "Multi-step plan step count out of bounds",
+                            "is_destructive": True, "needs_confirmation": True,
+                            "is_multi_step": False, "steps": []}
+                severity_rank = {"SAFE": 0, "CAUTION": 1, "DANGER": 2}
+                worst_risk = "SAFE"
+                step_payloads: list[dict] = []
+                for idx, step in enumerate(raw_steps, start=1):
+                    step_cmd = str(getattr(step, "command", "") or "")
+                    step_dest = bool(getattr(step, "is_destructive", False)) or destructive_command(step_cmd)
+                    step_plan = CommandPlan(
+                        step_cmd, target_cwd, target_shell, step_dest, float(translation.confidence), source_name
+                    )
+                    step_dec = assess_command(step_plan, safety_obj, active_policy)
+                    if not step_dec.allowed or step_dec.risk_level == "BLOCKED":
+                        return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
+                                "explanation": f"Step {idx} blocked: {step_dec.reason}",
+                                "is_destructive": True, "needs_confirmation": True,
+                                "is_multi_step": False, "steps": []}
+                    if severity_rank.get(step_dec.risk_level, 2) > severity_rank[worst_risk]:
+                        worst_risk = step_dec.risk_level
+                    step_payloads.append({
+                        "order": int(getattr(step, "order", idx) or idx),
+                        "command": step_cmd,
+                        "explanation": str(getattr(step, "explanation", "") or ""),
+                        "risk_level": step_dec.risk_level,
+                        "is_destructive": step_dest,
+                    })
+                combined_plan = CommandPlan(
+                    translation.command, target_cwd, target_shell,
+                    any(s["is_destructive"] for s in step_payloads),
+                    float(translation.confidence), source_name,
+                )
                 return {
-                    "command": translation.command,
+                    "command": combined_plan.command,
                     "explanation": translation.explanation,
-                    "risk_level": risk,
-                    "confidence": translation.confidence,
-                    "is_destructive": getattr(translation, "is_destructive", False),
+                    "risk_level": worst_risk,
+                    "confidence": combined_plan.confidence,
+                    "is_destructive": any(s["is_destructive"] for s in step_payloads),
+                    "needs_confirmation": True,
+                    "plan_id": combined_plan.fingerprint,
+                    "cwd": combined_plan.cwd,
+                    "shell": combined_plan.shell,
+                    "source": source_name,
+                    "latency_ms": round(float(getattr(getattr(translation, "provenance", None), "latency_ms", 0.0) or 0.0), 1),
+                    "is_multi_step": True,
+                    "steps": step_payloads,
                 }
-            return {
-                "command": "",
-                "explanation": getattr(translation, "explanation", "Could not translate natural language query"),
-                "risk_level": "SAFE",
-                "confidence": 0.0,
-            }
+
+            command_plan = CommandPlan(translation.command, target_cwd, target_shell,
+                                       destructive, float(translation.confidence), source_name)
+            decision = assess_command(
+                command_plan,
+                safety_obj,
+                active_policy,
+            )
+            return {"command": command_plan.command if decision.allowed else "",
+                    "explanation": translation.explanation if decision.allowed else decision.reason,
+                    "risk_level": decision.risk_level, "confidence": command_plan.confidence,
+                    "is_destructive": destructive, "needs_confirmation": decision.needs_confirmation,
+                    "needs_clarification": False,
+                    "suggestions": suggestions,
+                    "plan_id": command_plan.fingerprint, "cwd": command_plan.cwd, "shell": command_plan.shell,
+                    "source": source_name,
+                    "latency_ms": round(float(getattr(getattr(translation, "provenance", None), "latency_ms", 0.0) or 0.0), 1)}
 
         elif method == "slash":
             cmd = params.get("command", "")
-            handled = self.shell._handle_slash_command(cmd)
-            return {"handled": handled, "command": cmd}
-
-        elif method == "format_cyber_output":
-            command = params.get("command", "")
-            output = params.get("output", "")
-            try:
-                from editions.cyber.cyber_formatter import CyberFormatter
-                formatted = CyberFormatter.auto_format(command, output)
-                return {"formatted": formatted, "was_formatted": formatted != output}
-            except Exception as e:
-                return {"formatted": output, "was_formatted": False, "error": str(e)}
+            directory = params.get("cwd", "")
+            if directory == "":
+                directory = os.getcwd()
+            if (not isinstance(cmd, str) or not cmd.startswith("/") or len(cmd) > 10000
+                or any(char in cmd for char in ('\x00', '\r', '\n'))
+                or not isinstance(directory, str) or not os.path.isabs(directory) or not os.path.isdir(directory)):
+                return {"handled": False, "command": cmd if isinstance(cmd, str) else "", "output": "",
+                        "error": "Invalid slash command or working directory"}
+            # Disallow control-plane/destructive mutations over IPC that could bypass safety or execute unapproved writes.
+            _ipc_restricted_slash = re.compile(
+                r"^/(?:"
+                r"config\s+set\s+safety\."
+                r"|train(?:\s|$)"
+                r"|backup\s+restore(?:\s|$)"
+                r"|git\s+(?:clone|commit|push|pull)(?:\s|$)"
+                r")",
+                re.IGNORECASE,
+            )
+            if _ipc_restricted_slash.match(cmd.strip()):
+                return {"handled": False, "command": cmd, "output": "",
+                        "error": "Command is restricted to the local interactive console"}
+            from core.request_context import command_errors, command_request
+            with command_request(os.path.abspath(directory)) as buf:
+                handled = self.shell._handle_slash_command(cmd)
+                errors = command_errors()
+            return {
+                "handled": handled,
+                "command": cmd,
+                "output": buf.getvalue(),
+                "error": "\n".join(errors),
+            }
 
         elif method == "diagnose_error":
             command = params.get("command", "")
@@ -510,6 +940,15 @@ class NamedPipeServer:
                     auto_fix = getattr(fix_result, "fix_command", "") or getattr(fix_result, "fixed_command", "")
                     explanation = getattr(fix_result, "explanation", "") or getattr(fix_result, "root_cause", "Command failed with error")
                     category = getattr(fix_result, "root_cause", "") or getattr(fix_result, "category", "execution_error")
+                    if auto_fix:
+                        safety = getattr(self.shell, "safety", None)
+                        if safety is not None:
+                            try:
+                                from intelligence.safety import RiskLevel
+                                if safety.check(auto_fix).risk_level == RiskLevel.BLOCKED:
+                                    auto_fix = ""
+                            except Exception:
+                                auto_fix = ""
                     return {
                         "category": category,
                         "root_cause": explanation,
@@ -527,66 +966,49 @@ class NamedPipeServer:
             }
 
         elif method == "agent_plan":
-            task = params.get("task", "")
-
-            try:
-                planner = getattr(self.shell, "agent", None)
-                if not planner:
-                    from intelligence.agent import AgentPlanner
-                    planner = AgentPlanner(self.shell.llm, self.shell.executor, self.shell.safety)
-                plan = planner.plan(task)
-                if plan and hasattr(plan, "steps") and plan.steps:
-                    steps_data = [
-                        {
-                            "order": getattr(s, "order", idx + 1),
-                            "command": getattr(s, "command", str(s)),
-                            "description": getattr(s, "description", ""),
-                            "risk": "CAUTION" if getattr(s, "is_destructive", False) else "SAFE",
-                        }
-                        for idx, s in enumerate(plan.steps)
-                    ]
-                    if steps_data:
-                        return {
-                            "plan_id": getattr(plan, "plan_id", "plan_1"),
-                            "task": task,
-                            "steps": steps_data,
-                        }
-            except Exception:
-                pass
-
-            # Fallback simple 1-step plan
-            trans = self.shell.translator.translate(task)
-            cmd = getattr(trans, "command", "") or task
-            return {
-                "plan_id": "plan_fallback",
-                "task": task,
-                "steps": [
-                    {"order": 1, "command": cmd, "description": "Execute requested operation", "risk": "SAFE"}
-                ],
-            }
+            return {"task": params.get("task", ""), "steps": [],
+                    "error": "Agent planning is retired; use supported local commands."}
 
         elif method == "ai_pipe":
             directive = params.get("directive", "@ai")
             prompt = params.get("prompt", "Analyze the following command output:")
             input_text = params.get("input_text", "")
+            if not isinstance(directive, str) or not isinstance(prompt, str) or not isinstance(input_text, str):
+                raise ValueError("directive, prompt, and input_text must be strings")
+            if len(directive) > 64 or len(prompt) > 4000 or len(input_text) > 200_000:
+                raise ValueError("ai_pipe input exceeds size limits")
+            try:
+                from intelligence.pii_scrubber import scrub
+                safe_input = scrub(input_text[-4000:])
+                safe_prompt = scrub(prompt)
+            except Exception:
+                safe_input = input_text[-4000:]
+                safe_prompt = prompt
 
-            full_prompt = f"{prompt}\n\n```\n{input_text[-4000:]}\n```"
+            full_prompt = f"{safe_prompt}\n\n```\n{safe_input}\n```"
             if directive == "@fix":
-                full_prompt = f"Analyze the following compiler / execution error and provide ONLY the corrected command or patch instructions:\n\n```\n{input_text[-4000:]}\n```"
+                full_prompt = f"Analyze the following compiler / execution error and provide ONLY the corrected command or patch instructions:\n\n```\n{safe_input}\n```"
 
             try:
-                response = self.shell.llm.generate(
-                    full_prompt,
-                    system_prompt="You are NeuroShell AI Assistant. Provide precise, actionable developer analysis."
-                )
-                return {
-                    "response": response.strip() if response else "No response generated.",
-                    "directive": directive,
-                }
+                result = self._try_local_slm_pipe(directive, safe_prompt, safe_input)
+                if result is None:
+                    response = self.shell.llm.generate(
+                        full_prompt,
+                        system_prompt="You are NeuroShell AI Assistant. Provide precise, actionable developer analysis."
+                    )
+                    result = self._generation_result(response, directive)
+                try:
+                    from intelligence.pii_scrubber import scrub
+                    if isinstance(result.get("response"), str):
+                        result["response"] = scrub(result["response"])
+                except Exception:
+                    pass
+                return result
             except Exception as exc:
                 return {
                     "response": f"AI analysis failed: {str(exc)}",
                     "directive": directive,
+                    "error": True,
                 }
 
         elif method == "ai_pipe_stream":
@@ -598,61 +1020,227 @@ class NamedPipeServer:
             prompt = params.get("prompt", "Analyze the following command output:")
             input_text = params.get("input_text", "")
             stream_id = params.get("stream_id", 0)
-            if not isinstance(stream_id, int) or not (0 < stream_id <= 0xFFFFFFFF):
+            if not isinstance(directive, str) or not isinstance(prompt, str) or not isinstance(input_text, str):
+                raise ValueError("directive, prompt, and input_text must be strings")
+            if len(directive) > 64 or len(prompt) > 4000 or len(input_text) > 200_000:
+                raise ValueError("ai_pipe_stream input exceeds size limits")
+            if type(stream_id) is not int or not (0 < stream_id <= 0xFFFFFFFF):
                 raise ValueError("stream_id must be a positive uint32")
+            try:
+                from intelligence.pii_scrubber import scrub
+                safe_input = scrub(input_text[-4000:])
+                safe_prompt = scrub(prompt)
+            except Exception:
+                safe_input = input_text[-4000:]
+                safe_prompt = prompt
 
-            full_prompt = f"{prompt}\n\n```\n{input_text[-4000:]}\n```"
+            full_prompt = f"{safe_prompt}\n\n```\n{safe_input}\n```"
             if directive == "@fix":
                 full_prompt = (
                     "Analyze the following compiler / execution error and provide "
-                    f"ONLY the corrected command or patch instructions:\n\n```\n{input_text[-4000:]}\n```"
+                    f"ONLY the corrected command or patch instructions:\n\n```\n{safe_input}\n```"
                 )
 
-            return self._run_token_stream(stream_id, full_prompt, directive)
+            return self._run_token_stream(
+                stream_id, full_prompt, directive,
+                safe_prompt=safe_prompt, safe_input=safe_input,
+            )
 
-        elif method == "ping":
-            return "pong"
+        elif method in {'session', 'scope_check', 'scope_validate'}:
+            manager = getattr(self.shell, 'session_state', None)
+            if manager is None:
+                raise RuntimeError('Session state unavailable; restart the Python service')
+            if method == 'scope_validate':
+                if set(params) != {'kind', 'value'}:
+                    raise ValueError('scope_validate requires kind and value')
+                return manager.validate(params['kind'], params['value'])
+            if method == 'scope_check':
+                if 'command' not in params or set(params) - {'command', 'cyber'}:
+                    raise ValueError('scope_check requires a command')
+                return manager.check(params['command'], params.get('cyber', False))
+            return manager.update(params) if params else manager.snapshot()
+
+        elif method == "settings":
+            manager = getattr(self.shell, 'runtime_settings', None)
+            if manager is None:
+                raise RuntimeError('Settings service is unavailable; restart the Python service')
+            return manager.update(params) if params else manager.snapshot()
 
         elif method == "status":
+            snap = self._model_status_snapshot()
             return {
                 "status": "ready",
-                "provider": getattr(self.shell.config.llm, "provider", "unknown"),
-                "model": getattr(self.shell.config.llm, "model", "unknown"),
+                "provider": getattr(getattr(self.shell, "config", None), "llm", None)
+                and getattr(self.shell.config.llm, "provider", "unknown")
+                or "local",
+                "model": snap["model_label"],
+                "edition": getattr(self.shell, "edition", "standard"),
                 "platform": sys.platform,
+                "tier1_ready": snap["tier1_ready"],
+                "tier2_ready": snap["tier2_ready"],
+                "model_state": snap["model_state"],
+                "models_dir": snap["models_dir"],
             }
+
+        elif method == "reload_models":
+            with self._models_lock:
+                self._models_loading = True
+                try:
+                    from intelligence.local_slm import reload_local_slm
+                    from intelligence.native_engine import reload_native_engine
+
+                    engine = reload_native_engine()
+                    reload_local_slm()
+                    translator = getattr(self.shell, "translator", None)
+                    if translator is not None:
+                        translator._native_engine = engine
+                finally:
+                    self._models_loading = False
+            snap = self._model_status_snapshot()
+            return {
+                "status": "ready",
+                "provider": getattr(getattr(self.shell, "config", None), "llm", None)
+                and getattr(self.shell.config.llm, "provider", "unknown")
+                or "local",
+                "model": snap["model_label"],
+                "edition": getattr(self.shell, "edition", "standard"),
+                "platform": sys.platform,
+                "tier1_ready": snap["tier1_ready"],
+                "tier2_ready": snap["tier2_ready"],
+                "model_state": snap["model_state"],
+                "models_dir": snap["models_dir"],
+            }
+
+        elif method == "explain_command":
+            command = str(params.get("command") or "").strip()
+            shell = str(params.get("shell") or getattr(getattr(self.shell, "config", None), "default_shell", "powershell"))
+            if not command or len(command) > 4000 or "\x00" in command:
+                raise ValueError("Invalid command to explain")
+            llm_cfg = getattr(getattr(self.shell, "config", None), "llm", None)
+            slm_allowed = (
+                os.environ.get("NEUROSHELL_DISABLE_SLM", "").strip().lower() not in {"1", "true", "yes"}
+                and (llm_cfg is None or getattr(llm_cfg, "slm_enabled", True))
+            )
+            if slm_allowed:
+                try:
+                    from intelligence.local_slm import get_local_slm
+                    slm = get_local_slm()
+                    if slm.is_available():
+                        expl, ms = slm.explain_command(command, shell=shell)
+                        if expl:
+                            return {"explanation": expl, "latency_ms": round(ms, 1), "source": "explainer_lora"}
+                except Exception:
+                    pass
+            safety = getattr(self.shell, "safety", None)
+            risk_hint = safety.check(command).reason if safety else "Inspect arguments and flags before running."
+            return {"explanation": f"Runs in {shell}: {risk_hint}", "latency_ms": 0.1, "source": "heuristic"}
+
+        elif method == "assess_command":
+            from core.command_policy import CommandPlan, assess_command
+            from core.policy_engine import PolicyEngine
+            from intelligence.action_contract import destructive_command
+            command = str(params.get("command") or "").strip()
+            if not command or len(command) > 10000 or "\x00" in command:
+                return {"allowed": False, "risk_level": "BLOCKED", "needs_confirmation": True,
+                        "is_destructive": True, "reason": "Empty or invalid command"}
+            cwd = str(params.get("cwd") or os.getcwd())
+            shell = str(params.get("shell") or getattr(getattr(self.shell, "config", None), "default_shell", "powershell"))
+            destructive = destructive_command(command)
+            plan = CommandPlan(command, cwd, shell, destructive, 1.0, "user_edit")
+            policy_obj = getattr(self.shell, "policy", None)
+            active_policy = policy_obj if isinstance(policy_obj, PolicyEngine) else None
+            decision = assess_command(plan, getattr(self.shell, "safety", None), active_policy)
+            return {
+                "allowed": bool(decision.allowed),
+                "risk_level": decision.risk_level,
+                "needs_confirmation": bool(decision.needs_confirmation),
+                "is_destructive": destructive,
+                "reason": decision.reason,
+            }
+
+        elif method == "record_translation":
+            query = str(params.get("query") or "").strip()
+            command = str(params.get("command") or "").strip()
+            shell = str(params.get("shell") or getattr(getattr(self.shell, "config", None), "default_shell", "powershell"))
+            exit_code = int(params.get("exit_code", 0) or 0)
+            translator = getattr(self.shell, "translator", None)
+            recorded = False
+            if translator is not None:
+                if hasattr(translator, "set_last_execution"):
+                    translator.set_last_execution(command, exit_code)
+                if exit_code == 0 and query and command and hasattr(translator, "record_successful_translation"):
+                    recorded = bool(translator.record_successful_translation(query, command, shell=shell))
+            return {"recorded": recorded}
 
         else:
             raise KeyError(f"Unsupported method '{method}'")
 
 
+def _runtime_fingerprint() -> tuple[tuple[str, int, int], ...]:
+    """Capture mtime/size of core daemon/model files to auto-recycle stale processes."""
+    root = Path(__file__).resolve().parent.parent
+    watched = (
+        "models/native_ai/manifest.json",
+        "core/ipc_server.py",
+        "intelligence/translator.py",
+        "intelligence/native_engine.py",
+        "intelligence/local_slm.py",
+        "intelligence/safety.py",
+        "config.py",
+    )
+    entries: list[tuple[str, int, int]] = []
+    for rel in watched:
+        path = root / rel
+        try:
+            st = path.stat()
+            entries.append((rel, int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            entries.append((rel, -1, -1))
+    return tuple(entries)
+
+
 if __name__ == "__main__":
     import time
+
     from main import NeuroShell
 
-    # Check if a daemon is already alive on the pipe
-    if os.name == "nt":
-        try:
-            with open(PIPE_NAME, "r+b", buffering=0) as f:
-                f.write(b'{"jsonrpc":"2.0","method":"ping","id":1}\n')
-                resp = f.read(1024)
-                if b"pong" in resp:
-                    print("NeuroShell IPC daemon is already running.")
-                    sys.exit(0)
-        except Exception:
-            pass
+    app = NeuroShell(start_ipc=False)
+    # One listener owns the endpoint; a second process fails ownership without
+    # making a blocking probe against the existing daemon.
+    server = NamedPipeServer(app, local_authority=True)
+    app.ipc_server = server
+    server.start()
 
-    app = NeuroShell()
-    if hasattr(app, "wait_for_modules"):
-        app.wait_for_modules(timeout=30.0)
+    def _warm_local_models() -> None:
+        with server._models_lock:
+            server._models_loading = True
+            try:
+                from intelligence.local_slm import get_local_slm
+                from intelligence.native_engine import get_native_engine
 
-    server = getattr(app, "ipc_server", None)
-    if server is None:
-        server = NamedPipeServer(app)
-        server.start()
+                engine = get_native_engine()
+                get_local_slm()
+                translator = getattr(app, "translator", None)
+                if translator is not None:
+                    translator._native_engine = engine
+            except Exception:
+                pass
+            finally:
+                server._models_loading = False
+
+    threading.Thread(target=_warm_local_models, daemon=True, name="ModelWarmup").start()
+    boot_fingerprint = _runtime_fingerprint()
+    ticks = 0
 
     try:
-        while True:
+        while server.running:
             time.sleep(1)
+            ticks += 1
+            if ticks % 2 == 0 and server.active_client_count() == 0:
+                if _runtime_fingerprint() != boot_fingerprint:
+                    break
     except (KeyboardInterrupt, SystemExit):
-        if server:
-            server.stop()
+        pass
+    finally:
+        server.stop()
+        app._stop_background_services()

@@ -6,6 +6,7 @@
 #include <vector>
 #include <iostream>
 #include <algorithm>
+#include <cctype>
 #include <functional>
 
 namespace neuroshell {
@@ -21,17 +22,24 @@ class InTerminalCommandPalette {
 private:
     std::vector<PaletteCommand> commands_;
 
+    static std::string ToLowerAscii(const std::string& input) {
+        std::string out = input;
+        std::transform(out.begin(), out.end(), out.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return out;
+    }
+
 public:
     InTerminalCommandPalette() {
         commands_ = {
             {"🎨 Switch Theme", "Change TrueColor ANSI color scheme", "Appearance", "/theme"},
-            {"🔑 Configure API Key", "Interactive AES-128 key setup for Groq/OpenAI/Claude", "LLM", "/api-key"},
-            {"🤖 Model Selector", "Switch active LLM model (Llama-3.3, GPT-4o, Claude)", "LLM", "/model"},
+            {"📊 Runtime Status", "Inspect local ONNX model, safety shield, and runtime health", "System", "/status"},
+            {"↩️ Undo Last Change", "Restore files from the most recent atomic snapshot", "Safety", "/undo"},
             {"🛡️ Viewport Secret DLP Status", "Inspect real-time credential masking engine", "Security", "/dlp"},
             {"🔓 Toggle Secret Unmask", "Temporarily reveal/hide masked credentials", "Security", "/unmask"},
             {"🪟 Vertical Split Pane", "Split viewport vertically (side-by-side terminal)", "Layout", "/vsplit"},
             {"🪟 Horizontal Split Pane", "Split viewport horizontally (stacked terminal)", "Layout", "/hsplit"},
-            {"📡 Broadcast Cluster Command", "Run command simultaneously across all split panes", "Swarm", "@cluster "},
+            {"📡 Broadcast Cluster Command", "Run command simultaneously across all split panes", "Cluster", "@cluster "},
             {"💾 Export Session Recording", "Save 50k-line session to Asciinema v2 (.cast)", "Audit", "/export-session"},
             {"🔖 Saved Directory Bookmarks", "List all pinned folder bookmarks", "Navigation", "bookmarks"},
             {"🌐 Show Wi-Fi Passwords", "Display clean table of all saved Wi-Fi keys", "DevOps", "show wifi passwords"},
@@ -51,19 +59,14 @@ public:
 
     std::vector<PaletteCommand> Search(const std::string& query) const {
         if (query.empty()) return commands_;
-        std::string lowerQ = query;
-        std::transform(lowerQ.begin(), lowerQ.end(), lowerQ.begin(), ::tolower);
+        std::string lowerQ = ToLowerAscii(query);
 
         std::vector<PaletteCommand> results;
         for (const auto& cmd : commands_) {
-            std::string lowerTitle = cmd.title;
-            std::string lowerDesc = cmd.description;
-            std::string lowerCat = cmd.category;
-            std::string lowerAction = cmd.action_command;
-            std::transform(lowerTitle.begin(), lowerTitle.end(), lowerTitle.begin(), ::tolower);
-            std::transform(lowerDesc.begin(), lowerDesc.end(), lowerDesc.begin(), ::tolower);
-            std::transform(lowerCat.begin(), lowerCat.end(), lowerCat.begin(), ::tolower);
-            std::transform(lowerAction.begin(), lowerAction.end(), lowerAction.begin(), ::tolower);
+            std::string lowerTitle = ToLowerAscii(cmd.title);
+            std::string lowerDesc = ToLowerAscii(cmd.description);
+            std::string lowerCat = ToLowerAscii(cmd.category);
+            std::string lowerAction = ToLowerAscii(cmd.action_command);
 
             if (lowerTitle.find(lowerQ) != std::string::npos ||
                 lowerDesc.find(lowerQ) != std::string::npos ||

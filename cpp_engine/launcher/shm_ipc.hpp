@@ -222,13 +222,19 @@ public:
     bool write_message(std::string_view payload) {
         if (!is_connected_ || !header_) return false;
 
+        if (payload.size() > (SHM_RING_CAPACITY / 2) - 4) return false; // Prevent uint32_t truncation / oversized packet
         uint32_t len = static_cast<uint32_t>(payload.size());
-        if (len + 4 > SHM_RING_CAPACITY / 2) return false; // Packet too large
 
         uint64_t w = header_->write_cursor.load(std::memory_order_relaxed);
         uint64_t r = header_->read_cursor.load(std::memory_order_acquire);
 
-        if ((w - r) + len + 4 > SHM_RING_CAPACITY) {
+        if (w < r) {
+            // Recover from corrupted/desynced cursors without unsigned underflow.
+            header_->read_cursor.store(w, std::memory_order_release);
+            r = w;
+        }
+        uint64_t used = w - r;
+        if (used > SHM_RING_CAPACITY || static_cast<uint64_t>(len) + 4 > SHM_RING_CAPACITY - used) {
             return false; // Ring full → backpressure
         }
 
@@ -250,12 +256,18 @@ public:
 
         if (r >= w) return false; // Empty
 
+        uint64_t available = w - r;
+        if (available < 4) {
+            header_->read_cursor.store(w, std::memory_order_release);
+            return false;
+        }
+
         uint8_t len_le[4];
         ring_read(r, len_le, 4);
         uint32_t len = 0;
         std::memcpy(&len, len_le, 4);
 
-        if (len > SHM_RING_CAPACITY / 2 || r + 4 + len > w) {
+        if (len > SHM_RING_CAPACITY / 2 || static_cast<uint64_t>(len) + 4 > available) {
             // Corrupt / desynced — fast-forward to writer position.
             header_->read_cursor.store(w, std::memory_order_release);
             return false;

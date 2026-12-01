@@ -6,27 +6,15 @@ Comprehensive Test Suite for Advanced Terminal Capabilities:
 - Dynamic Intelligence Translations for Downloads and Scraping (intelligence/translator.py)
 """
 
-import os
-import platform
-import sys
+import io
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import MagicMock, patch
-import io
+from urllib.response import addinfourl
 
-from ui.table_formatter import AdaptiveTableFormatter, ColumnSpec, strip_ansi
-from operations.downloader import UniversalDownloader, DownloadResult
-from operations.scraper import (
-    WebScraper,
-    PageScrapeResult,
-    ScrapedTable,
-    ScrapedLink,
-    CleanTextExtractor,
-    TableExtractor,
-    LinkExtractor,
-)
 from intelligence.translator import Translator
+from operations.downloader import UniversalDownloader
+from ui.table_formatter import AdaptiveTableFormatter, strip_ansi
 
 
 class TestAdaptiveTableFormatter(unittest.TestCase):
@@ -153,14 +141,14 @@ class TestUniversalDownloader(unittest.TestCase):
     def test_file_download_with_sha256(self, mock_urlopen):
         """Direct file streaming computes SHA-256 and handles content headers."""
         fake_content = b"NeuroShell Test File Payload 1234567890"
-        mock_resp = MagicMock()
-        mock_resp.headers = {
+        headers = {
             "Content-Length": str(len(fake_content)),
             "Content-Disposition": 'attachment; filename="test_doc.pdf"'
         }
-        mock_resp.read.side_effect = [fake_content, b""]
-        mock_resp.__enter__.return_value = mock_resp
-        mock_urlopen.return_value = mock_resp
+        mock_urlopen.side_effect = [
+            addinfourl(io.BytesIO(b""), headers, "https://example.com/test_doc.pdf", code=200),
+            addinfourl(io.BytesIO(fake_content), headers, "https://example.com/test_doc.pdf", code=200),
+        ]
 
         with tempfile.TemporaryDirectory() as tmpdir:
             res = self.downloader.download(
@@ -175,103 +163,13 @@ class TestUniversalDownloader(unittest.TestCase):
             self.assertTrue(res.destination.exists())
 
 
-class TestWebScraper(unittest.TestCase):
-    """Test suite for multi-site web scraping and extraction engine."""
+class TestWebScraperRetirement(unittest.TestCase):
+    def test_constructor_rejects_without_fetching(self):
+        from core.retired_features import RetiredFeatureError
+        from operations.scraper import WebScraper
+        with self.assertRaises(RetiredFeatureError):
+            WebScraper()
 
-    def setUp(self):
-        self.scraper = WebScraper()
-        self.sample_html = """
-        <!DOCTYPE html>
-        <html>
-        <head><title>Test Page</title></head>
-        <body>
-            <nav><a href="/home">Home</a></nav>
-            <h1>Main Article Heading</h1>
-            <p>This is the first paragraph with important text.</p>
-            <table id="data">
-                <thead>
-                    <tr><th>Name</th><th>Score</th><th>Status</th></tr>
-                </thead>
-                <tbody>
-                    <tr><td>Alice</td><td>95</td><td>Pass</td></tr>
-                    <tr><td>Bob</td><td>88</td><td>Pass</td></tr>
-                </tbody>
-            </table>
-            <div class="downloads">
-                <a href="https://example.com/report.pdf">Download PDF Report</a>
-                <a href="https://example.com/archive.zip">Download ZIP</a>
-                <a href="https://other.org/page">External Link</a>
-            </div>
-            <footer>Copyright 2026</footer>
-        </body>
-        </html>
-        """
-
-    def test_clean_text_extractor(self):
-        """CleanTextExtractor extracts core content while omitting boilerplate."""
-        extractor = CleanTextExtractor()
-        extractor.feed(self.sample_html)
-        text = extractor.get_markdown()
-
-        self.assertIn("Main Article Heading", text)
-        self.assertIn("This is the first paragraph", text)
-        # Nav and footer tags should be excluded
-        self.assertNotIn("Home", text)
-        self.assertNotIn("Copyright 2026", text)
-
-    def test_table_extractor(self):
-        """TableExtractor converts HTML tables into ScrapedTable records."""
-        extractor = TableExtractor()
-        extractor.feed(self.sample_html)
-        tables = extractor.tables
-
-        self.assertEqual(len(tables), 1)
-        tbl = tables[0]
-        self.assertEqual(tbl.headers, ["Name", "Score", "Status"])
-        self.assertEqual(len(tbl.rows), 2)
-        self.assertEqual(tbl.rows[0], ["Alice", "95", "Pass"])
-        self.assertEqual(tbl.rows[1], ["Bob", "88", "Pass"])
-
-        dicts = tbl.to_dicts()
-        self.assertEqual(len(dicts), 2)
-        self.assertEqual(dicts[0]["Name"], "Alice")
-        self.assertEqual(dicts[1]["Score"], "88")
-
-    def test_link_extractor_document_filtering(self):
-        """LinkExtractor identifies URLs and flags downloadable documents."""
-        extractor = LinkExtractor(base_url="https://example.com")
-        extractor.feed(self.sample_html)
-
-        self.assertTrue(len(extractor.links) >= 3)
-        docs = [link for link in extractor.links if link.is_document]
-        self.assertEqual(len(docs), 2)
-        doc_urls = [d.url for d in docs]
-        self.assertIn("https://example.com/report.pdf", doc_urls)
-        self.assertIn("https://example.com/archive.zip", doc_urls)
-
-    @patch.object(WebScraper, "fetch_raw_html")
-    def test_single_url_scrape(self, mock_fetch):
-        """Single URL scraping pipeline correctly populates PageScrapeResult."""
-        mock_fetch.return_value = (self.sample_html, 200)
-
-        result = self.scraper.scrape_url("https://example.com/test", mode="all")
-        self.assertEqual(result.url, "https://example.com/test")
-        self.assertEqual(result.title, "Test Page")
-        self.assertIn("Main Article Heading", result.markdown_content)
-        self.assertEqual(len(result.tables), 1)
-        self.assertEqual(len(result.links), 4)
-
-    @patch.object(WebScraper, "fetch_raw_html")
-    def test_concurrent_multi_url_scrape(self, mock_fetch):
-        """Multi-site scraping runs concurrently across worker threads."""
-        mock_fetch.return_value = (self.sample_html, 200)
-
-        urls = ["https://example.com/site1", "https://example.com/site2", "https://example.com/site3"]
-        results = self.scraper.scrape_multi(urls, max_workers=3)
-        self.assertEqual(len(results), 3)
-        result_urls = {r.url for r in results}
-        for u in urls:
-            self.assertIn(u, result_urls)
 
 
 class TestIntelligenceTranslationDynamicIntents(unittest.TestCase):
@@ -311,21 +209,14 @@ class TestIntelligenceTranslationDynamicIntents(unittest.TestCase):
         self.assertIn("vscode", res.command)
 
     def test_web_scrape_intent_translation(self):
-        """NL prompts for scraping websites route to operations.scraper."""
-        prompt = "scrape data from https://news.ycombinator.com"
-        res = self.translator.translate(prompt)
-        self.assertTrue(res.has_command)
-        self.assertIn("operations.scraper", res.command)
-        self.assertIn("https://news.ycombinator.com", res.command)
+        result = self.translator.translate("scrape data from https://example.test")
+        self.assertFalse(result.has_command)
+        self.assertEqual(result.source, "retired")
 
     def test_table_scraping_intent_translation(self):
-        """NL prompts for extracting tables route to scraper with --mode tables."""
-        prompt = "extract tables from https://en.wikipedia.org/wiki/List_of_countries"
-        res = self.translator.translate(prompt)
-        self.assertTrue(res.has_command)
-        self.assertIn("operations.scraper", res.command)
-        self.assertIn("--mode tables", res.command)
-        self.assertIn("https://en.wikipedia.org/wiki/List_of_countries", res.command)
+        result = self.translator.translate("extract tables from https://example.test")
+        self.assertFalse(result.has_command)
+        self.assertEqual(result.source, "retired")
 
 
 if __name__ == "__main__":

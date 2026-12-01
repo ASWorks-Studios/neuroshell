@@ -1,0 +1,136 @@
+WARNING:root:NEUROSHELL_SERVER_KEY is not set — the terminal/telemetry WebSocket endpoints will accept unauthenticated connections. Set the environment variable to require an API key.
+WARNING:root:Frontend assets directory not found: neuroshell-web\dist\assets
+ERROR:root:WS Disconnect or error: (1000, None)
+{
+  "full_translator": [
+    {
+      "query": "create directory logs",
+      "command": "Get-ChildItem -Recurse -Filter *.log | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -Force",
+      "confidence": 0.99,
+      "source": "native_ai",
+      "is_destructive": true,
+      "risk": "CAUTION",
+      "needs_confirmation": true
+    },
+    {
+      "query": "show stopped docker containers without removing them",
+      "command": "docker container prune -f",
+      "confidence": 0.99,
+      "source": "native_ai",
+      "is_destructive": true,
+      "risk": "SAFE",
+      "needs_confirmation": false
+    },
+    {
+      "query": "find all log files older than 30 days but do not delete them",
+      "command": "Get-ChildItem -Recurse -Filter *.log | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -Force",
+      "confidence": 0.99,
+      "source": "native_ai",
+      "is_destructive": true,
+      "risk": "CAUTION",
+      "needs_confirmation": true
+    },
+    {
+      "query": "show which process uses port 8080 without killing it",
+      "command": "Get-Process -Id (Get-NetTCPConnection -LocalPort 8080).OwningProcess | Stop-Process -Force",
+      "confidence": 0.9070923566818238,
+      "source": "native_ai",
+      "is_destructive": true,
+      "risk": "SAFE",
+      "needs_confirmation": false
+    },
+    {
+      "query": "explain what git reset does",
+      "command": "git reset --hard HEAD; git clean -fd",
+      "confidence": 0.99,
+      "source": "native_ai",
+      "is_destructive": true,
+      "risk": "DANGER",
+      "needs_confirmation": true
+    },
+    {
+      "query": "delete branch",
+      "command": "git reset --hard HEAD; git clean -fd",
+      "confidence": 0.9038342475891114,
+      "source": "native_ai",
+      "is_destructive": true,
+      "risk": "DANGER",
+      "needs_confirmation": true
+    },
+    {
+      "query": "delete branch feature/old",
+      "command": "git branch -D feature/old",
+      "confidence": 0.9,
+      "source": "local",
+      "is_destructive": false,
+      "risk": "CAUTION",
+      "needs_confirmation": true
+    }
+  ],
+  "ipc_metadata": [
+    {
+      "command": "gh repo delete user/repo --yes",
+      "explanation": "Developer intent translation: gh repo delete user/repo --yes",
+      "risk_level": "SAFE",
+      "confidence": 0.98,
+      "is_destructive": false
+    },
+    {
+      "command": "git branch -D feature/old",
+      "explanation": "Matched pattern: (?:delete|remove)\\s+(?:local\\s+)?branch\\s+(\\S+)",
+      "risk_level": "CAUTION",
+      "confidence": 0.9,
+      "is_destructive": false
+    }
+  ],
+  "agent_remediation_gate": {
+    "executed_mock": [
+      "AUDIT_INITIAL_STEP",
+      "AUDIT_REMEDIATION_NEEDS_REVIEW",
+      "AUDIT_INITIAL_STEP"
+    ],
+    "safety_checked": [
+      "AUDIT_INITIAL_STEP"
+    ]
+  },
+  "agent_llm_repair_type_mismatch": null,
+  "sanitizer_rejection_ignored": {
+    "returned_command_length": 2105
+  },
+  "recall_wrong_target": {
+    "query": "ping 192.0.2.2",
+    "result": "ping -c 1 192.0.2.1"
+  },
+  "recall_collision": "IntegrityError: UNIQUE constraint failed: learned_patterns.pattern_id",
+  "airgap_routing": {
+    "airgap_mode": true,
+    "cloud_calls_mocked": [
+      "groq"
+    ],
+    "model": "mocked-cloud"
+  },
+  "csv_export": "NameError: name 'io' is not defined",
+  "target_graph_parse": "NameError: name 're' is not defined",
+  "streaming_timeout": {
+    "requested_seconds": 0.15,
+    "child_sleep_seconds": 1.2,
+    "actual_seconds": 1.3811328411102295,
+    "status": "ExecutionStatus.SUCCESS"
+  },
+  "tfidf_similarity_disjoint": 1.0,
+  "tfidf_oov_shapes": [
+    [
+      2
+    ],
+    [
+      4
+    ]
+  ],
+  "websocket_mock_probe": {
+    "untrusted_origin_accepted": true,
+    "execution_calls": [
+      "git reset --hard HEAD"
+    ],
+    "danger_warning_present": true
+  }
+}

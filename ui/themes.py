@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Theme System — Production Grade
 Custom themes via config, auto dark/light, icon sets, 10 built-in themes.

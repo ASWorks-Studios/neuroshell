@@ -1,39 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <defs>
-    <linearGradient id="hexGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#00FFFF"/>
-      <stop offset="50%" stop-color="#2962FF"/>
-      <stop offset="100%" stop-color="#AA00FF"/>
-    </linearGradient>
-  </defs>
-  
-  <rect width="512" height="512" rx="115" fill="#0a0a0c"/>
-  
-  <g transform="translate(-15, 0)">
-    <!-- Hexagon -->
-    <path d="M 140 153 
-             L 256 86 
-             L 403 171 
-             L 403 341 
-             L 256 426 
-             L 140 359" 
-          stroke="url(#hexGrad)" 
-          stroke-width="34" 
-          stroke-linecap="round" 
-          stroke-linejoin="round" 
-          fill="none"/>
-          
-    <!-- >_ symbol -->
-    <path d="M 140 196 L 200 256 L 140 316" 
-          stroke="#ffffff" 
-          stroke-width="34" 
-          stroke-linecap="round" 
-          stroke-linejoin="round" 
-          fill="none"/>
-          
-    <line x1="245" y1="316" x2="335" y2="316" 
-          stroke="#ffffff" 
-          stroke-width="34" 
-          stroke-linecap="round"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect x="16" y="16" width="480" height="480" rx="108" ry="108" fill="#0B0D11" />
+  <rect x="17.5" y="17.5" width="477" height="477" rx="106.5" ry="106.5" fill="none" stroke="#252A34" stroke-width="3" />
+
+  <!-- Architectural N-spine pillar with 45-degree precision top chamfer -->
+  <polygon points="104,160 120,160 136,176 136,352 104,352" fill="#6E7785" />
+
+  <!-- Bold flat-white beveled terminal chevron '>' -->
+  <polygon points="164,160 218,160 314,256 218,352 164,352 260,256" fill="#F3F5F8" />
+
+  <!-- Solid emerald block cursor '_' -->
+  <rect x="324" y="314" width="84" height="38" rx="3" fill="#22C55E" />
 </svg>

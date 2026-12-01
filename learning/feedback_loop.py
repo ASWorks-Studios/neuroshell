@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Feedback Loop Engine
 Captures accept/reject/edit signals to drive real learning calibration.

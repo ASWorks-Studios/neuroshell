@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 import os
 from pathlib import Path
 
@@ -32,30 +32,39 @@ class PolicyLimits:
         except Exception:
             pass
 
+    @staticmethod
+    def _contains_protected_segment(target: Path) -> bool:
+        """Case-insensitive check for sensitive VCS / secret files (critical on Windows/macOS)."""
+        for part in target.parts:
+            low = part.lower()
+            if low == ".git" or low == ".env" or low.startswith(".env.") or low == ".ssh" or low == ".aws":
+                return True
+        return False
+
     def validate_path(self, target_path: str, require_write_access: bool = False) -> tuple[bool, str]:
         """
         Validates if the provided path is within allowed boundaries.
         Returns (is_safe, reason).
         """
+        if not isinstance(target_path, str) or not target_path.strip() or "\x00" in target_path:
+            return False, "Malformed path: empty or contains NUL byte."
         try:
             # Resolve resolves symlinks and normalizes the path to an absolute path
             target = Path(target_path).resolve()
         except Exception as e:
             return False, f"Malformed path: {e}"
 
+        # Block sensitive VCS / credential paths everywhere (workspace AND whitelisted read dirs)
+        if self._contains_protected_segment(target):
+            return False, "Access to internal version control, credential, or environment variable files is blocked by policy."
+
         # 1. Workspace Isolation: Any path inside the workspace is fully allowed
         try:
             if target.is_relative_to(self.workspace_root):
-                # Ensure it's not targeting internal .git or secure env files directly
-                if ".git" in target.parts or ".env" in target.parts:
-                    return False, "Access to internal version control or environment variable files is blocked by policy."
                 return True, "Allowed by workspace policy."
         except AttributeError:
-            # Python < 3.9 fallback
             try:
                 target.relative_to(self.workspace_root)
-                if ".git" in target.parts or ".env" in target.parts:
-                    return False, "Access to internal version control or environment variable files is blocked by policy."
                 return True, "Allowed by workspace policy."
             except ValueError:
                 pass

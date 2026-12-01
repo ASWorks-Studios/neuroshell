@@ -61,7 +61,7 @@ TOOL_NAME = "generate_sbom.py"
 TOOL_VERSION = "1.0.0"
 # Deterministic namespace (RFC 4122 v5, SHA-1 based). Chosen once, never changed:
 # changing it would silently renumber every bom-ref in subsequent SBOMs.
-BOM_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://github.com/abneeshsingh21/neuroshell/sbom/v1")
+BOM_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://github.com/ASWorks-Studios/neuroshell/sbom/v1")
 
 # SPDX license ids for the dependencies NeuroShell declares. Anything not
 # listed is emitted without a license object (never guessed).
@@ -333,6 +333,11 @@ def component_runtime_dependency(name: str, version: str | None, purl_base: str,
                                  license_id: str, description: str,
                                  resolved: str) -> dict[str, Any]:
     purl = f"{purl_base}@{version}" if version else purl_base
+    license_entry = (
+        {"expression": license_id}
+        if any(op in license_id for op in (" WITH ", " OR ", " AND "))
+        else {"license": {"id": license_id}}
+    )
     comp: dict[str, Any] = {
         "type": "library",
         "bom-ref": purl,
@@ -340,7 +345,7 @@ def component_runtime_dependency(name: str, version: str | None, purl_base: str,
         "name": name,
         "purl": purl,
         "scope": "required",
-        "licenses": [{"license": {"id": license_id}}],
+        "licenses": [license_entry],
         "description": description,
         "properties": [{"name": "neuroshell:resolution", "value": resolved}],
     }
@@ -390,7 +395,7 @@ def build_document(version: str, pyproject_path: Path,
     artifact_subjects: list[dict[str, Any]] = []
     for name, path in artifacts:
         digest = _file_sha256(path)
-        if name.startswith("neuroshell"):
+        if name.lower().startswith("neuroshell"):
             launcher_hashes[name] = digest
         artifact_subjects.append({"name": name, "sha256": digest})
 
@@ -429,11 +434,11 @@ def build_document(version: str, pyproject_path: Path,
                        "(Python daemon + native C++20 host)",
         "externalReferences": [
             {"type": "vcs",
-             "url": "https://github.com/abneeshsingh21/neuroshell"},
+             "url": "https://github.com/ASWorks-Studios/neuroshell"},
             {"type": "website",
-             "url": "https://github.com/abneeshsingh21/neuroshell#readme"},
+             "url": "https://github.com/ASWorks-Studios/neuroshell#readme"},
             {"type": "bom",
-             "url": "https://github.com/abneeshsingh21/neuroshell/blob/main/docs/SUPPLY_CHAIN.md"},
+             "url": "https://github.com/ASWorks-Studios/neuroshell/blob/main/docs/SUPPLY_CHAIN.md"},
         ],
     }
 

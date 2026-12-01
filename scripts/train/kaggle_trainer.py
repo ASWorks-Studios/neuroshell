@@ -1,17 +1,13 @@
 """
 NeuroShell Kaggle CLI Training Orchestrator.
-Manages the end-to-end cloud GPU fine-tuning lifecycle for EmbeddingGemma 2 (270M):
-1. Verifies Kaggle CLI authentication credentials.
-2. Generates the 7-category multi-domain dataset (Polyglot Dev, SysAdmin, Recon, Web, PrivEsc, Passwords, Orchestration).
-3. Pushes updated dataset version to Kaggle via `kaggle datasets version`.
-4. Dispatches GPU training kernel via `kaggle kernels push`.
-5. Monitors training progress and pulls trained INT8 ONNX & vector database to models/native_ai/.
+Manages the end-to-end cloud GPU fine-tuning lifecycle for NeuroShell's Dual-Engine stack:
+- Tier-1 BGE-Small INT8 Contrastive ONNX Router (`abneeshsingh/neuroshell-bge-small-train`)
+- Tier-2 Qwen2.5-Coder-0.5B Q4_K_M + Fixer/Explainer LoRAs (`abneeshsingh/neuroshell-coder-05b-train`)
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import subprocess
 import sys
@@ -19,12 +15,12 @@ import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DATASET_DIR = REPO_ROOT / "data" / "kaggle_dataset"
+DATASET_DIR = REPO_ROOT / "data" / "kaggle_bge_v1"
 KERNEL_DIR = REPO_ROOT / "scripts" / "train" / "kaggle_kernel"
 MODELS_DIR = REPO_ROOT / "models" / "native_ai"
 
-DATASET_REF = "abneeshsingh/neuroshell-command-corpus"
-KERNEL_REF = "abneeshsingh/neuroshell-embeddinggemma-train"
+DATASET_REF = "abneeshsingh/neuroshell-bge-english-v1"
+KERNEL_REF = "abneeshsingh/neuroshell-bge-small-train"
 
 
 class KaggleTrainer:
@@ -102,6 +98,9 @@ class KaggleTrainer:
             print(f"❌ Kernel directory does not exist: {KERNEL_DIR}")
             return False
 
+        if not (DATASET_DIR / "training_config.json").is_file():
+            print("Set model_revision in data/kaggle_dataset/training_config.json before launching training")
+            return False
         print(f"[*] Dispatching GPU training kernel to Kaggle ({KERNEL_REF})...")
         cp = subprocess.run([
             k_bin, "kernels", "push",
@@ -138,22 +137,26 @@ class KaggleTrainer:
     def pull_model(cls) -> bool:
         """Download trained model artifacts from Kaggle into models/native_ai/."""
         k_bin = cls.get_kaggle_bin()
-        MODELS_DIR.mkdir(parents=True, exist_ok=True)
-        print(f"[*] Downloading trained ONNX model artifacts to {MODELS_DIR}...")
-        cp = subprocess.run([
-            k_bin, "kernels", "output", KERNEL_REF,
-            "-p", str(MODELS_DIR)
-        ], capture_output=True, text=True)
+        import tempfile
 
-        print(cp.stdout)
-        if cp.stderr:
+        from intelligence.model_artifacts import validate_manifest
+        staging = Path(tempfile.mkdtemp(prefix="candidate-", dir=REPO_ROOT / "models"))
+        cp = subprocess.run([k_bin, "kernels", "output", KERNEL_REF, "-p", str(staging)],
+                            capture_output=True, text=True, timeout=1800)
+        if cp.returncode:
             print(cp.stderr)
+            return False
+        try:
+            validate_manifest(staging)
+            from scripts.train.benchmark_inference import benchmark
+            if not benchmark(staging)["passed"]:
+                raise ValueError("Model diagnostic gate failed")
+        except Exception as exc:
+            print(f"Candidate retained for inspection at {staging}: {exc}")
+            return False
+        print(f"Validated candidate at {staging}. Set NEUROSHELL_MODEL_DIR to this directory to activate it.")
+        return True
 
-        print("\n📦 Available Local Models & Embeddings:")
-        for f in MODELS_DIR.glob("*"):
-            sz = f.stat().st_size / 1024
-            print(f"  • {f.name:<25} ({sz:.1f} KB)")
-        return cp.returncode == 0
 
 
 def main():

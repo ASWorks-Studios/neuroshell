@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Smart Open Engine — Advanced Intent Router
 Handles "open", "launch", "navigate", "show in explorer", and smart
@@ -7,11 +7,15 @@ system actions with fuzzy folder search, app registry, URL inference,
 system shortcuts, and file-type search.
 """
 
+import base64
 import os
 import platform
 import re
+import shlex
 import shutil
 import sys
+import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -225,17 +229,17 @@ POWER_COMMANDS: dict[str, tuple[str, str]] = {
     "sleep": ("rundll32.exe powrprof.dll,SetSuspendState 0,1,0", "Put computer to sleep"),
 
     # Utilities
-    "empty recycle bin": ("PowerShell -Command \"Clear-RecycleBin -Force -ErrorAction SilentlyContinue\"", "Empty the Recycle Bin"),
-    "clear recycle bin": ("PowerShell -Command \"Clear-RecycleBin -Force -ErrorAction SilentlyContinue\"", "Empty the Recycle Bin"),
+    "empty recycle bin": ("Clear-RecycleBin -Force -ErrorAction SilentlyContinue", "Empty the Recycle Bin"),
+    "clear recycle bin": ("Clear-RecycleBin -Force -ErrorAction SilentlyContinue", "Empty the Recycle Bin"),
     "take screenshot": ("snippingtool", "Take a screenshot with Snipping Tool"),
     "screenshot": ("snippingtool", "Take a screenshot"),
-    "check battery": ("PowerShell -Command \"Get-WmiObject Win32_Battery | Select EstimatedChargeRemaining, BatteryStatus\"", "Check battery status"),
-    "battery status": ("PowerShell -Command \"Get-WmiObject Win32_Battery | Select EstimatedChargeRemaining, BatteryStatus\"", "Check battery status"),
+    "check battery": ("Get-CimInstance Win32_Battery | Select-Object EstimatedChargeRemaining, BatteryStatus | Format-Table -AutoSize", "Check battery status"),
+    "battery status": ("Get-CimInstance Win32_Battery | Select-Object EstimatedChargeRemaining, BatteryStatus | Format-Table -AutoSize", "Check battery status"),
     "what's my ip": ("curl.exe -s https://api.ipify.org", "Get your public IP address"),
     "my ip": ("curl.exe -s https://api.ipify.org", "Get your public IP address"),
     "my ip address": ("curl.exe -s https://api.ipify.org", "Get your public IP address"),
-    "show wifi password": ("PowerShell -Command \"(netsh wlan show profiles) | Select-String '\\:(.+)$' | ForEach { $name=$_.Matches.Groups[1].Value.Trim(); $_ } | ForEach { (netsh wlan show profile name=$name key=clear) } | Select-String 'Key Content\\W+\\:(.+)$' | ForEach { New-Object psobject -Property @{ PROFILE_NAME=$name; PASSWORD=$_.Matches.Groups[1].Value.Trim() } }\"", "Show saved WiFi passwords"),
-    "wifi password": ("PowerShell -Command \"(netsh wlan show profiles) | Select-String '\\:(.+)$' | ForEach { $name=$_.Matches.Groups[1].Value.Trim(); $_ } | ForEach { (netsh wlan show profile name=$name key=clear) } | Select-String 'Key Content\\W+\\:(.+)$' | ForEach { New-Object psobject -Property @{ PROFILE_NAME=$name; PASSWORD=$_.Matches.Groups[1].Value.Trim() } }\"", "Show saved WiFi passwords"),
+    "show wifi password": ("netsh wlan show profiles | Select-String ':\\s*(.+)$' | ForEach-Object { $n = $_.Matches.Groups[1].Value.Trim(); $k = (netsh wlan show profile name=\"$n\" key=clear 2>$null | Select-String 'Key Content\\s*:\\s*(.+)$'); [PSCustomObject]@{SSID=$n; Password=if($k){$k.Matches.Groups[1].Value.Trim()}else{'[None]'}} } | Format-Table -AutoSize", "Show saved WiFi passwords"),
+    "wifi password": ("netsh wlan show profiles | Select-String ':\\s*(.+)$' | ForEach-Object { $n = $_.Matches.Groups[1].Value.Trim(); $k = (netsh wlan show profile name=\"$n\" key=clear 2>$null | Select-String 'Key Content\\s*:\\s*(.+)$'); [PSCustomObject]@{SSID=$n; Password=if($k){$k.Matches.Groups[1].Value.Trim()}else{'[None]'}} } | Format-Table -AutoSize", "Show saved WiFi passwords"),
     "flush dns": ("ipconfig /flushdns", "Flush DNS cache"),
     "clear dns": ("ipconfig /flushdns", "Flush DNS cache"),
     "check disk": ("chkdsk", "Check disk for errors"),
@@ -325,7 +329,23 @@ class SmartOpenEngine:
         re.IGNORECASE,
     )
 
+    # Common local file extensions that must not be treated as web domains by _try_url
+    _LOCAL_FILE_EXTS: frozenset[str] = frozenset({
+        ".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".json", ".yaml", ".yml",
+        ".toml", ".txt", ".csv", ".log", ".ini", ".cfg", ".conf", ".sh",
+        ".ps1", ".bat", ".cmd", ".c", ".cpp", ".cc", ".h", ".hpp", ".rs",
+        ".go", ".java", ".kt", ".rb", ".php", ".sql", ".xml", ".html", ".htm",
+        ".css", ".scss", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt",
+        ".pptx", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".mp4",
+        ".mp3", ".zip", ".tar", ".gz", ".7z", ".rar", ".env", ".lock",
+    })
+    _SAFE_ADMIN_APP_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+    _PS_UNSAFE_CHARS_RE = re.compile(r'[\x00-\x1f"$`;|&<>%!]')
+    _CMD_UNSAFE_CHARS_RE = re.compile(r'[\x00-\x1f"%!&|<>^`$;\r\n]')
+    _URL_UNSAFE_CHARS_RE = re.compile(r'[\x00-\x1f\s"\'`$;&|<>%!]')
+
     def __init__(self):
+        self.working_directory: str | None = None
         self._is_windows = platform.system() == "Windows"
         self._home = Path.home()
         self._app_registry = WINDOWS_APP_REGISTRY if self._is_windows else LINUX_APP_REGISTRY
@@ -333,6 +353,67 @@ class SmartOpenEngine:
         self._last_explorer_path: str = ""
         self._last_explorer_time: float = 0.0
         self._EXPLORER_DEBOUNCE_S: float = 2.0  # seconds
+
+    def _base_cwd(self) -> str:
+        return self.working_directory or os.getcwd()
+
+    def _resolve_local_path(self, raw_path: str) -> str:
+        p = Path(raw_path)
+        if not p.is_absolute():
+            p = Path(self._base_cwd()) / p
+        return os.path.abspath(str(p))
+
+    @classmethod
+    def _validate_http_url(cls, url: str) -> str | None:
+        cleaned = (url or "").strip()
+        if not cleaned or cls._URL_UNSAFE_CHARS_RE.search(cleaned):
+            return None
+        parsed = urllib.parse.urlsplit(cleaned)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return None
+        return cleaned
+
+    @classmethod
+    def _ps_encoded_command(cls, script: str) -> str:
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        return f"powershell -NoProfile -EncodedCommand {encoded}"
+
+    @classmethod
+    def _ps_start_process(cls, target: str) -> str:
+        if any(ord(c) < 32 for c in target):
+            raise ValueError("Target contains control characters")
+        escaped = target.replace("'", "''")
+        if cls._PS_UNSAFE_CHARS_RE.search(target):
+            return cls._ps_encoded_command(f"Start-Process -FilePath '{escaped}'")
+        return f"powershell -NoProfile -Command \"Start-Process '{escaped}'\""
+
+    def _try_exact_app_registry(self, target_lower: str) -> OpenResult | None:
+        """Fast O(1) check against built-in app registry before filesystem scans."""
+        entry = self._app_registry.get(target_lower)
+        confidence = 0.94
+        if entry is None:
+            stripped = self._clean_app_name(target_lower)
+            if stripped and stripped in self._app_registry:
+                entry = self._app_registry[stripped]
+                confidence = 0.92
+        if entry is None:
+            return None
+        cmd, name = entry
+        if cmd == "__EXPLORER_CWD__":
+            result = self._open_cwd()
+            return OpenResult(
+                command=result.command,
+                explanation=result.explanation,
+                target_type="app",
+                resolved_path=result.resolved_path,
+                confidence=result.confidence,
+            )
+        return OpenResult(
+            command=cmd,
+            explanation=f"Launch {name}",
+            target_type="app",
+            confidence=confidence,
+        )
 
     def try_resolve(self, user_input: str) -> OpenResult | None:
         """
@@ -365,12 +446,14 @@ class SmartOpenEngine:
         target = match.group(1).strip()
         target_lower = target.lower()
 
-        # 1. "open X as admin"
+        # 1. "open X as admin" (strict identifier allowlist — never interpolate raw shell syntax)
         admin = self._RUN_AS_ADMIN.match(target)
         if admin and self._is_windows:
             inner = admin.group(1).strip()
+            if not self._SAFE_ADMIN_APP_RE.fullmatch(inner):
+                return None
             return OpenResult(
-                command=f'PowerShell -Command "Start-Process {inner} -Verb RunAs"',
+                command=f"powershell -NoProfile -Command \"Start-Process -FilePath '{inner}' -Verb RunAs\"",
                 explanation=f"Run {inner} as Administrator",
                 target_type="power",
                 confidence=0.90,
@@ -384,6 +467,16 @@ class SmartOpenEngine:
         # 2.5 "current folder" / "this folder" / "here" / "."
         if target_lower in ("current folder", "this folder", "here", "current directory", "this directory", ".", ".."):
             return self._open_cwd()
+
+        # 2.75 Fast O(1) built-in app registry (before multi-directory filesystem scans)
+        exact_app = self._try_exact_app_registry(target_lower)
+        if exact_app:
+            return exact_app
+
+        # 2.9 Existing local file check (before URL domain heuristic hijacks e.g. README.md)
+        local_candidate = self._resolve_local_path(target)
+        if os.path.isfile(local_candidate):
+            return self._open_file(local_candidate)
 
         # 3. Explicit URL or site name
         url = self._try_url(target, target_lower)
@@ -407,48 +500,39 @@ class SmartOpenEngine:
             folder_name = explorer_match.group(1).strip()
             return self._resolve_and_open_folder(folder_name)
 
-        # 7. Check if target is an existing file
-        if os.path.isfile(target):
-            return self._open_file(target)
-
-        # 8. "latest/newest <filetype>"
+        # 7. "latest/newest <filetype>"
         latest = self._try_latest_file(target, target_lower)
         if latest:
             return latest
 
-        # 9. "file X" pattern
+        # 8. "file X" pattern
         file_match = self._FILE_SUFFIX.match(target)
         if file_match:
             file_name = file_match.group(1).strip()
             return self._open_file(file_name)
 
-        # 10. App registry & dynamic system app discovery
+        # 9. Dynamic system app discovery (PATH / Registry / fallback)
         app = self._try_app_registry(target_lower)
         if app:
             return app
 
-        # 11. (Moved to 5.5 to prevent "current folder" being caught by 6)
-
-        # 11.5 Nested folder detection ("open X inside Y")
+        # 10. Nested folder detection ("open X inside Y")
         nested_match = re.search(r"(.+?)\s+(?:inside|in)\s+(.+)", target_lower)
         if nested_match:
             child = nested_match.group(1).replace(" folder", "").replace(" directory", "").strip()
             parent = nested_match.group(2).replace(" folder", "").replace(" directory", "").strip()
 
-            # Find the parent folder first using the existing fuzzy finder
             parent_path = self._fuzzy_find_folder(parent)
             if parent_path:
-                # Then fuzzy find the child ONLY within the parent path
                 child_path = self._fuzzy_find_folder(child, search_root=parent_path)
                 if child_path:
                     return self._open_folder(child_path, f"Open '{child}' inside '{parent}'")
 
-        # 12. If nothing matched, try as a direct path
-        if os.path.exists(target):
-            if os.path.isdir(target):
-                return self._open_folder(target, f"Open folder: {target}")
-            else:
-                return self._open_file(target)
+        # 11. If nothing matched, try as a direct path
+        if os.path.exists(local_candidate):
+            if os.path.isdir(local_candidate):
+                return self._open_folder(local_candidate, f"Open folder: {target}")
+            return self._open_file(local_candidate)
 
         return None
 
@@ -457,7 +541,7 @@ class SmartOpenEngine:
     # ═══════════════════════════════════════════════════════
 
     def _try_system_shortcut(self, target_lower: str) -> OpenResult | None:
-        """Check against system shortcuts registry."""
+        """Check against system shortcuts registry without hijacking filenames or short words."""
         if not self._is_windows:
             return None
         if target_lower in SYSTEM_SHORTCUTS:
@@ -468,9 +552,11 @@ class SmartOpenEngine:
                 target_type="system",
                 confidence=0.95,
             )
-        # Partial match
+        # Avoid hijacking filenames (e.g. settings.json, about.html) or short tokens (e.g. 'a', 'dev')
+        if len(target_lower) < 4 or "." in target_lower or "/" in target_lower or "\\" in target_lower:
+            return None
         for key, (cmd, name) in SYSTEM_SHORTCUTS.items():
-            if key in target_lower or target_lower in key:
+            if re.search(rf"\b{re.escape(key)}\b", target_lower):
                 return OpenResult(
                     command=cmd,
                     explanation=f"Open {name}",
@@ -541,8 +627,10 @@ class SmartOpenEngine:
                             if any(sk_name.lower().startswith(c.lower()) for c in candidates):
                                 with winreg.OpenKey(root_key, sk_name) as app_key:
                                     val, _ = winreg.QueryValueEx(app_key, "")
-                                    if val and os.path.exists(val):
-                                        return val
+                                    if isinstance(val, str):
+                                        cleaned = os.path.expandvars(val.strip().strip('"'))
+                                        if cleaned and os.path.exists(cleaned):
+                                            return cleaned
                 except (OSError, PermissionError):
                     continue
         except (ImportError, Exception):
@@ -599,12 +687,14 @@ class SmartOpenEngine:
 
         # 3. Dynamic search: check if executable exists on PATH
         candidate = stripped or target_lower
+        if not self._SAFE_ADMIN_APP_RE.fullmatch(candidate):
+            return None
         binary_path = shutil.which(candidate) or shutil.which(f"{candidate}.exe")
         if binary_path:
             cmd = (
-                f'powershell -NoProfile -Command "Start-Process \'{candidate}\'"'
+                self._ps_start_process(candidate)
                 if self._is_windows
-                else f'"{binary_path}"'
+                else shlex.quote(binary_path)
             )
             return OpenResult(
                 command=cmd,
@@ -619,7 +709,7 @@ class SmartOpenEngine:
             reg_path = self._query_windows_app_paths(candidate)
             if reg_path:
                 return OpenResult(
-                    command=f'powershell -NoProfile -Command "Start-Process \'{reg_path}\'"',
+                    command=self._ps_start_process(reg_path),
                     explanation=f"Launch {candidate.capitalize()} (registered in Windows App Paths)",
                     target_type="app",
                     resolved_path=reg_path,
@@ -628,13 +718,13 @@ class SmartOpenEngine:
 
         # 5. Zero-Hardcoding Universal Fallback for single-token application names
         # E.g. 'open cursor', 'open brave', 'open obsidian', 'open blender'
-        if candidate and re.match(r"^[a-zA-Z0-9_\-\.]+$", candidate):
+        if candidate and self._SAFE_ADMIN_APP_RE.fullmatch(candidate):
             if self._is_windows:
-                cmd = f'powershell -NoProfile -Command "Start-Process \'{candidate}\'"'
+                cmd = self._ps_start_process(candidate)
             elif platform.system() == "Darwin":
-                cmd = f'open -a "{candidate}"'
+                cmd = f"open -a {shlex.quote(candidate)}"
             else:
-                cmd = f'xdg-open "{candidate}"'
+                cmd = f"xdg-open {shlex.quote(candidate)}"
 
             return OpenResult(
                 command=cmd,
@@ -653,10 +743,13 @@ class SmartOpenEngine:
         """Resolve explicit URLs or infer from site names."""
         # Explicit URL
         if self._URL_PATTERN.match(target):
-            cmd = self._url_open_cmd(target)
+            validated = self._validate_http_url(target)
+            if not validated:
+                return None
+            cmd = self._url_open_cmd(validated)
             return OpenResult(
                 command=cmd,
-                explanation=f"Open URL: {target}",
+                explanation=f"Open URL: {validated}",
                 target_type="url",
                 confidence=0.95,
             )
@@ -729,9 +822,15 @@ class SmartOpenEngine:
             )
 
         # Domain / Port / Path pattern (e.g. google.com, localhost:3000, huggingface.co/models)
-        if re.match(r"^(?:localhost:\d+|[\w.-]+\.[a-zA-Z]{2,}(?:/\S*)?)$", target):
+        # Skip known local file extensions so e.g. 'open README.md' does not become 'https://README.md'
+        if (
+            re.match(r"^(?:localhost:\d+|[\w.-]+\.[a-zA-Z]{2,}(?:/\S*)?)$", target)
+            and Path(target.split("/", 1)[0]).suffix.lower() not in self._LOCAL_FILE_EXTS
+        ):
             scheme = "http" if target.startswith("localhost") else "https"
-            url = f"{scheme}://{target}"
+            url = self._validate_http_url(f"{scheme}://{target}")
+            if not url:
+                return None
             cmd = self._url_open_cmd(url)
             return OpenResult(
                 command=cmd,
@@ -743,19 +842,16 @@ class SmartOpenEngine:
         return None
 
     def _url_open_cmd(self, url: str) -> str:
-        """Generate platform-specific URL open command.
-
-        Uses powershell Start-Process on Windows (works from any shell context,
-        unlike 'cmd /c start' which fails when the active shell is PowerShell).
-        """
+        """Generate platform-specific URL open command with strict escaping."""
+        validated = self._validate_http_url(url)
+        if not validated:
+            raise ValueError(f"Unsafe or malformed URL: {url!r}")
         if self._is_windows:
-            # Escape single quotes in URL for PowerShell
-            safe_url = url.replace("'", "''")
-            return f"powershell -NoProfile -Command \"Start-Process '{safe_url}'\""
+            return self._ps_start_process(validated)
         elif platform.system() == "Darwin":
-            return f'open "{url}"'
+            return f"open {shlex.quote(validated)}"
         else:
-            return f'xdg-open "{url}"'
+            return f"xdg-open {shlex.quote(validated)}"
 
     # ═══════════════════════════════════════════════════════
     # Latest File Finder
@@ -776,7 +872,7 @@ class SmartOpenEngine:
 
         # Search common locations
         search_dirs = [
-            os.getcwd(),
+            (self.working_directory or os.getcwd()),
             str(self._home / "Desktop"),
             str(self._home / "Downloads"),
             str(self._home / "Documents"),
@@ -789,17 +885,18 @@ class SmartOpenEngine:
             if not os.path.isdir(search_dir):
                 continue
             try:
-                for entry in os.scandir(search_dir):
-                    if not entry.is_file():
-                        continue
-                    if any(entry.name.lower().endswith(ext) for ext in extensions):
-                        try:
-                            mtime = entry.stat().st_mtime
-                            if mtime > best_mtime:
-                                best_mtime = mtime
-                                best_file = entry.path
-                        except OSError:
-                            pass
+                with os.scandir(search_dir) as entries:
+                    for entry in entries:
+                        if not entry.is_file():
+                            continue
+                        if any(entry.name.lower().endswith(ext) for ext in extensions):
+                            try:
+                                mtime = entry.stat().st_mtime
+                                if mtime > best_mtime:
+                                    best_mtime = mtime
+                                    best_file = entry.path
+                            except OSError:
+                                pass
             except OSError:
                 continue
 
@@ -812,15 +909,26 @@ class SmartOpenEngine:
     # Folder Resolution
     # ═══════════════════════════════════════════════════════
 
-    def _resolve_and_open_folder(self, name: str) -> OpenResult:
+    def _resolve_and_open_folder(self, name: str) -> OpenResult | None:
         """Resolve a folder name to a path and generate open command."""
         resolved = self._resolve_folder(name)
         if resolved:
             return self._open_folder(resolved, f"Open folder: {os.path.basename(resolved)}")
 
+        # Reject unsafe shell metacharacters in unverified folder names
+        if any(ord(c) < 32 for c in name) or self._CMD_UNSAFE_CHARS_RE.search(name):
+            return None
+
+        if self._is_windows:
+            cmd = f'explorer "{name}"'
+        elif platform.system() == "Darwin":
+            cmd = f"open {shlex.quote(name)}"
+        else:
+            cmd = f"xdg-open {shlex.quote(name)}"
+
         # Couldn't find — still generate a best-effort command
         return OpenResult(
-            command=f'explorer "{name}"' if self._is_windows else f'xdg-open "{name}"',
+            command=cmd,
             explanation=f"Open folder: {name} (path not verified)",
             target_type="folder",
             confidence=0.60,
@@ -831,15 +939,14 @@ class SmartOpenEngine:
         Resolve a folder name to an absolute path.
 
         Search order:
-        1. Exact path (if absolute or relative and exists)
-        2. Subfolder of current directory (case-insensitive)
-        3. Well-known directories (Desktop, Documents, Downloads, etc.)
-        4. Home directory children
-        5. Drive roots (Windows only)
+        1. Exact path (if absolute or relative to working_directory and exists)
+        2. Well-known directories (Desktop, Documents, Downloads, etc.)
+        3. Subfolder of current directory (case-insensitive)
+        4. Home directory children & Desktop/Documents/Downloads
         """
-        # Exact path check
-        if os.path.isdir(name):
-            return os.path.abspath(name)
+        local_path = self._resolve_local_path(name)
+        if os.path.isdir(local_path):
+            return local_path
 
         name_lower = name.lower().strip()
 
@@ -860,100 +967,61 @@ class SmartOpenEngine:
         }
 
         if name_lower in WELL_KNOWN:
-            # Well-known folders are deterministic per-user locations — return
-            # the canonical path even when it does not exist yet (fresh
-            # profiles, headless servers, CI). The OS opener will create or
-            # surface a clear error, which beats a low-confidence guess.
             return str(WELL_KNOWN[name_lower])
 
         # Search current directory (case-insensitive)
-        cwd = os.getcwd()
+        cwd = self._base_cwd()
         result = self._search_dir_for(cwd, name_lower)
         if result:
             return result
 
-        # Search home directory children
-        result = self._search_dir_for(str(self._home), name_lower)
-        if result:
-            return result
-
-        # Search Desktop
-        desktop = str(self._home / "Desktop")
-        if os.path.isdir(desktop):
-            result = self._search_dir_for(desktop, name_lower)
-            if result:
-                return result
-
-        # Search Documents
-        docs = str(self._home / "Documents")
-        if os.path.isdir(docs):
-            result = self._search_dir_for(docs, name_lower)
-            if result:
-                return result
-
-        # Search Downloads
-        downloads = str(self._home / "Downloads")
-        if os.path.isdir(downloads):
-            result = self._search_dir_for(downloads, name_lower)
-            if result:
-                return result
-
-        # Windows: search drive roots
-        if self._is_windows:
-            for drive_letter in "CDEFGH":
-                drive_root = f"{drive_letter}:\\"
-                if os.path.isdir(drive_root):
-                    result = self._search_dir_for(drive_root, name_lower)
-                    if result:
-                        return result
+        # Search home directory children and standard user folders
+        for folder in (
+            str(self._home),
+            str(self._home / "Desktop"),
+            str(self._home / "Documents"),
+            str(self._home / "Downloads"),
+        ):
+            if os.path.isdir(folder):
+                result = self._search_dir_for(folder, name_lower)
+                if result:
+                    return result
 
         return None
 
     def _search_dir_for(self, directory: str, name_lower: str) -> str | None:
-        """Search a directory for a folder with case-insensitive name matching."""
+        """Single-pass directory search for exact or fuzzy folder match."""
+        partial_match: str | None = None
         try:
-            for entry in os.scandir(directory):
-                if entry.is_dir() and entry.name.lower() == name_lower:
-                    return entry.path
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not entry.is_dir():
+                        continue
+                    entry_lower = entry.name.lower()
+                    if entry_lower == name_lower:
+                        return entry.path
+                    if partial_match is None and not entry_lower.startswith(".") and name_lower in entry_lower:
+                        partial_match = entry.path
         except (OSError, PermissionError):
             pass
-
-        # Partial / fuzzy match (name contains the search term)
-        # Skip hidden/dotfile folders to avoid e.g. '.ira' matching 'ira'
-        try:
-            for entry in os.scandir(directory):
-                if not entry.is_dir():
-                    continue
-                entry_lower = entry.name.lower()
-                # Skip hidden/dotfile dirs
-                if entry_lower.startswith("."):
-                    continue
-                if name_lower in entry_lower:
-                    return entry.path
-        except (OSError, PermissionError):
-            pass
-
-        return None
+        return partial_match
 
     def _fuzzy_find_folder(self, name_lower: str, search_root: str | None = None) -> str | None:
         """Last-resort fuzzy search across multiple locations, or a specific root."""
         best_match = None
-        best_score = 0
+        best_score = 0.0
+        _SKIP_DIRS = frozenset({"node_modules", "__pycache__", "AppData", ".git", ".venv", "venv"})
 
         if search_root:
-            # Recursive search inside a specific root with a depth limit
             try:
-                # os.walk yields (dirpath, dirnames, filenames)
                 for root, dirs, _ in os.walk(search_root):
-                    # Limit depth to 3 to prevent hanging
+                    # Prune hidden and heavy directories in-place to avoid deep stalls
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _SKIP_DIRS]
                     depth = root[len(search_root):].count(os.sep)
-                    if depth > 3:
-                        dirs.clear() # Stop descending further
-                        continue
+                    if depth >= 3:
+                        dirs.clear()
 
                     for d in dirs:
-                        if d.startswith("."):
-                            continue
                         score = SmartOpenEngine._similarity_score(name_lower, d.lower())
                         if score > best_score and score > 0.5:
                             best_score = score
@@ -963,7 +1031,7 @@ class SmartOpenEngine:
             return best_match
 
         search_locations = [
-            os.getcwd(),
+            self._base_cwd(),
             str(self._home),
             str(self._home / "Desktop"),
             str(self._home / "Documents"),
@@ -974,15 +1042,15 @@ class SmartOpenEngine:
             if not os.path.isdir(loc):
                 continue
             try:
-                for entry in os.scandir(loc):
-                    if not entry.is_dir():
-                        continue
-                    entry_lower = entry.name.lower()
-                    # Calculate simple similarity score
-                    score = SmartOpenEngine._similarity_score(name_lower, entry_lower)
-                    if score > best_score and score > 0.5:
-                        best_score = score
-                        best_match = entry.path
+                with os.scandir(loc) as entries:
+                    for entry in entries:
+                        if not entry.is_dir():
+                            continue
+                        entry_lower = entry.name.lower()
+                        score = SmartOpenEngine._similarity_score(name_lower, entry_lower)
+                        if score > best_score and score > 0.5:
+                            best_score = score
+                            best_match = entry.path
             except (OSError, PermissionError):
                 continue
 
@@ -1014,19 +1082,15 @@ class SmartOpenEngine:
     # ═══════════════════════════════════════════════════════
 
     def _open_folder(self, path: str, explanation: str = "") -> OpenResult:
-        """Generate platform-specific folder open command with dedup guard.
-
-        Prevents multiple explorer windows from opening when the user re-runs
-        the same "open file explorer" command within EXPLORER_DEBOUNCE_S seconds.
-        """
-        import time as _time
-        abs_path = os.path.abspath(path)
+        """Generate platform-specific folder open command with dedup guard."""
+        abs_path = self._resolve_local_path(path)
 
         # Debounce: if same path was just opened, don't spawn another window
-        now = _time.time()
+        now = time.monotonic()
         if (
             self._is_windows
             and abs_path == self._last_explorer_path
+            and self._last_explorer_time > 0
             and (now - self._last_explorer_time) < self._EXPLORER_DEBOUNCE_S
         ):
             return OpenResult(
@@ -1038,13 +1102,17 @@ class SmartOpenEngine:
             )
 
         if self._is_windows:
-            cmd = f'explorer "{abs_path}"'
+            if self._CMD_UNSAFE_CHARS_RE.search(abs_path):
+                escaped = abs_path.replace("'", "''")
+                cmd = self._ps_encoded_command(f"Start-Process -FilePath 'explorer.exe' -ArgumentList '{escaped}'")
+            else:
+                cmd = f'explorer "{abs_path}"'
             self._last_explorer_path = abs_path
             self._last_explorer_time = now
         elif platform.system() == "Darwin":
-            cmd = f'open "{abs_path}"'
+            cmd = f"open {shlex.quote(abs_path)}"
         else:
-            cmd = f'xdg-open "{abs_path}"'
+            cmd = f"xdg-open {shlex.quote(abs_path)}"
 
         return OpenResult(
             command=cmd,
@@ -1056,20 +1124,17 @@ class SmartOpenEngine:
 
     def _open_cwd(self) -> OpenResult:
         """Open current working directory in file explorer (dedup-safe)."""
-        cwd = os.getcwd()
-        return self._open_folder(cwd, "Open current directory in File Explorer")
+        return self._open_folder(self._base_cwd(), "Open current directory in File Explorer")
 
     def _open_file(self, path: str, explanation: str = "") -> OpenResult:
         """Generate platform-specific file open command."""
-        abs_path = os.path.abspath(path)
+        abs_path = self._resolve_local_path(path)
         if self._is_windows:
-            # Use powershell Start-Process to avoid cmd /c start shell confusion
-            safe_path = abs_path.replace("'", "''")
-            cmd = f"powershell -NoProfile -Command \"Start-Process '{safe_path}'\""
+            cmd = self._ps_start_process(abs_path)
         elif platform.system() == "Darwin":
-            cmd = f'open "{abs_path}"'
+            cmd = f"open {shlex.quote(abs_path)}"
         else:
-            cmd = f'xdg-open "{abs_path}"'
+            cmd = f"xdg-open {shlex.quote(abs_path)}"
 
         return OpenResult(
             command=cmd,
@@ -1088,7 +1153,7 @@ class SmartOpenEngine:
         if not self._is_windows:
             return None
 
-        zip_match = self._ZIP_PATTERN.match(lower)
+        zip_match = self._ZIP_PATTERN.match(original)
         if zip_match:
             source = zip_match.group(1).strip()
             dest = zip_match.group(2)
@@ -1096,17 +1161,28 @@ class SmartOpenEngine:
             source = re.sub(r'\s+(?:folder|directory|dir)$', '', source, flags=re.IGNORECASE)
 
             actual_source = source
-            if not os.path.exists(source):
-                fuzzy = self._fuzzy_find_folder(source)
+            resolved_src = self._resolve_local_path(source)
+            if os.path.exists(resolved_src):
+                actual_source = resolved_src
+            else:
+                fuzzy = self._fuzzy_find_folder(source.lower())
                 if fuzzy:
                     actual_source = fuzzy
 
             if not dest:
-                # Use base name if resolved, else the raw string
                 base_name = os.path.basename(actual_source.rstrip("\\/")) if actual_source != source else source
                 dest = f"{base_name}.zip"
             dest = dest.strip()
-            cmd = f'PowerShell -Command "Compress-Archive -Path \'{actual_source}\' -DestinationPath \'{dest}\' -Force"'
+            if any(ord(c) < 32 for c in actual_source + dest):
+                return None
+            src_esc = actual_source.replace("'", "''")
+            dst_esc = dest.replace("'", "''")
+            if self._PS_UNSAFE_CHARS_RE.search(actual_source) or self._PS_UNSAFE_CHARS_RE.search(dest):
+                cmd = self._ps_encoded_command(
+                    f"Compress-Archive -LiteralPath '{src_esc}' -DestinationPath '{dst_esc}' -Force"
+                )
+            else:
+                cmd = f"powershell -NoProfile -Command \"Compress-Archive -LiteralPath '{src_esc}' -DestinationPath '{dst_esc}' -Force\""
             return OpenResult(
                 command=cmd,
                 explanation=f"Compress '{actual_source}' → '{dest}'",
@@ -1114,35 +1190,62 @@ class SmartOpenEngine:
                 confidence=0.90,
             )
 
-        unzip_match = self._UNZIP_PATTERN.match(lower)
+        unzip_match = self._UNZIP_PATTERN.match(original)
         if unzip_match:
             source = unzip_match.group(1).strip()
             # If source contains a web URL or web scrape keywords, skip zip archive handling
-            if "http://" in source or "https://" in source or re.search(r"\b(tables?|links?|data|web|website|site)\b", source, re.IGNORECASE):
+            if "http://" in source.lower() or "https://" in source.lower() or re.search(r"\b(tables?|links?|data|web|website|site)\b", source, re.IGNORECASE):
                 return None
             dest = unzip_match.group(2)
 
-            # Fuzzy resolve the source archive using folder fuzzy finding logic if missing
             actual_source = source
-            if not os.path.exists(source):
-                # Search across paths specifically for this file
-                # If we had a fuzzy file finder we would use it, but checking common roots is easy:
+            resolved_src = self._resolve_local_path(source)
+            if os.path.exists(resolved_src):
+                actual_source = resolved_src
+            else:
                 search_roots = [
-                    os.getcwd(), str(self._home / "Downloads"), str(self._home / "Desktop")
+                    self._base_cwd(), str(self._home / "Downloads"), str(self._home / "Desktop")
                 ]
+                src_lower = source.lower()
+                found = False
                 for root in search_roots:
                     try:
-                        for entry in os.scandir(root):
-                            if not entry.is_dir() and source in entry.name.lower():
-                                actual_source = entry.path
-                                break
+                        with os.scandir(root) as entries:
+                            for entry in entries:
+                                if not entry.is_dir() and src_lower in entry.name.lower():
+                                    actual_source = entry.path
+                                    found = True
+                                    break
                     except (OSError, PermissionError):
                         continue
+                    if found:
+                        break
 
             if not dest:
                 dest = "."
             dest = dest.strip()
-            cmd = f'PowerShell -Command "Expand-Archive -Path \'{actual_source}\' -DestinationPath \'{dest}\' -Force"'
+            if any(ord(c) < 32 for c in actual_source + dest):
+                return None
+            lower_src = actual_source.lower()
+            src_esc = actual_source.replace("'", "''")
+            dst_esc = dest.replace("'", "''")
+            if lower_src.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar")):
+                tar_flag = (
+                    "-xjf" if lower_src.endswith((".tar.bz2", ".tbz2"))
+                    else "-xJf" if lower_src.endswith((".tar.xz", ".txz"))
+                    else "-xzf" if lower_src.endswith((".tar.gz", ".tgz"))
+                    else "-xf"
+                )
+                if dest in (".", ""):
+                    cmd = f"tar {tar_flag} '{src_esc}'"
+                else:
+                    cmd = f"tar {tar_flag} '{src_esc}' -C '{dst_esc}'"
+            elif self._PS_UNSAFE_CHARS_RE.search(actual_source) or self._PS_UNSAFE_CHARS_RE.search(dest):
+                cmd = self._ps_encoded_command(
+                    f"Expand-Archive -LiteralPath '{src_esc}' -DestinationPath '{dst_esc}' -Force"
+                )
+            else:
+                cmd = f"Expand-Archive -LiteralPath '{src_esc}' -DestinationPath '{dst_esc}' -Force"
             return OpenResult(
                 command=cmd,
                 explanation=f"Extract '{actual_source}' → '{dest}'",
@@ -1156,39 +1259,45 @@ class SmartOpenEngine:
     # GitHub Clone Intent
     # ═══════════════════════════════════════════════════════
 
-    # Patterns that signal a clone/download intent
+    # Only match explicit clone verb or explicit 'github repo' / 'repo' keyword
+    # so generic 'get ...' / 'download https://.../file.zip' are never hijacked.
     _CLONE_PATTERN = re.compile(
-        r"^(?:clone|download|get)\s+"
-        r"(?:github\s+repo\s+|github\s+repository\s+|repo\s+)?"
+        r"^(?:clone\s+(?:github\s+repo\s+|github\s+repository\s+|repo\s+)?|"
+        r"(?:download|get)\s+(?:github\s+repo\s+|github\s+repository\s+|repo\s+))"
         r"(.+)$",
         re.IGNORECASE,
     )
-    # Looks like owner/repo (no spaces, contains a /)
-    _OWNER_REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
+    # Strict owner/repo slug (no leading dash, no traversal)
+    _OWNER_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
     # Full URL
-    _FULL_URL = re.compile(r"^https?://")
+    _FULL_URL = re.compile(r"^https?://", re.IGNORECASE)
+    _SAFE_CLONE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
     def _try_github_clone(self, lower: str, original: str) -> OpenResult | None:
         """
-        Detect GitHub clone intents and generate the appropriate git clone command.
+        Detect GitHub clone intents and generate a safe git clone command.
 
         Supported forms:
           clone github repo <name>      → search GitHub API, clone top result
-          clone <owner>/<repo>          → git clone https://github.com/owner/repo.git
-          clone <https://...>           → git clone <url>
-          clone <bare-name>             → search GitHub API for top starred match
+          clone <owner>/<repo>          → git clone -- https://github.com/owner/repo.git
+          clone <https://...>           → git clone -- <url>
         """
         m = self._CLONE_PATTERN.match(original.strip())
         if not m:
             return None
 
         target = m.group(1).strip()
+        if not target or target.startswith("-") or ".." in target:
+            return None
 
         # ── Case 1: Full URL ──────────────────────────────────────
         if self._FULL_URL.match(target):
+            validated = self._validate_http_url(target)
+            if not validated:
+                return None
             return OpenResult(
-                command=f"git clone {target}",
-                explanation=f"Clone repository: {target}",
+                command=f"git clone -- {validated}",
+                explanation=f"Clone repository: {validated}",
                 target_type="git",
                 confidence=0.97,
             )
@@ -1197,28 +1306,32 @@ class SmartOpenEngine:
         if self._OWNER_REPO.match(target):
             url = f"https://github.com/{target}.git"
             return OpenResult(
-                command=f"git clone {url}",
+                command=f"git clone -- {url}",
                 explanation=f"Clone GitHub repo: {target}",
                 target_type="git",
                 confidence=0.96,
             )
 
-        # ── Case 3: Bare name — search GitHub API ────────────────
+        # ── Case 3: Bare name — search GitHub API (only when safe & not airgapped) ──
+        if not self._SAFE_CLONE_NAME.fullmatch(target):
+            return None
         result = self._github_api_search(target)
         if result:
             full_name, clone_url, stars, description = result
-            return OpenResult(
-                command=f"git clone {clone_url}",
-                explanation=(
-                    f"Clone '{full_name}' (★ {stars:,}) — {description[:80] if description else 'No description'}"
-                ),
-                target_type="git",
-                confidence=0.88,
-            )
+            validated_clone = self._validate_http_url(clone_url)
+            if validated_clone:
+                return OpenResult(
+                    command=f"git clone -- {validated_clone}",
+                    explanation=(
+                        f"Clone '{full_name}' (★ {stars:,}) — {description[:80] if description else 'No description'}"
+                    ),
+                    target_type="git",
+                    confidence=0.88,
+                )
 
-        # Fallback: best-effort clone by name
+        # Fallback: best-effort clone by validated name
         return OpenResult(
-            command=f"git clone https://github.com/{target}",
+            command=f"git clone -- https://github.com/{target}",
             explanation=f"Clone GitHub repo (best-effort): {target}",
             target_type="git",
             confidence=0.60,
@@ -1227,12 +1340,12 @@ class SmartOpenEngine:
     def _github_api_search(self, query: str) -> tuple | None:
         """
         Search GitHub's public API for the most popular repo matching `query`.
-        Returns (full_name, clone_url, stars, description) or None.
-        Requires no auth for public repos (60 req/hour rate limit).
+        Respects NEUROSHELL_AIRGAP and routes through core.scoped_network.urlopen.
         """
+        if os.environ.get("NEUROSHELL_AIRGAP", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return None
         try:
             import json as _json
-            import urllib.parse
             import urllib.request
 
             q = urllib.parse.quote(query)
@@ -1241,11 +1354,12 @@ class SmartOpenEngine:
                 url,
                 headers={
                     "Accept": "application/vnd.github+json",
-                    "User-Agent": "NeuroShell/4.2",
+                    "User-Agent": "NeuroShell/5.18",
                 },
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = _json.loads(resp.read().decode())
+            from core.scoped_network import urlopen
+            with urlopen(req, timeout=3) as resp:
+                data = _json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
 
             items = data.get("items", [])
             if not items:
@@ -1259,7 +1373,7 @@ class SmartOpenEngine:
                 top.get("description") or "",
             )
         except Exception:
-            # Network unavailable, rate-limited, etc. — fail silently
+            # Network unavailable, airgapped, rate-limited, etc. — fail silently
             return None
 
 
@@ -1313,9 +1427,33 @@ class SmartOpenTool(BaseTool):
             if not result:
                 return None
 
-            # Fire and forget the command
+            # Enforce local SafetyChecker + PolicyEngine + ScopeGuard before launching
+            from config import load_config
+            from core.command_policy import CommandPlan, assess_execution
+            from core.policy_engine import PolicyEngine, UserRole
+            from core.scope_client import require_scope
+            from intelligence.safety import SafetyChecker
+
+            require_scope("unconfined", "SmartOpenTool process launch")
+            cfg = load_config()
+            safety = SafetyChecker(cfg)
+            policy = PolicyEngine(UserRole.DEVELOPER)
+            shell_name = "cmd" if sys.platform == "win32" else "sh"
+            decision = assess_execution(
+                CommandPlan(result.command, os.getcwd(), shell_name, source="smart_open_tool"),
+                safety,
+                policy,
+            )
+            if not decision.allowed:
+                raise PermissionError(f"SmartOpen refused ({decision.risk_level}): {decision.reason}")
+            confirmed = kwargs.get("confirmed") is True
+            if (decision.needs_confirmation or result.target_type == "power") and not confirmed:
+                raise PermissionError(
+                    f"Confirmation required before executing {result.target_type or 'launch'} action: {result.explanation}"
+                )
+
+            # Fire and forget the vetted command
             try:
-                import sys
                 if sys.platform == "win32":
                     si = subprocess.STARTUPINFO()
                     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -1324,6 +1462,7 @@ class SmartOpenTool(BaseTool):
                     subprocess.Popen(
                         cmd_args,
                         shell=False,
+                        stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         startupinfo=si,
@@ -1334,6 +1473,7 @@ class SmartOpenTool(BaseTool):
                     subprocess.Popen(
                         ["sh", "-c", result.command],
                         shell=False,
+                        stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,

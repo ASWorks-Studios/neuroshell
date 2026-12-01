@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Session Memory + Command History Timeline
 Tier 2: Persistent learning across sessions with similarity search.
@@ -74,43 +74,69 @@ class SessionMemory:
                     logger.warning("Memory load failed: %s", e)
                     self._entries = {}
 
-    def _save(self):
-        """Persist memory to disk atomically."""
+    def _save_locked(self):
+        """Persist memory to disk atomically (caller MUST hold self._lock)."""
+        temp_path = None
         try:
-            with self._lock:
-                data = {k: asdict(v) for k, v in self._entries.items()}
-                content = json.dumps(data, indent=2)
+            data = {k: asdict(v) for k, v in self._entries.items()}
+            content = json.dumps(data, separators=(",", ":"))
             temp_fd, temp_path = tempfile.mkstemp(dir=str(self.memory_dir), prefix="mem_", suffix=".tmp")
+            try:
+                os.chmod(temp_path, 0o600)
+            except OSError:
+                pass
             with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
                 f.write(content)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temp_path, str(self._db_path))
+            temp_path = None
         except Exception as e:
             logger.warning("Memory save failed: %s", e)
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+
+    def _save(self):
+        """Persist memory to disk atomically."""
+        with self._lock:
+            self._save_locked()
 
     def record(self, input_text: str, command: str, success: bool,
                duration_ms: float = 0, context: str = ""):
-        """Record a command execution."""
+        """Record a command execution (thread-safe, secrets scrubbed)."""
+        try:
+            from intelligence.pii_scrubber import scrub
+            safe_input = scrub(input_text)
+            safe_cmd = scrub(command)
+        except Exception:
+            safe_input = input_text
+            safe_cmd = command
+
+        now = time.time()
         entry = MemoryEntry(
-            input_text=input_text, command=command, success=success,
-            timestamp=time.time(), duration_ms=duration_ms, context=context,
+            input_text=safe_input, command=safe_cmd, success=success,
+            timestamp=now, duration_ms=duration_ms, context=context,
         )
         key = entry.entry_hash
-        if key in self._entries:
-            self._entries[key].frequency += 1
-            self._entries[key].timestamp = time.time()
-            self._entries[key].success = success
-        else:
-            self._entries[key] = entry
+        with self._lock:
+            if key in self._entries:
+                self._entries[key].frequency += 1
+                self._entries[key].timestamp = now
+                self._entries[key].success = success
+            else:
+                self._entries[key] = entry
 
-        # Evict oldest if over limit
-        if len(self._entries) > self.MAX_ENTRIES:
-            oldest = sorted(self._entries.items(), key=lambda x: x[1].timestamp)
-            for k, _ in oldest[:len(self._entries) - self.MAX_ENTRIES]:
-                del self._entries[k]
+            # Evict oldest if over limit
+            if len(self._entries) > self.MAX_ENTRIES:
+                oldest = sorted(self._entries.items(), key=lambda x: x[1].timestamp)
+                for k, _ in oldest[:len(self._entries) - self.MAX_ENTRIES]:
+                    del self._entries[k]
 
-        self._save()
+            self._save_locked()
 
     def suggest(self, partial_input: str, context: str = "", limit: int = 5) -> list[MemoryEntry]:
         """Suggest commands based on partial input and context."""
@@ -118,8 +144,12 @@ class SessionMemory:
         if not partial_lower:
             return []
 
+        with self._lock:
+            snapshot = list(self._entries.values())
+
         scored: list[tuple[float, MemoryEntry]] = []
-        for entry in self._entries.values():
+        now = time.time()
+        for entry in snapshot:
             score = 0.0
             input_lower = entry.input_text.lower()
 
@@ -142,7 +172,7 @@ class SessionMemory:
 
             # Boost by frequency and recency
             score += min(entry.frequency * 0.05, 0.3)
-            age_hours = (time.time() - entry.timestamp) / 3600
+            age_hours = (now - entry.timestamp) / 3600
             if age_hours < 24:
                 score += 0.1
             # Context match bonus
@@ -159,26 +189,31 @@ class SessionMemory:
 
     def get_timeline(self, limit: int = 50) -> list[MemoryEntry]:
         """Get recent command history as a timeline."""
-        entries = sorted(self._entries.values(), key=lambda e: e.timestamp, reverse=True)
+        with self._lock:
+            entries = sorted(self._entries.values(), key=lambda e: e.timestamp, reverse=True)
         return entries[:limit]
 
     def get_frequent(self, limit: int = 20) -> list[MemoryEntry]:
         """Get most frequently used commands."""
-        entries = sorted(self._entries.values(), key=lambda e: e.frequency, reverse=True)
+        with self._lock:
+            entries = sorted(self._entries.values(), key=lambda e: e.frequency, reverse=True)
         return entries[:limit]
 
     def get_stats(self) -> dict:
         """Get memory statistics."""
-        total = len(self._entries)
-        successes = sum(1 for e in self._entries.values() if e.success)
+        with self._lock:
+            entries = list(self._entries.values())
+        total = len(entries)
+        successes = sum(1 for e in entries if e.success)
         return {
             "total_entries": total,
             "success_rate": f"{successes/max(total,1)*100:.1f}%",
-            "unique_commands": len({e.command for e in self._entries.values()}),
+            "unique_commands": len({e.command for e in entries}),
             "db_size_kb": round(self._db_path.stat().st_size / 1024, 1) if self._db_path.exists() else 0,
         }
 
     def clear(self):
         """Clear all memory."""
-        self._entries.clear()
-        self._save()
+        with self._lock:
+            self._entries.clear()
+            self._save_locked()

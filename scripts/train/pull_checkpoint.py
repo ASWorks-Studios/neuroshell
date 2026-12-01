@@ -1,7 +1,7 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
-Utility script to monitor and pull trained EmbeddingGemma 2 checkpoints
+Utility script to monitor and pull trained BGE-Small / Coder-0.5B checkpoints
 from Kaggle GPU into neuroshell/models/native_ai/.
 """
 
@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-KERNEL_REF = "abneeshsingh/neuroshell-embeddinggemma-train"
+KERNEL_REF = "abneeshsingh/neuroshell-bge-small-train"
 MODELS_DIR = Path(__file__).resolve().parent.parent.parent / "models" / "native_ai"
 
 
@@ -29,21 +29,9 @@ def check_status() -> str:
 
 
 def pull_output():
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"[*] Downloading trained model artifacts into {MODELS_DIR}...")
-    res = subprocess.run([
-        "kaggle", "kernels", "output", KERNEL_REF,
-        "-p", str(MODELS_DIR)
-    ], capture_output=True, text=True)
-
-    print(res.stdout)
-    if res.stderr:
-        print(res.stderr)
-
-    print("\n📦 Downloaded Artifacts:")
-    for f in MODELS_DIR.glob("*"):
-        size_kb = f.stat().st_size / 1024
-        print(f"  -> {f.name} ({size_kb:.1f} KB)")
+    from scripts.train.kaggle_trainer import KaggleTrainer
+    if not KaggleTrainer.pull_model():
+        raise RuntimeError("Downloaded model failed validation")
 
 
 def main():

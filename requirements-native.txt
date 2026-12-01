@@ -1,0 +1,4 @@
+# Tested local inference stack. No PyTorch required for production inference.
+numpy==2.4.3
+onnxruntime==1.31.0
+tokenizers==0.22.2

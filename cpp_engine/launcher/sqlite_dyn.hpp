@@ -79,10 +79,8 @@ namespace detail {
 
 inline void* load_library() {
 #if defined(_WIN32)
-    // winsqlite3.dll ships in System32 on Windows 10+; sqlite3.dll covers
-    // side-by-side installs.
-    if (HMODULE h = LoadLibraryA("winsqlite3.dll")) return h;
-    if (HMODULE h = LoadLibraryA("sqlite3.dll")) return h;
+    // Load strictly from System32 to prevent CWD / PATH DLL hijacking.
+    if (HMODULE h = LoadLibraryExW(L"winsqlite3.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) return h;
     return nullptr;
 #else
     const char* candidates[] = {

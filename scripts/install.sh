@@ -2,10 +2,10 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
 # NeuroShell Universal 1-Line Installer for macOS and Linux
 
-set -e
+set -euo pipefail
 
 VERSION="5.18.0"
-REPO="abneeshsingh21/neuroshell"
+REPO="ASWorks-Studios/neuroshell"
 GITHUB_RELEASE="https://github.com/${REPO}/releases/download/v${VERSION}"
 INSTALL_DIR="/usr/local/bin"
 
@@ -55,18 +55,51 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "⬇️  Downloading ${ASSET} from GitHub Releases..."
 DOWNLOAD_URL="${GITHUB_RELEASE}/${ASSET}"
-curl -fsSL "${DOWNLOAD_URL}" -o "${TMP_DIR}/${ASSET}" || {
+CHECKSUMS_URL="${GITHUB_RELEASE}/SHA256SUMS.txt"
+curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${DOWNLOAD_URL}" -o "${TMP_DIR}/${ASSET}" || {
     echo "${RED}❌ Failed to download from ${DOWNLOAD_URL}.${RESET}"
     exit 1
 }
 
+EXPECTED_SHA256="${NEUROSHELL_SHA256:-}"
+if [ -z "${EXPECTED_SHA256}" ]; then
+    echo "🔒 Fetching SHA256SUMS.txt for integrity verification..."
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "${CHECKSUMS_URL}" -o "${TMP_DIR}/SHA256SUMS.txt" || {
+        echo "${RED}❌ Failed to download SHA256SUMS.txt — refusing unverified install (set NEUROSHELL_SHA256 to verify out-of-band).${RESET}"
+        exit 1
+    }
+    EXPECTED_SHA256="$(awk -v asset="${ASSET}" '$2 == asset || $2 == ("*" asset) { print tolower($1); exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+fi
+
+if ! printf '%s' "${EXPECTED_SHA256}" | grep -Eq '^[a-fA-F0-9]{64}$'; then
+    echo "${RED}❌ Missing or invalid SHA-256 digest for ${ASSET} — aborting.${RESET}"
+    exit 1
+fi
+
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_SHA256="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print tolower($1)}')"
+elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL_SHA256="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print tolower($1)}')"
+else
+    echo "${RED}❌ Neither sha256sum nor shasum found — cannot verify integrity.${RESET}"
+    exit 1
+fi
+
+if [ "${ACTUAL_SHA256}" != "$(printf '%s' "${EXPECTED_SHA256}" | tr '[:upper:]' '[:lower:]')" ]; then
+    echo "${RED}❌ SHA-256 mismatch for ${ASSET}! Expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256}.${RESET}"
+    exit 1
+fi
+echo "✔ SHA-256 verified: ${ACTUAL_SHA256}"
+
 # 3. Extract & Install
 echo "📦 Extracting release archive..."
-tar -xzf "${TMP_DIR}/${ASSET}" -C "${TMP_DIR}"
+EXTRACT_DIR="${TMP_DIR}/extracted"
+mkdir -p "${EXTRACT_DIR}"
+tar -xzf "${TMP_DIR}/${ASSET}" -C "${EXTRACT_DIR}"
 
 APP_DIR="/usr/local/share/neuroshell"
 
-if [ "$EUID" -ne 0 ] && [ ! -w "${INSTALL_DIR}" ]; then
+if [ "${EUID:-$(id -u)}" -ne 0 ] && [ ! -w "${INSTALL_DIR}" ]; then
     SUDO="sudo"
 else
     SUDO=""
@@ -74,7 +107,7 @@ fi
 
 echo "🚀 Installing NeuroShell to ${INSTALL_DIR}/neuroshell..."
 $SUDO mkdir -p "${APP_DIR}" "${INSTALL_DIR}"
-$SUDO cp -R "${TMP_DIR}"/* "${APP_DIR}/"
+$SUDO cp -R "${EXTRACT_DIR}"/* "${APP_DIR}/"
 $SUDO chmod +x "${APP_DIR}/neuroshell"
 if [ -f "${APP_DIR}/neuroshell.command" ]; then
     $SUDO chmod +x "${APP_DIR}/neuroshell.command"

@@ -1,18 +1,18 @@
 {
   "version": "5.18.0",
-  "description": "NeuroShell — AI-powered intelligent terminal: plain English to shell, zero-trust safety, native C++20 host",
-  "homepage": "https://github.com/abneeshsingh21/neuroshell",
+  "description": "NeuroShell — local-first developer terminal with bounded on-device command assistance",
+  "homepage": "https://github.com/ASWorks-Studios/neuroshell",
   "license": "Apache-2.0",
-  "notes": "Verify this build before running it: see https://github.com/abneeshsingh21/neuroshell/blob/main/docs/SUPPLY_CHAIN.md (checksums, Ed25519 manifest signature, SLSA provenance).",
+  "notes": "REVIEW-ONLY CANDIDATE TEMPLATE, not a published or certified channel. Requires Python 3.12 and manual install_runtime.py bootstrap from the extracted complete bundle. Verify release signature and hashes first.",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/abneeshsingh21/neuroshell/releases/download/v5.18.0/NeuroShell-windows-x64.zip",
+      "url": "https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.18.0/NeuroShell-windows-x86_64.zip",
       "hash": "REPLACE_AT_RELEASE"
     }
   },
   "bin": "NeuroShell.exe",
   "checkver": {
-    "github": "https://github.com/abneeshsingh21/neuroshell"
+    "github": "https://github.com/ASWorks-Studios/neuroshell"
   },
   "persist": false
 }

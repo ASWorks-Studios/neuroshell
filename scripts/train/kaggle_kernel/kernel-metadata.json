@@ -1,7 +1,7 @@
 {
-  "id": "abneeshsingh/neuroshell-embeddinggemma-train",
-  "title": "neuroshell-embeddinggemma-train",
-  "code_file": "train_embeddinggemma.py",
+  "id": "abneeshsingh/neuroshell-bge-small-train",
+  "title": "neuroshell-bge-small-train",
+  "code_file": "train_neuroshell_bge.py",
   "language": "python",
   "kernel_type": "script",
   "is_private": true,
@@ -13,7 +13,7 @@
     "nlp"
   ],
   "dataset_sources": [
-    "abneeshsingh/neuroshell-command-corpus"
+    "abneeshsingh/neuroshell-bge-english-v1"
   ],
   "kernel_sources": [],
   "competition_sources": [],

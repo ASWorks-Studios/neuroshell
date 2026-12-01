@@ -276,6 +276,33 @@ inline std::vector<int> SandboxDeniedSyscalls() {
 #ifdef SYS_move_mount
     v.push_back(SYS_move_mount);
 #endif
+#ifdef SYS_ptrace
+    v.push_back(SYS_ptrace);
+#endif
+#ifdef SYS_process_vm_writev
+    v.push_back(SYS_process_vm_writev);
+#endif
+#ifdef SYS_process_vm_readv
+    v.push_back(SYS_process_vm_readv);
+#endif
+#ifdef SYS_io_uring_setup
+    v.push_back(SYS_io_uring_setup);
+#endif
+#ifdef SYS_io_uring_enter
+    v.push_back(SYS_io_uring_enter);
+#endif
+#ifdef SYS_io_uring_register
+    v.push_back(SYS_io_uring_register);
+#endif
+#ifdef SYS_unshare
+    v.push_back(SYS_unshare);
+#endif
+#ifdef SYS_setns
+    v.push_back(SYS_setns);
+#endif
+#ifdef SYS_userfaultfd
+    v.push_back(SYS_userfaultfd);
+#endif
     return v;
 }
 
@@ -323,6 +350,12 @@ inline std::vector<sock_filter> BuildSeccompProgram() {
     f.push_back(BpfStmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
     f.push_back(BpfStmt(BPF_LD | BPF_W | BPF_ABS,
                         (uint32_t)offsetof(struct seccomp_data, nr)));
+#if defined(__x86_64__)
+    // Reject x32 ABI syscalls (__X32_SYSCALL_BIT = 0x40000000) which share AUDIT_ARCH_X86_64
+    // but have distinct syscall numbers and could bypass the denylist.
+    f.push_back(BpfJump(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1));
+    f.push_back(BpfStmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
+#endif
     for (size_t i = 0; i < n; ++i) {
         // On match, skip the remaining (n-1-i) JEQs plus the ALLOW stmt.
         uint8_t jt = (uint8_t)((n - 1 - i) + 1);
@@ -419,12 +452,14 @@ struct PreparedSandbox {
                 pb.parent_fd = open(path.c_str(), O_PATH | O_CLOEXEC);
                 if (pb.parent_fd < 0) continue;
                 struct stat st;
-                if (fstat(pb.parent_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
-                    // Linux Landlock LANDLOCK_RULE_PATH_BENEATH only accepts directory fds
+                if (fstat(pb.parent_fd, &st) != 0) {
                     close(pb.parent_fd);
-                    continue;
+                    close(ruleset_fd);
+                    return SBX_ERR_RULE;
                 }
-                pb.allowed_access = LandlockFsRead() | LandlockFsWrite(landlock_abi);
+                pb.allowed_access = S_ISDIR(st.st_mode)
+                    ? LandlockFsRead() | LandlockFsWrite(landlock_abi)
+                    : LandlockFsWriteFileOnly(landlock_abi);
                 long r = sandbox_sys::landlock_add_rule(
                     ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
                 close(pb.parent_fd);

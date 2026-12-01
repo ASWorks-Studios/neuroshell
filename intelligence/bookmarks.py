@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Command Bookmarks & Snippets
 Save, recall, and manage favorite commands with variable substitution.
@@ -127,7 +127,8 @@ class BookmarkManager:
         Parse a bookmark command like '!run deploy branch=main'.
         Returns (action, params_dict).
         """
-        parts = user_input.strip().split()
+        # The command tail contains shell literals: preserve its exact spacing.
+        parts = user_input.strip().split(None, 2)
         if not parts:
             return "", {}
 
@@ -135,13 +136,18 @@ class BookmarkManager:
 
         if action == "save" and len(parts) >= 3:
             name = parts[1]
-            command = " ".join(parts[2:])
+            command = parts[2]
             return "save", {"name": name, "command": command}
 
         elif action == "run" and len(parts) >= 2:
             name = parts[1]
             variables = {}
-            for part in parts[2:]:
+            from core.shell_syntax import split_control_arguments
+            try:
+                assignments = split_control_arguments(parts[2]) if len(parts) > 2 else []
+            except ValueError:
+                return "", {}
+            for part in assignments:
                 if "=" in part:
                     key, value = part.split("=", 1)
                     variables[key] = value
@@ -153,4 +159,4 @@ class BookmarkManager:
         elif action == "list":
             return "list", {}
 
-        return action, {}
+        return "", {}

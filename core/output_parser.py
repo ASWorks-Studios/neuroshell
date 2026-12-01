@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Output Intelligence — Production Grade
 Detects and structures: JSON, YAML, TOML, XML, tables, CSVs, logs, diffs,
@@ -80,9 +80,9 @@ class OutputParser:
 
     # ── Stack trace patterns ──────────────────────────────
     PYTHON_TRACE = re.compile(r"Traceback \(most recent call last\)")
-    NODE_TRACE = re.compile(r"^\s+at\s+.+\(.+:\d+:\d+\)", re.MULTILINE)
-    JAVA_TRACE = re.compile(r"^\s+at\s+[\w.]+\([\w.]+:\d+\)", re.MULTILINE)
-    RUST_TRACE = re.compile(r"thread '.*' panicked at", re.MULTILINE)
+    NODE_TRACE = re.compile(r"^[ \t]+at[ \t]+[^\r\n(]{1,200}\([^\r\n):]{1,260}:\d+:\d+\)", re.MULTILINE)
+    JAVA_TRACE = re.compile(r"^[ \t]+at[ \t]+[\w.$]+\([\w.$]+:\d+\)", re.MULTILINE)
+    RUST_TRACE = re.compile(r"thread '[^\r\n']{0,120}' panicked at", re.MULTILINE)
     GO_TRACE = re.compile(r"^goroutine \d+ \[", re.MULTILINE)
     GENERIC_ERROR = re.compile(
         r"^(Error|Exception|Fatal|FATAL|Caused by|panic:)[\s:]",
@@ -185,11 +185,37 @@ class OutputParser:
     # Detectors
     # ═══════════════════════════════════════════════════════
 
+    # ── Key-Value & List patterns (linear-time, ReDoS-safe) ───
+    KV_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.\-][A-Za-z0-9_ \t.\-]{0,120}$")
+    LIST_PATTERN = re.compile(r"^[ \t]*(?:[-*•]|\d+\.)[ \t]+\S")
+
     def _detect_json(self, output: str, lines: list[str]) -> ParsedOutput | None:
-        """Detect JSON output."""
+        """Detect JSON output with recursion/depth protection."""
         stripped = output.strip()
         if not (stripped.startswith(("{", "[")) and stripped.endswith(("}", "]"))):
             return None
+
+        # Quick linear nesting check to prevent C/Python RecursionError DoS
+        depth = 0
+        in_str = False
+        escaped = False
+        for ch in stripped:
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                depth += 1
+                if depth > 256:
+                    return None
+            elif ch in "}]":
+                depth -= 1
 
         try:
             data = json.loads(stripped)
@@ -207,7 +233,7 @@ class OutputParser:
                 summary=summary,
                 language_hint="json",
             )
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError, ValueError):
             return None
 
     def _detect_xml(self, output: str, lines: list[str]) -> ParsedOutput | None:
@@ -429,19 +455,27 @@ class OutputParser:
         return None
 
     def _detect_key_value(self, output: str, lines: list[str]) -> ParsedOutput | None:
-        """Detect key-value pair output."""
-        kv_pattern = re.compile(r"^[\w\s\-\.]+\s*[:=]\s*.+$")
-        kv_lines = sum(1 for line in lines if kv_pattern.match(line.strip()))
+        """Detect key-value pair output in linear time."""
+        data: dict[str, str] = {}
+        kv_lines = 0
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            sep_idx = -1
+            for sep in (":", "="):
+                idx = stripped.find(sep)
+                if idx > 0 and (sep_idx < 0 or idx < sep_idx):
+                    sep_idx = idx
+            if sep_idx <= 0:
+                continue
+            key = stripped[:sep_idx].strip()
+            val = stripped[sep_idx + 1:].strip()
+            if key and val and self.KV_KEY_PATTERN.fullmatch(key):
+                kv_lines += 1
+                data[key] = val
 
         if kv_lines >= len(lines) * 0.5 and kv_lines >= 3:
-            data = {}
-            for line in lines:
-                for sep in [":", "="]:
-                    if sep in line:
-                        key, _, val = line.partition(sep)
-                        data[key.strip()] = val.strip()
-                        break
-
             return ParsedOutput(
                 raw=output,
                 output_type=OutputType.KEY_VALUE,
@@ -452,8 +486,7 @@ class OutputParser:
 
     def _detect_list(self, output: str, lines: list[str]) -> ParsedOutput | None:
         """Detect bulleted/numbered list output."""
-        list_pattern = re.compile(r"^\s*[\-\*\•\d+\.]\s+.+$")
-        list_lines = sum(1 for line in lines if list_pattern.match(line))
+        list_lines = sum(1 for line in lines if self.LIST_PATTERN.match(line))
 
         if list_lines >= len(lines) * 0.5 and list_lines >= 3:
             return ParsedOutput(

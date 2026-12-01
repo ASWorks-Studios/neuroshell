@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Desktop App Features
 Command Palette, Snippet Manager, Theme Engine, Notebook Mode, Diff Preview, Autocomplete.
@@ -7,13 +7,39 @@ Command Palette, Snippet Manager, Theme Engine, Notebook Mode, Diff Preview, Aut
 
 import json
 import logging
+import os
 import platform
 import re
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 logger = logging.getLogger("neuroshell.desktop")
+
+
+def _atomic_write_json(target: Path, payload: dict) -> None:
+    """Write JSON atomically without following symlinks."""
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.stem}_", suffix=".tmp")
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, str(target))
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 # ═══════════════════════════════════════════════════════════
@@ -151,7 +177,7 @@ class SnippetManager:
 
     def _save(self):
         try:
-            self._file.write_text(json.dumps({k: asdict(v) for k, v in self._snippets.items()}, indent=2), encoding="utf-8")
+            _atomic_write_json(self._file, {k: asdict(v) for k, v in self._snippets.items()})
         except Exception as e:
             logger.warning("Snippet save failed: %s", e)
 
@@ -264,7 +290,7 @@ class ThemeEngine:
                 pass
 
     def _save(self):
-        self._config_file.write_text(json.dumps({"current": self._current, "custom": self._custom_themes}, indent=2), encoding="utf-8")
+        _atomic_write_json(self._config_file, {"current": self._current, "custom": self._custom_themes})
 
     def set_theme(self, name: str) -> bool:
         if name in BUILT_IN_THEMES or name in self._custom_themes:
@@ -379,13 +405,29 @@ class DiffPreview:
         self.is_windows = platform.system() == "Windows"
 
     def get_preview(self, command: str) -> tuple[str, str] | None:
-        """Return (preview_command, explanation) or None."""
+        """Return (preview_command, explanation) or None (refuses compound shell commands)."""
+        from core.shell_syntax import has_shell_operators, quote_argument
+
+        stripped = (command or "").strip()
+        if not stripped or has_shell_operators(stripped):
+            return None
+
+        shell_dialect = "cmd" if self.is_windows else "bash"
         maps = {**self.DRY_RUN_MAP, **(self.WINDOWS_DRY_RUN if self.is_windows else {})}
         for pattern, (template, explanation) in maps.items():
-            if re.search(pattern, command.strip(), re.IGNORECASE):
-                parts = command.strip().split()
-                target = parts[-1] if len(parts) > 1 else ""
-                preview_cmd = template.replace("{cmd}", command).replace("{target}", target)
+            if re.search(pattern, stripped, re.IGNORECASE):
+                parts = stripped.split()
+                raw_target = parts[-1] if len(parts) > 1 else ""
+                if "{target}" in template:
+                    if not raw_target:
+                        return None
+                    try:
+                        quoted_target = quote_argument(raw_target, shell_dialect)
+                    except ValueError:
+                        return None
+                    preview_cmd = template.replace("{cmd}", stripped).replace("{target}", quoted_target)
+                else:
+                    preview_cmd = template.replace("{cmd}", stripped)
                 return preview_cmd, explanation
         return None
 

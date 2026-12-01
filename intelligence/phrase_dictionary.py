@@ -13,6 +13,9 @@ from __future__ import annotations
 import math
 import platform
 import re
+import threading
+
+from core.shell_syntax import shell_name
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _IS_WIN = platform.system() == "Windows"
@@ -22,174 +25,185 @@ def _tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.lower())
 
 
-def _resolve_platform_cmd(entry: tuple) -> tuple[str, str]:
+def _windows_cmd_to_powershell(cmd: str) -> str:
+    """Adapt legacy CMD-only Windows snippets for native PowerShell execution."""
+    stripped = cmd.strip()
+    if stripped == "dir /a":
+        return "Get-ChildItem -Force"
+    if stripped == "dir /s /a":
+        return "Get-ChildItem -Recurse -Force"
+    if stripped.startswith("dir /s /b "):
+        pat = stripped[len("dir /s /b "):].strip().strip('"')
+        return f"Get-ChildItem -Recurse -Filter '{pat}'"
+    if stripped.startswith("del /f /q "):
+        target = stripped[len("del /f /q "):].strip().strip('"')
+        return f"Remove-Item -LiteralPath '{target}' -Recurse -Force"
+    if stripped.startswith("wmic logicaldisk"):
+        return (
+            "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | "
+            "Select-Object DeviceID, VolumeName, "
+            "@{N='Free(GB)';E={[math]::Round($_.FreeSpace/1GB,2)}}, "
+            "@{N='Total(GB)';E={[math]::Round($_.Size/1GB,2)}} | Format-Table -AutoSize"
+        )
+    m_port = re.search(r"findstr\s+:(\d+)", stripped)
+    if m_port and "taskkill" in stripped.lower():
+        port = m_port.group(1)
+        return f"Get-Process -Id (Get-NetTCPConnection -LocalPort {port}).OwningProcess | Stop-Process -Force"
+    return cmd
+
+
+def _resolve_platform_cmd(entry: tuple, shell: str | None = None) -> tuple[str, str]:
     """Resolve (english, cmd) for current OS from 3-tuple or 4-tuple entry."""
     eng = entry[0]
     sys_name = platform.system()
+    dialect = shell_name(shell) if shell else ("powershell" if sys_name == "Windows" else "bash")
+    if shell:
+        if dialect in {"powershell", "pwsh", "cmd"}:
+            sys_name = "Windows"
+        elif dialect == "zsh":
+            sys_name = "Darwin"
+        elif sys_name == "Windows":
+            sys_name = "Linux"
     if sys_name == "Windows":
         cmd = entry[1]
+        if dialect in {"powershell", "pwsh"}:
+            cmd = _windows_cmd_to_powershell(cmd)
     elif sys_name == "Darwin":
         if len(entry) >= 4:
             cmd = entry[3]
         else:
             # Smart macOS dynamic fallback
             cmd = entry[2]
-            if cmd == "free -m":
+            if cmd == "free -m" or cmd == "free -h":
                 cmd = "vm_stat"
             elif "xclip" in cmd:
                 cmd = cmd.replace("xclip -sel clip -o", "pbpaste").replace("| xclip -sel clip", "| pbcopy")
-            elif "ip a" in cmd:
+            elif cmd.startswith(("ip a", "ip addr", "ip link")):
                 cmd = "ifconfig"
+            elif cmd.startswith("ss -tulpn"):
+                cmd = "lsof -i -P -n | grep LISTEN"
+            elif cmd == "lscpu":
+                cmd = "sysctl -n machdep.cpu.brand_string"
+            elif cmd == "lsblk":
+                cmd = "diskutil list"
+            elif "systemctl" in cmd and "list-units" in cmd:
+                cmd = "launchctl list"
+            elif cmd.startswith("sha256sum "):
+                cmd = "shasum -a 256 " + cmd[len("sha256sum "):]
     else:  # Linux / FreeBSD
         cmd = entry[2]
     return eng, cmd
 
 
 class PhraseDictionary:
-    """Fast offline English→Shell translator using TF-IDF cosine similarity."""
+    """Sparse TF-IDF suggestions with an exact-only command routing option.
+
+    Queries and documents use the same IDF coordinates. Similarity suggestions
+    remain available for discovery; autonomous callers can require exact wording.
+    """
 
     def __init__(self):
         self._phrases: list[tuple] = []
         self._vocab: dict[str, int] = {}
-        self._vectors: list[list[float]] = []
+        self._vectors: list[dict[int, float]] = []
+        self._idf: list[float] = []
+        self._postings: dict[int, list[tuple[int, float]]] = {}
+        self._exact: dict[str, int] = {}
         self._built = False
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(text: str) -> str:
+        return " ".join(text.casefold().split())
 
     def load(self):
-        """Load all phrase data and build the index."""
-        from intelligence._phrase_data import PHRASES
-        self._phrases = PHRASES
-        self._build_index()
+        with self._lock:
+            if self._built:
+                return
+            from intelligence._phrase_data import PHRASES
+            self._phrases = PHRASES
+            self._build_index()
 
     def _build_index(self):
-        vocab_set: set[str] = set()
-        tokenized: list[list[str]] = []
-        for entry in self._phrases:
-            toks = _tokenize(entry[0])
-            tokenized.append(toks)
-            vocab_set.update(toks)
-
-        self._vocab = {w: i for i, w in enumerate(sorted(vocab_set))}
-        dim = len(self._vocab)
-
-        # IDF weights
-        doc_count = len(tokenized)
-        df = [0] * dim
-        for toks in tokenized:
-            seen = set()
-            for t in toks:
-                idx = self._vocab.get(t)
-                if idx is not None and idx not in seen:
-                    df[idx] += 1
-                    seen.add(idx)
-        idf = [math.log((doc_count + 1) / (d + 1)) + 1.0 for d in df]
-
-        # Build TF-IDF vectors
+        from collections import Counter
+        documents = [
+            [] if "{}" in entry[0] else _tokenize(entry[0])
+            for entry in self._phrases
+        ]
+        frequencies = Counter(word for words in documents for word in set(words))
+        self._vocab = {word: i for i, word in enumerate(sorted(frequencies))}
+        self._idf = [math.log((len(documents) + 1) / (frequencies[word] + 1)) + 1
+                     for word in sorted(frequencies)]
         self._vectors = []
-        for toks in tokenized:
-            vec = [0.0] * dim
-            for t in toks:
-                idx = self._vocab.get(t)
-                if idx is not None:
-                    vec[idx] += 1.0
-            # Apply IDF
-            for i in range(dim):
-                vec[i] *= idf[i]
-            # L2 normalize
-            norm = math.sqrt(sum(v * v for v in vec))
-            if norm > 0:
-                vec = [v / norm for v in vec]
-            self._vectors.append(vec)
-
+        self._postings = {}
+        self._exact = {}
+        for index, words in enumerate(documents):
+            if "{}" in self._phrases[index][0]:
+                self._vectors.append({})
+                continue
+            vector = self._vector(words)
+            self._vectors.append(vector)
+            self._exact.setdefault(self._key(self._phrases[index][0]), index)
+            for coordinate, value in vector.items():
+                self._postings.setdefault(coordinate, []).append((index, value))
         self._built = True
 
-    def translate(self, query: str, threshold: float = 0.35) -> dict | None:
-        """
-        Translate English phrase to shell command.
-        Returns dict with keys: command, english, confidence, or None.
-        """
+    def _vector(self, words: list[str]) -> dict[int, float]:
+        from collections import Counter
+        counts = Counter(word for word in words if word in self._vocab)
+        vector = {self._vocab[word]: count * self._idf[self._vocab[word]] for word, count in counts.items()}
+        norm = math.sqrt(sum(value * value for value in vector.values()))
+        return {key: value / norm for key, value in vector.items()} if norm else {}
+
+    def _rank(self, query: str) -> list[tuple[int, float]]:
+        scores: dict[int, float] = {}
+        for coordinate, value in self._vector(_tokenize(query)).items():
+            for index, weight in self._postings.get(coordinate, []):
+                scores[index] = scores.get(index, 0.0) + value * weight
+        return sorted(scores.items(), key=lambda item: item[1], reverse=True)
+
+    def translate(self, query: str, threshold: float = 0.35, *, exact_only: bool = False,
+                  shell: str | None = None) -> dict | None:
         if not self._built:
             self.load()
-
-        toks = _tokenize(query)
-        if not toks:
+        exact_index = self._exact.get(self._key(query))
+        if exact_index is not None:
+            index, score = exact_index, 1.0
+        elif exact_only:
             return None
-
-        dim = len(self._vocab)
-        qvec = [0.0] * dim
-        for t in toks:
-            idx = self._vocab.get(t)
-            if idx is not None:
-                qvec[idx] += 1.0
-
-        norm = math.sqrt(sum(v * v for v in qvec))
-        if norm == 0:
-            return None
-        qvec = [v / norm for v in qvec]
-
-        best_score = 0.0
-        best_idx = -1
-        for i, pvec in enumerate(self._vectors):
-            score = sum(a * b for a, b in zip(qvec, pvec, strict=False))
-            if score > best_score:
-                best_score = score
-                best_idx = i
-
-        if best_score < threshold or best_idx < 0:
-            return None
-
-        # Guard against false positives: require meaningful token overlap
-        matched_tokens = set(_tokenize(self._phrases[best_idx][0]))
-        query_token_set = set(toks)
-        overlap = len(query_token_set & matched_tokens)
-        if len(query_token_set) > 1 and (overlap / len(query_token_set)) < 0.5:
-            return None
-
-        eng, cmd = _resolve_platform_cmd(self._phrases[best_idx])
-        return {
-            "command": cmd,
-            "english": eng,
-            "confidence": round(best_score, 3),
-            "source": "offline-dictionary",
-        }
+        else:
+            ranked = self._rank(query)
+            if not ranked or ranked[0][1] < threshold:
+                return None
+            index, score = ranked[0]
+            query_words = set(_tokenize(query))
+            matched_words = set(_tokenize(self._phrases[index][0]))
+            if len(query_words) > 1 and len(query_words & matched_words) / len(query_words) < .5:
+                return None
+        english, command = _resolve_platform_cmd(self._phrases[index], shell)
+        return {"command": command, "english": english, "confidence": round(min(1.0, score), 3),
+                "source": "offline-dictionary"}
 
     def search(self, query: str, limit: int = 5) -> list[dict]:
-        """Return top-N matches above threshold."""
         if not self._built:
             self.load()
-
-        toks = _tokenize(query)
-        if not toks:
-            return []
-
-        dim = len(self._vocab)
-        qvec = [0.0] * dim
-        for t in toks:
-            idx = self._vocab.get(t)
-            if idx is not None:
-                qvec[idx] += 1.0
-
-        norm = math.sqrt(sum(v * v for v in qvec))
-        if norm == 0:
-            return []
-        qvec = [v / norm for v in qvec]
-
-        scored = []
-        for i, pvec in enumerate(self._vectors):
-            score = sum(a * b for a, b in zip(qvec, pvec, strict=False))
-            if score > 0.2:
-                scored.append((i, score))
-
-        scored.sort(key=lambda x: x[1], reverse=True)
         results = []
-        for idx, score in scored[:limit]:
-            eng, cmd = _resolve_platform_cmd(self._phrases[idx])
-            results.append({
-                "command": cmd,
-                "english": eng,
-                "confidence": round(score, 3),
-            })
+        for index, score in self._rank(query)[:max(0, limit)]:
+            if score <= .2:
+                break
+            english, command = _resolve_platform_cmd(self._phrases[index])
+            results.append({"command": command, "english": english, "confidence": round(min(1.0, score), 3)})
         return results
 
     @property
     def count(self) -> int:
         return len(self._phrases)
+
+
+_shared_dictionary = PhraseDictionary()
+
+
+def get_phrase_dictionary() -> PhraseDictionary:
+    """Load once under the dictionary lock; request clones share the read-only index."""
+    _shared_dictionary.load()
+    return _shared_dictionary

@@ -27,7 +27,7 @@ Example release flow
 --------------------
   python3 scripts/sign_release.py manifest \
       --version 5.9.0 --expires-days 90 \
-      --artifact linux-x86_64:dist/neuroshell:https://github.com/abneeshsingh21/neuroshell/releases/download/v5.9.0/neuroshell \
+      --artifact linux-x86_64:dist/neuroshell:https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.9.0/neuroshell \
       --out manifest.json
   python3 scripts/sign_release.py sign --key /secure/keys/update_signing.key \
       --manifest manifest.json --out manifest.json.sig
@@ -335,10 +335,10 @@ def main(argv: list[str] | None = None) -> int:
     at.add_argument("--subject", action="append", required=True, metavar="NAME:PATH")
     at.add_argument("--builder-id", required=True)
     at.add_argument("--source-uri",
-                    default="git+https://github.com/abneeshsingh21/neuroshell")
+                    default="git+https://github.com/ASWorks-Studios/neuroshell")
     at.add_argument("--commit", default="")
     at.add_argument("--build-type",
-                    default="https://github.com/abneeshsingh21/neuroshell/buildtypes/cmake-native-v1")
+                    default="https://github.com/ASWorks-Studios/neuroshell/buildtypes/cmake-native-v1")
     at.add_argument("--invocation-id", default=None)
     at.add_argument("--started-on", default=None)
     at.add_argument("--finished-on", default=None)

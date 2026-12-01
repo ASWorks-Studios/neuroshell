@@ -12,6 +12,7 @@
 #include <memory>
 #include <sstream>
 #include <algorithm>
+#include <cctype>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -165,12 +166,26 @@ public:
             CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB,
             NULL, NULL, &si, &pi
         );
+        if (!success && GetLastError() == ERROR_ACCESS_DENIED) {
+            // Host parent job (e.g. VS Code / Windows Terminal / CI) may disallow
+            // breakaway; retry without CREATE_BREAKAWAY_FROM_JOB so parallel tasks still work.
+            cmdBuf.assign(cmd.begin(), cmd.end());
+            cmdBuf.push_back(0);
+            success = CreateProcessA(
+                NULL, cmdBuf.data(), NULL, NULL, TRUE,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                NULL, NULL, &si, &pi
+            );
+        }
 
         CloseHandle(hChildStdOutWrite);
 
         if (!success) {
             CloseHandle(hChildStdOutRead);
-            if (task->h_job != INVALID_HANDLE_VALUE) CloseHandle(task->h_job);
+            if (task->h_job != INVALID_HANDLE_VALUE) {
+                CloseHandle(task->h_job);
+                task->h_job = INVALID_HANDLE_VALUE;
+            }
             return false;
         }
 
@@ -241,21 +256,25 @@ public:
             }
         }
 
-        if (task->h_process != INVALID_HANDLE_VALUE) {
-            WaitForSingleObject(task->h_process, INFINITE);
-            DWORD exitCode = 0;
-            GetExitCodeProcess(task->h_process, &exitCode);
-            task->exit_code = static_cast<int>(exitCode);
-            CloseHandle(task->h_process);
-            task->h_process = INVALID_HANDLE_VALUE;
-        }
-        if (task->h_read_pipe != INVALID_HANDLE_VALUE) {
-            CloseHandle(task->h_read_pipe);
-            task->h_read_pipe = INVALID_HANDLE_VALUE;
-        }
-        if (task->h_job != INVALID_HANDLE_VALUE) {
-            CloseHandle(task->h_job);
-            task->h_job = INVALID_HANDLE_VALUE;
+        {
+            std::lock_guard<std::mutex> lock(tasks_lock_);
+            if (task->h_process != INVALID_HANDLE_VALUE) {
+                HANDLE hp = task->h_process;
+                task->h_process = INVALID_HANDLE_VALUE;
+                // Wait outside lock isn't needed for already-exiting child, or release after exit check:
+                WaitForSingleObject(hp, 2000);
+                DWORD exitCode = 0;
+                if (GetExitCodeProcess(hp, &exitCode)) task->exit_code = static_cast<int>(exitCode);
+                CloseHandle(hp);
+            }
+            if (task->h_read_pipe != INVALID_HANDLE_VALUE) {
+                CloseHandle(task->h_read_pipe);
+                task->h_read_pipe = INVALID_HANDLE_VALUE;
+            }
+            if (task->h_job != INVALID_HANDLE_VALUE) {
+                CloseHandle(task->h_job);
+                task->h_job = INVALID_HANDLE_VALUE;
+            }
         }
 #else
         ssize_t bytesRead = 0;
@@ -314,9 +333,14 @@ public:
         return false;
     }
 
+    static std::string ToLowerAscii(std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    }
+
     bool StopTask(const std::string& query) {
-        std::string lowerQ = query;
-        std::transform(lowerQ.begin(), lowerQ.end(), lowerQ.begin(), ::tolower);
+        std::string lowerQ = ToLowerAscii(query);
 
         try {
             int id = std::stoi(query);
@@ -325,10 +349,8 @@ public:
 
         std::lock_guard<std::mutex> lock(tasks_lock_);
         for (auto& task : tasks_) {
-            std::string lowerLabel = task->label;
-            std::transform(lowerLabel.begin(), lowerLabel.end(), lowerLabel.begin(), ::tolower);
-            std::string lowerCmd = task->command;
-            std::transform(lowerCmd.begin(), lowerCmd.end(), lowerCmd.begin(), ::tolower);
+            std::string lowerLabel = ToLowerAscii(task->label);
+            std::string lowerCmd = ToLowerAscii(task->command);
 
             if ((lowerLabel.find(lowerQ) != std::string::npos || lowerCmd.find(lowerQ) != std::string::npos) && task->is_running.load()) {
 #if defined(_WIN32)
@@ -354,17 +376,14 @@ public:
     }
 
     bool RestartTask(const std::string& query) {
-        std::string lowerQ = query;
-        std::transform(lowerQ.begin(), lowerQ.end(), lowerQ.begin(), ::tolower);
+        std::string lowerQ = ToLowerAscii(query);
 
         std::shared_ptr<SupervisedTask> foundTask = nullptr;
         {
             std::lock_guard<std::mutex> lock(tasks_lock_);
             for (auto& task : tasks_) {
-                std::string lowerLabel = task->label;
-                std::transform(lowerLabel.begin(), lowerLabel.end(), lowerLabel.begin(), ::tolower);
-                std::string lowerCmd = task->command;
-                std::transform(lowerCmd.begin(), lowerCmd.end(), lowerCmd.begin(), ::tolower);
+                std::string lowerLabel = ToLowerAscii(task->label);
+                std::string lowerCmd = ToLowerAscii(task->command);
 
                 if (std::to_string(task->id) == query || lowerLabel.find(lowerQ) != std::string::npos || lowerCmd.find(lowerQ) != std::string::npos) {
                     foundTask = task;
@@ -390,27 +409,33 @@ public:
 
     void StopAll() {
         stop_requested_.store(true);
-        std::lock_guard<std::mutex> lock(tasks_lock_);
-
-        for (auto& task : tasks_) {
-            if (task->is_running.load()) {
+        {
+            std::lock_guard<std::mutex> lock(tasks_lock_);
+            for (auto& task : tasks_) {
+                if (task->is_running.load()) {
 #if defined(_WIN32)
-                if (task->h_job != INVALID_HANDLE_VALUE) {
-                    TerminateJobObject(task->h_job, 1);
-                    CloseHandle(task->h_job);
-                    task->h_job = INVALID_HANDLE_VALUE;
-                }
-                if (task->h_process != INVALID_HANDLE_VALUE) {
-                    TerminateProcess(task->h_process, 1);
-                }
+                    if (task->h_job != INVALID_HANDLE_VALUE) {
+                        TerminateJobObject(task->h_job, 1);
+                        CloseHandle(task->h_job);
+                        task->h_job = INVALID_HANDLE_VALUE;
+                    }
+                    if (task->h_process != INVALID_HANDLE_VALUE) {
+                        TerminateProcess(task->h_process, 1);
+                    }
 #else
-                if (task->pgid > 0) {
-                    kill(-task->pgid, SIGTERM);
-                }
+                    if (task->pgid > 0) {
+                        kill(-task->pgid, SIGTERM);
+                    }
 #endif
-                task->is_running.store(false);
+                    task->is_running.store(false);
+                }
             }
         }
+        // Always join reader threads before returning / destruction to avoid std::terminate and UAF.
+        for (auto& th : reader_threads_) {
+            if (th.joinable()) th.join();
+        }
+        reader_threads_.clear();
     }
 
     void PrintDashboard() {

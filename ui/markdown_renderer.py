@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Terminal Markdown & Document Presentation Engine for NeuroShell.
 Transforms raw Markdown, GitHub READMEs, and HTML documentation into
@@ -14,7 +14,7 @@ import os
 import re
 import shutil
 import sys
-from typing import Sequence
+from collections.abc import Sequence
 
 # Ensure neuroshell root directory is on sys.path regardless of execution CWD
 _NEUROSHELL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,7 +28,6 @@ from ui.table_formatter import (
     C_GREEN,
     C_MAGENTA,
     C_MUTED,
-    C_RED,
     C_RESET,
     C_WHITE,
     C_YELLOW,
@@ -103,7 +102,7 @@ class TerminalMarkdownRenderer:
         title_str = f" 📖 Document: {title} "
         remaining_bar = "─" * max(2, banner_w - len(title_str) - 2)
         top = f"  {C_CYAN}╭{C_BOLD}{C_WHITE}{title_str}{C_CYAN}{remaining_bar}╮{C_RESET}"
-        
+
         body_lines = []
         if description:
             wrapped = self._wrap_text(description, banner_w - 6)
@@ -215,7 +214,7 @@ class TerminalMarkdownRenderer:
                 paragraph_lines.append(nxt)
                 i += 1
 
-            p_text = " ".join(l.strip() for l in paragraph_lines if l.strip())
+            p_text = " ".join(line_item.strip() for line_item in paragraph_lines if line_item.strip())
             rendered_blocks.append(self._render_paragraph(p_text))
 
         return "\n\n".join(b for b in rendered_blocks if b.strip())
@@ -262,7 +261,7 @@ class TerminalMarkdownRenderer:
         def _replace_skillicons(m: re.Match) -> str:
             icons = m.group(1).split(",")
             icon_names = [ic.strip().capitalize() for ic in icons if ic.strip()]
-            return f"**🛠 Tech Stack:** " + ", ".join(icon_names)
+            return "**🛠 Tech Stack:** " + ", ".join(icon_names)
 
         text = re.sub(r'<img\s+[^>]*src=["\'][^"\']*skillicons\.dev/icons\?i=([a-zA-Z0-9_,]+)[^"\']*["\'][^>]*/>', _replace_skillicons, text, flags=re.IGNORECASE)
 
@@ -360,8 +359,8 @@ class TerminalMarkdownRenderer:
         top_bar = "─" * max(2, bw - len(lang_label) - 2)
         top = f"  {C_YELLOW}╭{C_BOLD}{C_WHITE}{lang_label}{C_YELLOW}{top_bar}╮{C_RESET}"
         body = []
-        for idx, l in enumerate(lines[:50]):
-            code_line = l[: bw - 8]
+        for idx, line_item in enumerate(lines[:50]):
+            code_line = line_item[: bw - 8]
             num = f"{idx + 1:2d} │ "
             body.append(f"  {C_YELLOW}│{C_RESET} {C_MUTED}{num}{C_GREEN}{code_line}{C_RESET}")
         bottom = f"  {C_YELLOW}╰{'─' * (bw - 2)}╯{C_RESET}"
@@ -375,10 +374,10 @@ class TerminalMarkdownRenderer:
         Otherwise, renders via AdaptiveTableFormatter.
         """
         parsed_rows: list[list[str]] = []
-        for l in lines:
-            if re.match(r"^\|(?:\s*:?-+:?\s*\|)+$", l):
+        for line_item in lines:
+            if re.match(r"^\|(?:\s*:?-+:?\s*\|)+$", line_item):
                 continue
-            cells = [c.strip() for c in l.strip("|").split("|")]
+            cells = [c.strip() for c in line_item.strip("|").split("|")]
             parsed_rows.append(cells)
 
         if not parsed_rows:
@@ -503,55 +502,32 @@ class TerminalMarkdownRenderer:
         return lines or [""]
 
 
-# CLI Entrypoint: python -m ui.markdown_renderer [file_path_or_text]
-if __name__ == "__main__":
-    renderer = TerminalMarkdownRenderer()
-    raw_input = ""
-
-    if len(sys.argv) > 1:
-        target = sys.argv[1]
-        if target == "-":
-            raw_input = sys.stdin.read()
-        elif os.path.isfile(target):
-            with open(target, "r", encoding="utf-8", errors="replace") as f:
-                raw_input = f.read()
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(description="Render a Markdown file or piped text")
+    parser.add_argument("target", nargs="?", help="File path, or '-' for stdin")
+    parser.add_argument("--text", help="Explicit literal Markdown text")
+    args = parser.parse_args(argv)
+    if args.target is not None and args.text is not None:
+        parser.error("Choose a file or --text")
+    try:
+        if args.text is not None:
+            content = args.text
+        elif args.target == "-" or (args.target is None and not sys.stdin.isatty()):
+            content = sys.stdin.read()
+        elif args.target is not None:
+            with open(args.target, encoding="utf-8", errors="replace") as source:
+                content = source.read()
         else:
-            raw_input = " ".join(sys.argv[1:])
-    else:
-        # Default: read stdin if pipe, else test with sample
-        if not sys.stdin.isatty():
-            raw_input = sys.stdin.read()
+            parser.print_usage(sys.stderr)
+            return 2
+        if content:
+            print(TerminalMarkdownRenderer().render(content))
+        return 0
+    except OSError as error:
+        print(f"read: {error}", file=sys.stderr)
+        return 1
 
-    if raw_input:
-        print(renderer.render(raw_input))
-    else:
-        # Test demonstration
-        sample = """name:\tabneeshsingh21/abneeshsingh21
-description:\tProduction Profile
---
-<div align="center">
-  <img src="assets/banner.svg" alt="Abneesh Singh - AI Systems Architect" width="100%" />
-</div>
-<br/>
-<div align="center">
-  <a href="https://www.linkedin.com/in/abneesh-singh001" target="_blank"><img src="https://img.shields.io/badge/LinkedIn-000000?style=for-the-badge&logo=linkedin&logoColor=white" alt="LinkedIn" /></a>
-  <a href="mailto:singhabneesh250@gmail.com"><img src="https://img.shields.io/badge/Email-000000?style=for-the-badge&logo=gmail&logoColor=white" alt="Email" /></a>
-  <a href="https://github.com/abneeshsingh21" target="_blank"><img src="https://img.shields.io/badge/GitHub-000000?style=for-the-badge&logo=github&logoColor=white" alt="GitHub" /></a>
-</div>
 
-## ⸻ Engineering Projects
-
-| 🧠 [NeuroShell — Intelligent AI Terminal](https://github.com/abneeshsingh21/neuroshell) |
-| :--- |
-| Spearheaded development of a hybrid C++ and Python engine for natural language to shell command translation, supporting 6 LLM providers with smart cloud-to-local fallback. Delivered a 2,500-phrase machine learning offline engine, a 4-layer safety system, PII scrubbing, and a desktop monitoring dashboard backed by 85 automated tests. |
-| <kbd>C++ / Python</kbd> &nbsp; <kbd>NLP</kbd> &nbsp; <kbd>Systems Architecture</kbd> &nbsp; <kbd>Automated Testing</kbd> |
-
----
-
-## ⸻ Engineering Standard
-
-> *My engineering philosophy is precision through abstraction — removing every layer of unnecessary complexity between a user's intent and the system's execution.*
-
-<sub>Building with precision · Shipping with purpose · Thinking in ecosystems</sub>
-"""
-        print(renderer.render(sample))
+if __name__ == "__main__":
+    raise SystemExit(main())

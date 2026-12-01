@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Resilience Layer — Production Grade
 Circuit breaker, rate limiting, crash recovery, graceful degradation,
@@ -105,7 +105,7 @@ class CircuitBreaker:
     def state(self) -> CircuitState:
         with self._lock:
             if self._state == CircuitState.OPEN:
-                if time.time() - self._last_failure_time >= self.recovery_timeout:
+                if time.monotonic() - self._last_failure_time >= self.recovery_timeout:
                     self._state = CircuitState.HALF_OPEN
                     self._success_count = 0
                     self._half_open_in_flight = False
@@ -113,8 +113,9 @@ class CircuitBreaker:
 
     def call(self, func: Callable, *args, **kwargs):
         """Execute a function through the circuit breaker."""
+        is_half_open_probe = False
         with self._lock:
-            now = time.time()
+            now = time.monotonic()
             if self._state == CircuitState.OPEN:
                 if now - self._last_failure_time >= self.recovery_timeout:
                     self._state = CircuitState.HALF_OPEN
@@ -127,6 +128,7 @@ class CircuitBreaker:
                 if self._half_open_in_flight:
                     raise CircuitOpenError(f"Circuit '{self.name}' is HALF_OPEN — probe call already in progress")
                 self._half_open_in_flight = True
+                is_half_open_probe = True
 
         try:
             result = func(*args, **kwargs)
@@ -134,6 +136,12 @@ class CircuitBreaker:
             return result
         except Exception:
             self._on_failure()
+            raise
+        except BaseException:
+            # Release probe slot on KeyboardInterrupt / CancelledError so breaker never wedges.
+            if is_half_open_probe:
+                with self._lock:
+                    self._half_open_in_flight = False
             raise
 
     def _on_success(self):
@@ -147,7 +155,7 @@ class CircuitBreaker:
 
     def _on_failure(self):
         with self._lock:
-            self._last_failure_time = time.time()
+            self._last_failure_time = time.monotonic()
             if self._state == CircuitState.HALF_OPEN:
                 self._state = CircuitState.OPEN
                 self._failure_count = self.failure_threshold
@@ -163,6 +171,7 @@ class CircuitBreaker:
             self._state = CircuitState.CLOSED
             self._failure_count = 0
             self._success_count = 0
+            self._half_open_in_flight = False
 
     @property
     def status(self) -> dict:
@@ -306,15 +315,36 @@ class NetworkAware:
         "aws ", "az ", "gcloud ",
     }
 
-    def __init__(self):
+    def __init__(self, *, airgap: bool = False):
         self._is_online = False
-        self._last_check = 0
+        self._last_check = 0.0
         self._dns_working = False
+        self._airgap = airgap
 
     def check(self) -> bool:
-        """Check network status (cached 30s)."""
-        if time.time() - self._last_check < 30:
+        """Check network status (cached 30s). Never emits outbound probes in airgap mode or outside scope."""
+        if self._airgap or os.environ.get("NEUROSHELL_AIRGAP", "").strip().lower() in {"1", "true", "yes"}:
+            self._is_online = False
+            self._dns_working = False
+            self._last_check = time.monotonic()
+            return False
+
+        now = time.monotonic()
+        if self._last_check and now - self._last_check < 30:
             return self._is_online
+
+        # Respect ScopeGuard: do not silently dial 8.8.8.8 or resolve google.com
+        # when ScopeGuard is enabled and those hosts are not authorized.
+        try:
+            from core.scope_guard import ScopeGuard
+            scope = ScopeGuard.get_scope()
+            if scope.enabled and not ScopeGuard.is_in_scope("8.8.8.8"):
+                self._is_online = False
+                self._dns_working = False
+                self._last_check = now
+                return False
+        except Exception:
+            pass
 
         try:
             socket.create_connection(("8.8.8.8", 53), timeout=3).close()
@@ -322,14 +352,24 @@ class NetworkAware:
         except (TimeoutError, OSError):
             self._is_online = False
 
-        # DNS check
+        # DNS check (only if google.com is also permitted)
         try:
-            socket.getaddrinfo("google.com", 443, type=socket.SOCK_STREAM)
-            self._dns_working = True
-        except socket.gaierror:
+            from core.scope_guard import ScopeGuard
+            scope = ScopeGuard.get_scope()
+            allow_dns = (not scope.enabled) or ScopeGuard.is_in_scope("google.com")
+        except Exception:
+            allow_dns = True
+
+        if allow_dns:
+            try:
+                socket.getaddrinfo("google.com", 443, type=socket.SOCK_STREAM)
+                self._dns_working = True
+            except socket.gaierror:
+                self._dns_working = False
+        else:
             self._dns_working = False
 
-        self._last_check = time.time()
+        self._last_check = time.monotonic()
         return self._is_online
 
     def needs_network(self, command: str) -> bool:
@@ -418,26 +458,7 @@ class HealthCheck:
         )
 
     def _check_ollama(self) -> HealthStatus:
-        start = time.time()
-        try:
-            import ollama
-            models = ollama.list()
-            latency = (time.time() - start) * 1000
-            model_names = [m.get("name", "") for m in models.get("models", [])]
-            has_model = any(self.config.llm.model in n for n in model_names)
-            return HealthStatus(
-                component="Ollama LLM",
-                healthy=True,
-                message=f"{'model loaded' if has_model else 'running, model not found'}",
-                latency_ms=round(latency, 1),
-                details={"models": model_names[:5], "has_model": has_model},
-            )
-        except Exception:
-            return HealthStatus(
-                component="Ollama LLM",
-                healthy=False,
-                message="not running (AI features limited)",
-            )
+        return HealthStatus("Local model", True, "Local retrieval only; use /status for readiness", 0)
 
     def _check_disk(self) -> HealthStatus:
         try:

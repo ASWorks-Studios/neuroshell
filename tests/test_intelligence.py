@@ -183,10 +183,11 @@ class TestTranslator(unittest.TestCase):
         """Simple pattern input should use fast local translator path."""
         result = self.translator.translate("create directory logs")
         self.assertEqual(result.source, "local")
-        self.assertEqual(result.command, "mkdir logs")
+        self.assertTrue(result.command.endswith(" logs"))
+        self.assertTrue(result.command.startswith(("mkdir", "New-Item -ItemType Directory")))
 
     def test_local_pattern_rejects_shell_metacharacters(self):
-        """Unsafe metacharacters should bypass local formatting and use LLM path."""
+        """Invalid literal targets must not be reinterpreted by another route."""
         self.llm.generate_json.return_value = {
             "command": "echo blocked",
             "confidence": 0.6,
@@ -196,7 +197,9 @@ class TestTranslator(unittest.TestCase):
         }
         result = self.translator.translate("delete file report.txt;rm")
         self.assertNotEqual(result.source, "local")
-        self.llm.generate_json.assert_called()
+        self.assertFalse(result.command)
+        self.assertTrue(result.needs_disambiguation)
+        self.llm.generate_json.assert_not_called()
 
     def test_local_pattern_commit_message_is_quoted_safely(self):
         """Commit message with spaces should be rendered as a single safe argument."""
@@ -680,7 +683,8 @@ class TestTranslatorSmartOpen(unittest.TestCase):
         """'create directory logs' should still use local patterns."""
         result = self.translator.translate("create directory logs")
         self.assertEqual(result.source, "local")
-        self.assertEqual(result.command, "mkdir logs")
+        self.assertTrue(result.command.endswith(" logs"))
+        self.assertTrue(result.command.startswith(("mkdir", "New-Item -ItemType Directory")))
 
 
 if __name__ == "__main__":

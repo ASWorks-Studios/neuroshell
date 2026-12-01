@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: neuroshell
 Upstream-Contact: Abneesh Singh <abneesh@neuroshell.dev>
-Source: https://github.com/abneeshsingh21/neuroshell
+Source: https://github.com/ASWorks-Studios/neuroshell
 
 Files: *
 Copyright: 2024-2026 Abneesh Singh

@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Integration test suite for NeuroShell production wiring.
 Verifies all previously orphaned/partially wired components, fallback engines,

@@ -1,7 +1,7 @@
 /*
  * NeuroShell C++ Performance Engine
  * Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
- * Proprietary and Confidential — see LICENSE.txt
+ * SPDX-License-Identifier: Apache-2.0
  *
  * High-performance native implementations of:
  *   - FastParser:    Shell command tokenizer & parser
@@ -247,8 +247,9 @@ public:
         std::sort(scored.begin(), scored.end(),
                   [](const auto& a, const auto& b) { return a.second < b.second; });
 
+        if (limit <= 0) return {};
         if (static_cast<int>(scored.size()) > limit)
-            scored.resize(limit);
+            scored.resize(static_cast<size_t>(limit));
         return scored;
     }
 
@@ -295,7 +296,7 @@ private:
     static std::string to_lower(const std::string& s) {
         std::string result = s;
         std::transform(result.begin(), result.end(), result.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         return result;
     }
 };
@@ -319,6 +320,7 @@ public:
     // Returns [(command, probability), ...] sorted by probability descending
     std::vector<std::pair<std::string, double>>
     predict(const std::string& current, int top_k = 3) const {
+        if (top_k <= 0) return {};
         auto it = transitions_.find(current);
         if (it == transitions_.end()) return {};
 
@@ -335,7 +337,7 @@ public:
                   [](const auto& a, const auto& b) { return a.second > b.second; });
 
         if (static_cast<int>(predictions.size()) > top_k)
-            predictions.resize(top_k);
+            predictions.resize(static_cast<size_t>(top_k));
 
         // Round to 3 decimals
         for (auto& [cmd, prob] : predictions) {

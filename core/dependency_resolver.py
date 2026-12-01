@@ -1,14 +1,16 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Dependency Resolver
 Proactively checks if prerequisites exist before command execution.
 """
 
+import importlib.metadata
 import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -63,11 +65,14 @@ class DependencyResolver:
         "python manage.py": [("django", "pip install django")],
     }
 
+    # CLI-only tools checked via PATH (not `pip show`)
+    CLI_ONLY_DEPS = frozenset({"cargo", "docker", "kubectl", "terraform", "gcc", "cmake", "go"})
+
     def __init__(self, context_manager=None):
         self.context = context_manager
 
     def check_command(self, command: str, cwd: str | None = None) -> list[DependencyCheck]:
-        """Check all dependencies for a command."""
+        """Check all dependencies for a command without executing untrusted binaries."""
         cwd = cwd or os.getcwd()
         checks = []
 
@@ -87,6 +92,10 @@ class DependencyResolver:
                         dir_check = self._check_directory(dep_name.rstrip("/"), cwd)
                         if not dir_check.is_available:
                             checks.append(dir_check)
+                    elif dep_name in self.CLI_ONLY_DEPS:
+                        cli_check = self._check_tool_exists(dep_name)
+                        if not cli_check.is_available:
+                            checks.append(cli_check)
                     else:
                         pkg_check = self._check_python_package(dep_name)
                         if not pkg_check.is_available:
@@ -111,14 +120,13 @@ class DependencyResolver:
         return checks
 
     def _check_tool_exists(self, tool: str) -> DependencyCheck:
-        """Check if a CLI tool is available."""
+        """Check if a CLI tool is available on PATH (never executes the binary)."""
         path = shutil.which(tool)
         if path:
-            version = self._get_tool_version(tool)
             return DependencyCheck(
                 needed=tool,
                 is_available=True,
-                version_found=version,
+                version_found="",
             )
 
         fix = self.INSTALL_HINTS.get(tool)
@@ -130,24 +138,34 @@ class DependencyResolver:
         )
 
     def _check_python_package(self, package: str) -> DependencyCheck:
-        """Check if a Python package is installed."""
+        """Check if a Python package is installed (in-process metadata fast-path)."""
+        try:
+            version = importlib.metadata.version(package)
+            return DependencyCheck(
+                needed=package,
+                is_available=True,
+                version_found=version,
+            )
+        except importlib.metadata.PackageNotFoundError:
+            pass
+
         try:
             result = subprocess.run(
-                ["python", "-m", "pip", "show", package],
+                [sys.executable, "-m", "pip", "show", package],
                 capture_output=True, text=True, timeout=10,
             )
             if result.returncode == 0:
                 version = ""
                 for line in result.stdout.split("\n"):
                     if line.startswith("Version:"):
-                        version = line.split(":")[1].strip()
+                        version = line.split(":", 1)[1].strip()
                         break
                 return DependencyCheck(
                     needed=package,
                     is_available=True,
                     version_found=version,
                 )
-        except (subprocess.TimeoutExpired, FileNotFoundError):
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             pass
 
         return DependencyCheck(
@@ -178,22 +196,22 @@ class DependencyResolver:
 
     def _check_python_version(self, command: str) -> DependencyCheck | None:
         """Check if a specific Python version is requested."""
-        match = re.match(r"python(\d+\.?\d*)", command.strip().split()[0])
+        tokens = command.strip().split()
+        if not tokens:
+            return None
+        match = re.match(r"python(\d+\.?\d*)", tokens[0])
         if not match:
             return None
 
         requested = match.group(1)
         if not shutil.which(f"python{requested}"):
             # Find what's available
-            current = subprocess.run(
-                ["python", "--version"],
-                capture_output=True, text=True, timeout=5,
-            ).stdout.strip()
+            current = f"Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
 
             return DependencyCheck(
                 needed=f"python{requested}",
                 is_available=False,
-                fix_command=f"python {' '.join(command.strip().split()[1:])}",
+                fix_command=f"python {' '.join(tokens[1:])}".strip(),
                 message=f"Python {requested} not found. Available: {current}",
             )
         return None

@@ -1,0 +1,7 @@
+Test project C:/Users/lenovo/Desktop/LLM model train/neuroshell/build/audit_2026_10_26
+    Start 1: native_unit_tests
+1/1 Test #1: native_unit_tests ................   Passed    1.44 sec
+
+100% tests passed, 0 tests failed out of 1
+
+Total Test time (real) =   1.51 sec

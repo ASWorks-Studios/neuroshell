@@ -1,5 +1,7 @@
+# REVIEW-ONLY x86_64 candidate template; not a certified AUR channel.
+# Requires manual Python 3.12 install_runtime.py bootstrap from a writable bundle.
 # Maintainer: Abneesh Singh <abneesh@neuroshell.dev>
-# AUR package for NeuroShell (https://aur.archlinux.org/packages/neuroshell)
+# Candidate AUR metadata; no registry publication or acceptance is asserted.
 #
 # sha256sums carry the REPLACE_AT_RELEASE sentinel in-repo; the release
 # pipeline (scripts/check_packaging_consistency.py render) substitutes real
@@ -9,22 +11,20 @@
 pkgname=neuroshell
 pkgver=5.18.0
 pkgrel=1
-pkgdesc="AI-powered intelligent terminal: plain English to shell, zero-trust safety, native C++20 host"
-arch=(x86_64 aarch64)
-url="https://github.com/abneeshsingh21/neuroshell"
+pkgdesc="Candidate local-first developer terminal; manual Python 3.12 bootstrap required"
+arch=(x86_64)
+url="https://github.com/ASWorks-Studios/neuroshell"
 license=(Apache-2.0)
 depends=()
 makedepends=()
-optdepends=(
-  'neuroshell-plugins: WASM plugin runtime support (pip wasmtime)'
-)
-source_x86_64=("NeuroShell-linux-x86_64.tar.gz::https://github.com/abneeshsingh21/neuroshell/releases/download/v5.18.0/NeuroShell-linux-x86_64.tar.gz")
-source_aarch64=("NeuroShell-linux-arm64.tar.gz::https://github.com/abneeshsingh21/neuroshell/releases/download/v5.18.0/NeuroShell-linux-arm64.tar.gz")
+source_x86_64=("NeuroShell-linux-x86_64.zip::https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.18.0/NeuroShell-linux-x86_64.zip")
 sha256sums_x86_64=('REPLACE_AT_RELEASE')
-sha256sums_aarch64=('REPLACE_AT_RELEASE')
 
 package() {
-    install -Dm755 "${srcdir}/neuroshell" "${pkgdir}/usr/bin/neuroshell"
-    install -Dm644 "${srcdir}/README.md" "${pkgdir}/usr/share/doc/neuroshell/README.md" 2>/dev/null || true
-    install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/neuroshell/LICENSE" 2>/dev/null || true
+    # Preserve every verified bundle file; a launcher-only package cannot work.
+    # This is an unqualified packaging candidate. Bootstrap and system-prefix
+    # ownership/upgrade behavior still require clean-machine acceptance.
+    install -dm755 "${pkgdir}/usr/lib/neuroshell" "${pkgdir}/usr/bin"
+    cp -a "${srcdir}/." "${pkgdir}/usr/lib/neuroshell/"
+    ln -s /usr/lib/neuroshell/neuroshell "${pkgdir}/usr/bin/neuroshell"
 }

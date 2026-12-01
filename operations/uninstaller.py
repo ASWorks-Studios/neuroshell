@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Universal App & Package Uninstaller Subsystem for NeuroShell.
 Discovers and uninstalls applications and software packages dynamically:
@@ -14,12 +14,12 @@ import argparse
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Sequence
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 # Ensure neuroshell root is on sys.path regardless of execution CWD
 _NEUROSHELL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,16 +27,14 @@ if _NEUROSHELL_ROOT not in sys.path:
     sys.path.insert(0, _NEUROSHELL_ROOT)
 
 from ui.table_formatter import (
-    AdaptiveTableFormatter,
     C_BOLD,
     C_CYAN,
-    C_DIM,
     C_GREEN,
-    C_MAGENTA,
     C_RED,
     C_RESET,
     C_WHITE,
     C_YELLOW,
+    AdaptiveTableFormatter,
 )
 
 _IS_WINDOWS = platform.system() == "Windows"
@@ -54,6 +52,8 @@ class InstalledApp:
     app_id: str = ""
     uninstall_command: str = ""
     is_silent_capable: bool = False
+    uninstall_args: list[str] | None = None
+    quiet_uninstall_command: str = ''
 
 
 @dataclass
@@ -81,7 +81,7 @@ class UniversalUninstaller:
         Dynamically query all system package registries and package managers.
         """
         results: list[InstalledApp] = []
-        seen_names: set[str] = set()
+        seen_apps: set[tuple[str, str]] = set()
 
         query_clean = query.strip().lower()
 
@@ -89,17 +89,17 @@ class UniversalUninstaller:
             # 1. Inspect Windows Registry Uninstall Keys
             reg_apps = self._query_windows_registry_apps(query_clean)
             for app in reg_apps:
-                key = app.name.lower()
-                if key not in seen_names:
-                    seen_names.add(key)
+                key = (app.name.casefold(), app.app_id.casefold())
+                if key not in seen_apps:
+                    seen_apps.add(key)
                     results.append(app)
 
             # 2. Inspect Winget if available
             winget_apps = self._query_winget_apps(query_clean)
             for app in winget_apps:
-                key = app.name.lower()
-                if key not in seen_names:
-                    seen_names.add(key)
+                key = (app.name.casefold(), app.app_id.casefold())
+                if key not in seen_apps:
+                    seen_apps.add(key)
                     results.append(app)
 
         elif _IS_MACOS:
@@ -114,6 +114,8 @@ class UniversalUninstaller:
 
         # Sort matches by relevance: exact match > prefix > substring
         if query_clean:
+            results = [app for app in results if any(query_clean in value.lower()
+                       for value in (app.name, app.publisher, app.app_id))]
             def sort_key(app: InstalledApp) -> tuple[int, str]:
                 nl = app.name.lower()
                 if nl == query_clean:
@@ -162,13 +164,12 @@ class UniversalUninstaller:
                                     if not display_name:
                                         continue
 
-                                    # Filter if query is specified
-                                    if query and query not in display_name.lower():
-                                        continue
-
                                     version = get_val("DisplayVersion") or "Unknown"
                                     publisher = get_val("Publisher") or "Unknown"
-                                    uninst = get_val("QuietUninstallString") or get_val("UninstallString")
+                                    if query and not any(query in value.lower()
+                                                         for value in (display_name, publisher, subkey_name)):
+                                        continue
+                                    uninst = get_val("UninstallString")
                                     quiet = bool(get_val("QuietUninstallString"))
 
                                     apps.append(InstalledApp(
@@ -179,6 +180,7 @@ class UniversalUninstaller:
                                         app_id=subkey_name,
                                         uninstall_command=uninst,
                                         is_silent_capable=quiet,
+                                        quiet_uninstall_command=get_val('QuietUninstallString'),
                                     ))
                             except Exception:
                                 continue
@@ -236,6 +238,7 @@ class UniversalUninstaller:
                             app_id=app_id,
                             uninstall_command=f"winget uninstall --id {app_id} --accept-source-agreements",
                             is_silent_capable=True,
+                            uninstall_args=['winget', 'uninstall', '--id', app_id, '--exact', '--accept-source-agreements'],
                         ))
         except Exception:
             pass
@@ -270,6 +273,7 @@ class UniversalUninstaller:
                                 app_id=name,
                                 uninstall_command=f"brew uninstall {name}",
                                 is_silent_capable=True,
+                                uninstall_args=['brew', 'uninstall', name],
                             ))
         except Exception:
             pass
@@ -295,6 +299,7 @@ class UniversalUninstaller:
                                 app_id=name,
                                 uninstall_command=f"sudo apt remove -y {name}",
                                 is_silent_capable=True,
+                                uninstall_args=['sudo', 'apt', 'remove', '-y', name],
                             ))
             except Exception:
                 pass
@@ -304,30 +309,13 @@ class UniversalUninstaller:
         """
         Locate the specified application and execute uninstallation.
         """
+        if not isinstance(target, str) or not target.strip() or any(ord(c) < 32 for c in target):
+            return UninstallResult(str(target), False, details='An application name is required', exit_code=1)
         clean_target = target.strip()
-        # Clean generic descriptors: "uninstall chrome browser" -> "chrome"
-        for suffix in (" browser", " editor", " app", " application", " tool", " program"):
-            if clean_target.lower().endswith(suffix):
-                clean_target = clean_target[: -len(suffix)].strip()
-                break
-
         print(f"\n  {C_BOLD}{C_CYAN}🔍 Scanning for Installed Application: {C_WHITE}{clean_target}{C_RESET}...\n")
         matches = self.discover_installed_apps(clean_target)
 
         if not matches:
-            # Fallback direct winget / package manager attempt
-            if _IS_WINDOWS and shutil.which("winget"):
-                print(f"  {C_YELLOW}⚠ No exact registry match found. Attempting direct winget uninstallation for '{clean_target}'...{C_RESET}\n")
-                uninst_cmd = f"winget uninstall {clean_target} --accept-source-agreements" + (" --silent" if silent else "")
-                proc = subprocess.run(uninst_cmd, shell=True)
-                return UninstallResult(
-                    app_name=clean_target,
-                    success=(proc.returncode == 0),
-                    command_executed=uninst_cmd,
-                    exit_code=proc.returncode,
-                    details="Direct winget execution completed." if proc.returncode == 0 else "winget uninstallation failed.",
-                )
-
             print(f"  {C_RED}❌ Application '{clean_target}' was not found in installed system packages or registry.{C_RESET}\n")
             return UninstallResult(
                 app_name=clean_target,
@@ -336,7 +324,13 @@ class UniversalUninstaller:
                 exit_code=1,
             )
 
-        best_match = matches[0]
+        exact = [app for app in matches if clean_target.casefold() in {app.name.casefold(), app.app_id.casefold()}]
+        candidates = exact or matches
+        if len(candidates) != 1:
+            details = 'Ambiguous application; specify an exact name or ID: ' + ', '.join(app.name for app in candidates)
+            print(f'  {details}')
+            return UninstallResult(clean_target, False, details=details, exit_code=1)
+        best_match = candidates[0]
 
         # Present the match in an executive card
         print(f"  {C_CYAN}╭── 📦 Target Application Found ────────────────────────────────╮{C_RESET}")
@@ -347,20 +341,21 @@ class UniversalUninstaller:
         print(f"  {C_CYAN}│{C_RESET}  {C_BOLD}{C_WHITE}Command:{C_RESET}   {C_YELLOW}{best_match.uninstall_command}{C_RESET}")
         print(f"  {C_CYAN}╰───────────────────────────────────────────────────────────────╯{C_RESET}\n")
 
-        # Determine exact execution command
-        exec_cmd = best_match.uninstall_command
-        if not exec_cmd:
-            if best_match.app_id and _IS_WINDOWS and shutil.which("winget"):
-                exec_cmd = f"winget uninstall --id {best_match.app_id} --accept-source-agreements"
-            else:
-                exec_cmd = f"winget uninstall \"{best_match.name}\""
-
-        if silent and best_match.is_silent_capable and "winget" in exec_cmd and "--silent" not in exec_cmd:
-            exec_cmd += " --silent"
-
-        print(f"  {C_BOLD}{C_YELLOW}🚀 Executing Uninstaller:{C_RESET} {C_WHITE}{exec_cmd}{C_RESET}\n")
+        exec_cmd = ''
         try:
-            proc = subprocess.run(exec_cmd, shell=True)
+            args, executable = self._uninstall_invocation(best_match, silent)
+            exec_cmd = args if isinstance(args, str) else subprocess.list2cmdline(args)
+            if confirm:
+                try:
+                    accepted = input(f"Uninstall '{best_match.name}'? [y/N] ").strip().casefold() in {'y', 'yes'}
+                except (EOFError, OSError, KeyboardInterrupt):
+                    accepted = False
+                if not accepted:
+                    return UninstallResult(best_match.name, False, details='Uninstallation cancelled', exit_code=1)
+            print(f"  {C_BOLD}{C_YELLOW}Executing Uninstaller:{C_RESET} {C_WHITE}{exec_cmd}{C_RESET}\n")
+            from core.scope_client import require_scope
+            require_scope('unconfined', 'uninstaller programs and package hooks')
+            proc = subprocess.run(args, shell=False, executable=executable)
             success = proc.returncode == 0
             if success:
                 print(f"\n  {C_GREEN}✔ Uninstallation of '{best_match.name}' completed successfully.{C_RESET}\n")
@@ -384,6 +379,58 @@ class UniversalUninstaller:
                 exit_code=1,
             )
 
+    @staticmethod
+    def _uninstall_invocation(app: InstalledApp, silent: bool) -> tuple[list[str] | str, str | None]:
+        """Use literal manager arguments or the registered Windows command line."""
+        if app.uninstall_args:
+            from operations.package_commands import validate_package_id
+            args = list(app.uninstall_args)
+            manager = args[0]
+            system = {'winget': 'Windows', 'brew': 'Darwin', 'sudo': 'Linux'}.get(manager)
+            if system is None:
+                raise ValueError('Unsupported uninstall package manager')
+            validate_package_id(app.app_id, system)
+            if manager == 'winget' and silent:
+                args.append('--silent')
+            return args, None
+        command = (app.quiet_uninstall_command if silent and app.quiet_uninstall_command
+                   else app.uninstall_command).strip()
+        if not command or any(ord(c) < 32 for c in command):
+            raise ValueError('No valid registered uninstall command; use the operating system application settings')
+        if _IS_WINDOWS:
+            # Preserve Windows quoting. Supply the executable separately so an
+            # unquoted path cannot select C:\\Program.exe by mistake.
+            match = re.match(r'^(?:"([^"]+)"|([^\s"]+))(?:\s|$)', command)
+            if not match:
+                raise ValueError('Invalid registered executable')
+            executable = match.group(1) or match.group(2)
+            name = executable.replace('\\', '/').rsplit('/', 1)[-1].lower()
+            _blocked_win_bins = {
+                'cmd.exe', 'powershell.exe', 'pwsh.exe', 'wscript.exe', 'cscript.exe',
+                'mshta.exe', 'rundll32.exe', 'regsvr32.exe', 'certutil.exe',
+                'bitsadmin.exe', 'installutil.exe', 'regasm.exe', 'regsvcs.exe',
+                'forfiles.exe', 'pcalua.exe', 'explorer.exe', 'wt.exe',
+                'bash.exe', 'wsl.exe',
+            }
+            if not name.endswith('.exe') or name in _blocked_win_bins:
+                raise ValueError('Unsupported registered uninstaller; use the operating system application settings')
+            if name == 'msiexec.exe':
+                if re.search(r'(?i)(?:https?://|ftp://|\\\\[^\s]+)', command):
+                    raise ValueError('Remote URL or UNC installer arguments are blocked for msiexec')
+                command = re.sub(r'(?i)(?<=\s)/i(?=\s|\{)', '/X', command)
+            return command, executable
+        parts = shlex.split(command)
+        if not parts:
+            raise ValueError('No valid registered uninstall command; use the operating system application settings')
+        posix_bin = parts[0].rsplit('/', 1)[-1].lower()
+        _blocked_posix_bins = {
+            'sh', 'bash', 'zsh', 'dash', 'fish', 'ksh', 'csh', 'tcsh',
+            'python', 'python3', 'perl', 'ruby', 'php', 'node', 'curl', 'wget',
+        }
+        if posix_bin in _blocked_posix_bins:
+            raise ValueError('Unsupported registered uninstaller shell/interpreter; use OS package settings')
+        return parts, None
+
     def print_app_list(self, query: str = ""):
         """Display an adaptively styled table of installed software."""
         apps = self.discover_installed_apps(query)
@@ -405,6 +452,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("app", nargs="?", default="", help="Application name to search or uninstall")
     parser.add_argument("--list", "-l", action="store_true", help="List matching installed applications")
     parser.add_argument("--silent", "-s", action="store_true", help="Attempt unattended silent uninstallation")
+    parser.add_argument('--yes', '-y', action='store_true', help='Confirm removal of the uniquely matched application')
     args = parser.parse_args(argv)
 
     uninstaller = UniversalUninstaller()
@@ -413,7 +461,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         uninstaller.print_app_list(args.app)
         return 0
 
-    res = uninstaller.uninstall(args.app, silent=args.silent)
+    res = uninstaller.uninstall(args.app, silent=args.silent, confirm=not args.yes)
     return 0 if res.success else 1
 
 

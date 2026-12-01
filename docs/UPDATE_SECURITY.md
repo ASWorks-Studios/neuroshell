@@ -1,3 +1,10 @@
+> **Historical/design reference — not current release certification.**
+> Consult [the current documentation index](README.md),
+> [product scope](PRODUCT_DIRECTION.md), and
+> [launch assessment](GLOBAL_LAUNCH_READINESS_2026_11_11.md) first. Earlier
+> capability, performance, installation and availability claims below may be
+> superseded. Do not use retired browser, cloud or agent setup instructions.
+
 # NeuroShell Signed Self-Update — Security Design & Operations Runbook
 
 Status: **implemented in v5.9** (`cpp_engine/launcher/update_*.hpp`, `crypto/`, `scripts/sign_release.py`)
@@ -67,7 +74,7 @@ step to exploit.
       "name": "neuroshell",
       "sha256": "…64 lowercase hex…",
       "size": 4823040,
-      "url": "https://github.com/abneeshsingh21/neuroshell/releases/download/v5.9.0/neuroshell"
+      "url": "https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.9.0/neuroshell"
     }
   ]
 }
@@ -102,8 +109,8 @@ signature) uploaded alongside the binaries.
 ```bash
 python3 scripts/sign_release.py manifest \
     --version 5.9.0 --expires-days 90 --min-version 5.0.0 \
-    --artifact linux-x86_64:dist/neuroshell:https://github.com/abneeshsingh21/neuroshell/releases/download/v5.9.0/neuroshell \
-    --artifact windows-x86_64:dist/NeuroShell.exe:https://github.com/abneeshsingh21/neuroshell/releases/download/v5.9.0/NeuroShell.exe \
+    --artifact linux-x86_64:dist/neuroshell:https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.9.0/neuroshell \
+    --artifact windows-x86_64:dist/NeuroShell.exe:https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.9.0/NeuroShell.exe \
     --out manifest.json
 
 python3 scripts/sign_release.py sign \

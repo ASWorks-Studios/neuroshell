@@ -1,0 +1,5 @@
+# Exact reviewed native runtime stack for self-contained Windows candidates.
+# These are runtime release constraints, not the training dependency environment.
+numpy==2.4.3
+onnxruntime==1.31.0
+tokenizers==0.22.2

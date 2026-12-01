@@ -3,26 +3,23 @@ Comprehensive Test Suite for NeuroShell Tier-1 Advanced Enhancements:
 - Semantic Workspace Graph Engine (intelligence/project_graph.py)
 - Unified Terminal Harvester Pipeline (operations/harvester.py)
 - Interactive Terminal Viewport Pager (operations/pager.py)
-- Autonomous Self-Healing Agent Mode 2.0 (intelligence/agent.py)
+- Retired autonomous agent boundaries (intelligence/agent.py)
 - Translator Workspace Manifest Resolution & Dynamic Harvest Patterns (intelligence/translator.py)
 """
 
 import json
 import os
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from intelligence.project_graph import WorkspaceProjectGraph, ProjectManifest
-from operations.harvester import TerminalHarvester, HarvestSummary
-from operations.pager import TerminalPager, strip_ansi
-from operations.scraper import PageScrapeResult, ScrapedTable, ScrapedLink
-from operations.downloader import UniversalDownloader, DownloadResult
-from ui.table_formatter import AutoArranger, render_execution_frame
-from intelligence.agent import AgentPlanner, AgentPlan, AgentStep
+from intelligence.agent import AgentPlan, AgentPlanner, AgentStep
+from intelligence.project_graph import WorkspaceProjectGraph
 from intelligence.translator import Translator
+from operations.downloader import DownloadResult, UniversalDownloader
+from operations.pager import TerminalPager
+from ui.table_formatter import AutoArranger, render_execution_frame
 
 
 class TestWorkspaceProjectGraph(unittest.TestCase):
@@ -81,7 +78,7 @@ class TestWorkspaceProjectGraph(unittest.TestCase):
             self.assertEqual(dev_cmd, "uvicorn main:app --reload")
 
             test_cmd = WorkspaceProjectGraph.resolve_action("run test suite", tmppath)
-            self.assertEqual(test_cmd, "pytest")
+            self.assertEqual(test_cmd, "python -m pytest")
 
     def test_docker_compose_service_resolution(self):
         """Docker compose services resolve directly to compose commands."""
@@ -106,55 +103,14 @@ services:
             self.assertEqual(cmd_pg, "docker compose up -d postgres")
 
 
-class TestTerminalHarvester(unittest.TestCase):
-    """Test suite for unified WebScraper + UniversalDownloader pipeline."""
-
-    @patch("operations.scraper.WebScraper.scrape_url")
-    @patch("operations.downloader.UniversalDownloader.download")
-    def test_harvest_tables_and_documents(self, mock_download, mock_scrape):
-        """Harvester extracts tables and streams discovered document files."""
-        fake_page = PageScrapeResult(
-            url="https://example.com/research",
-            title="AI Research Portal",
-            tables=[
-                ScrapedTable(
-                    headers=["Model", "Parameters", "Benchmark"],
-                    rows=[["Gemma-2", "9B", "82.4%"], ["Llama-3", "8B", "80.2%"]]
-                )
-            ],
-            links=[
-                ScrapedLink(text="Paper PDF", url="https://example.com/paper.pdf", is_document=True, doc_type="pdf"),
-                ScrapedLink(text="Dataset CSV", url="https://example.com/data.csv", is_document=True, doc_type="csv"),
-                ScrapedLink(text="Home Page", url="https://example.com/home", is_document=False),
-            ]
-        )
-        mock_scrape.return_value = fake_page
-
-        mock_download.return_value = DownloadResult(
-            success=True,
-            target="https://example.com/paper.pdf",
-            target_type="file",
-            destination=Path("paper.pdf"),
-            bytes_downloaded=1024 * 500,
-            elapsed_seconds=0.2,
-            sha256="abc1234567890abcdef1234567890abcdef1234567890abcdef1234567890abc",
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            harvester = TerminalHarvester(dest_dir=tmpdir)
-            summary = harvester.harvest(
-                urls="https://example.com/research",
-                doc_type="pdf",
-                extract_tables=True,
-                download_docs=True,
-                render_tables=False,
-            )
-
-            self.assertEqual(summary.total_tables_extracted, 1)
-            self.assertEqual(summary.total_documents_found, 1)
-            self.assertEqual(summary.total_downloads_completed, 1)
-            self.assertEqual(len(summary.tables), 1)
-            self.assertEqual(summary.tables[0].headers, ["Model", "Parameters", "Benchmark"])
+class TestTerminalHarvesterRetirement(unittest.TestCase):
+    def test_constructor_has_no_side_effects(self):
+        from core.retired_features import RetiredFeatureError
+        from operations.harvester import TerminalHarvester
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(RetiredFeatureError):
+                TerminalHarvester(dest_dir=Path(tmp) / "must-not-create")
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
 class TestTerminalPager(unittest.TestCase):
@@ -185,54 +141,38 @@ class TestTerminalPager(unittest.TestCase):
         self.assertIn("Fatal exception or command error", pager.ai_insight)
 
 
-class TestAgentPlannerSelfHealing(unittest.TestCase):
-    """Test suite for autonomous agent self-healing loops."""
+class TestAgentPlannerRetirement(unittest.TestCase):
+    """Legacy agent entry points must not plan, heal, or execute commands."""
 
-    def test_self_healing_missing_module(self):
-        """Agent detects ModuleNotFoundError and executes auto-healing remediation."""
-        planner = AgentPlanner()
-        remediation = planner._diagnose_and_heal(
-            failed_cmd="python script.py",
-            error_output="ModuleNotFoundError: No module named 'requests'"
-        )
-        self.assertEqual(remediation, "pip install requests")
+    def test_planning_never_calls_model(self):
+        model = MagicMock()
+        planner = AgentPlanner(llm_client=model)
+        self.assertIsNone(planner.plan("Install a missing module and rerun my script"))
+        self.assertEqual(model.mock_calls, [])
+        self.assertFalse(hasattr(planner, "_diagnose_and_heal"))
 
-    def test_self_healing_missing_directory(self):
-        """Agent detects missing path and generates directory creation command."""
-        planner = AgentPlanner()
-        remediation = planner._diagnose_and_heal(
-            failed_cmd="touch build/output/test.log",
-            error_output="No such file or directory: 'build/output/test.log'"
-        )
-        self.assertIsNotNone(remediation)
-        self.assertIn("mkdir", remediation)
+    def test_legacy_execution_is_rejected_without_side_effects(self):
+        for entry in ("execute", "execute_plan"):
+            with self.subTest(entry=entry):
+                executor = MagicMock()
+                planner = AgentPlanner(executor=executor)
+                plan = AgentPlan(task="Build and run", steps=[
+                    AgentStep(order=1, action="shell", command="echo start"),
+                ])
+                with self.assertRaisesRegex(RuntimeError, "retired"):
+                    getattr(planner, entry)(plan)
+                self.assertEqual(executor.mock_calls, [])
+                self.assertEqual(plan.steps[0].status, "pending")
 
-    def test_agent_execution_with_healed_step(self):
-        """Step fails on attempt 1, executes remedy, and passes on attempt 2."""
-        mock_executor = MagicMock()
-
-        # Step 1 succeeds; Step 2 fails with missing module then succeeds on retry
-        res_step1 = MagicMock(exit_code=0, stdout="Step 1 complete", stderr="")
-        res_step2_fail = MagicMock(exit_code=1, stdout="", stderr="ModuleNotFoundError: No module named 'colorama'")
-        res_remedy = MagicMock(exit_code=0, stdout="Successfully installed colorama", stderr="")
-        res_step2_pass = MagicMock(exit_code=0, stdout="Step 2 complete", stderr="")
-
-        mock_executor.execute.side_effect = [res_step1, res_step2_fail, res_remedy, res_step2_pass]
-
-        planner = AgentPlanner(executor=mock_executor)
-        plan = AgentPlan(
-            task="Build and run",
-            steps=[
-                AgentStep(order=1, action="shell", command="echo start"),
-                AgentStep(order=2, action="shell", command="python run.py"),
-            ]
-        )
-
-        completed_plan = planner.execute_plan(plan, auto_heal=True)
-        self.assertEqual(completed_plan.status, "completed")
-        self.assertEqual(completed_plan.completed_steps, 2)
-        self.assertEqual(completed_plan.steps[1].status, "healed")
-        self.assertEqual(completed_plan.steps[1].remediation_cmd, "pip install colorama")
+    def test_legacy_auto_healing_cannot_install_or_retry(self):
+        executor = MagicMock()
+        callback = MagicMock(return_value=True)
+        planner = AgentPlanner(executor=executor)
+        with self.assertRaisesRegex(RuntimeError, "retired"):
+            planner.execute_plan(AgentPlan(task="Fix missing requests"),
+                                 auto_heal=True, callback=callback)
+        self.assertEqual(executor.mock_calls, [])
+        callback.assert_not_called()
 
 
 class TestTranslatorSemanticIntegration(unittest.TestCase):
@@ -248,13 +188,9 @@ class TestTranslatorSemanticIntegration(unittest.TestCase):
         self.translator = Translator(self.llm, self.context, self.history)
 
     def test_harvest_intent_translation(self):
-        """NL harvest prompt routes to operations.harvester."""
-        prompt = "harvest all pdf files from https://arxiv.org/list/cs.AI/recent to ./papers"
-        res = self.translator.translate(prompt)
-        self.assertTrue(res.has_command)
-        self.assertIn("operations.harvester", res.command)
-        self.assertIn("https://arxiv.org/list/cs.AI/recent", res.command)
-        self.assertIn("./papers", res.command)
+        res = self.translator.translate("harvest all pdfs from https://example.invalid")
+        self.assertFalse(res.has_command)
+        self.assertEqual(res.source, "retired")
 
     def test_paper_download_intent_translation(self):
         """NL paper download prompt routes to operations.downloader paper."""
@@ -278,7 +214,6 @@ class TestAutoArrangerSubsystem(unittest.TestCase):
     """Test suite for Intelligent Output Auto-Arranger."""
 
     def setUp(self):
-        from ui.table_formatter import AutoArranger, render_execution_frame
         self.arranger = AutoArranger()
         self.render_frame = render_execution_frame
 
@@ -345,7 +280,8 @@ Name       Id                   Version    Match        Source
 Blender    BlenderFoundation.Blender 5.2.2              winget
         """
         mock_run.return_value = MagicMock(returncode=0, stdout=fake_stdout)
-        pkg_id = self.downloader._resolve_package_dynamically("blender")
+        with patch("operations.downloader.platform.system", return_value="Windows"):
+            pkg_id = self.downloader._resolve_package_dynamically("blender")
         self.assertIsNotNone(pkg_id)
         self.assertIn("Blender", pkg_id)
 

@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Safety Checker — Production Grade
 Four-layer safety: pattern matching → chain analysis → scope estimation → LLM audit.
@@ -9,9 +9,12 @@ Includes audit logging, whitelisting, dry-run simulation, and impact estimation.
 import csv
 import hashlib
 import json
+import math
 import os
 import platform
 import re
+import shlex
+import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -139,8 +142,9 @@ class SafetyChecker:
         (r"rm\s+-rf\s+\*\s*$", "Recursive delete of all files"),
         (r"format\s+[a-zA-Z]:", "Disk format command"),
         (r"del\s+/[sS]\s+/[qQ]\s+[cC]:\\", "Recursive quiet delete of C drive"),
+        (r"(?:rd|rmdir)\s+/[sS]\s+/[qQ]\s+[cC]:\\", "Recursive quiet delete of C drive"),
         (r"mkfs\.", "Filesystem format"),
-        (r"dd\s+if=.+of=/dev/", "Raw disk write"),
+        (r"\bdd\b.*\bof=/dev/", "Raw disk write"),
         (r">\s*/dev/sda", "Write to raw disk"),
         (r":\(\)\{\s*:\|:\s*&\s*\};:", "Fork bomb"),
         (r"chmod\s+-R\s+777\s+/\s*$", "Recursive chmod 777 on root"),
@@ -148,11 +152,12 @@ class SafetyChecker:
         # ChatML / Prompt Injection Special Tokens
         (r"<\|(?:im_start|im_end|begin_of_text|end_of_text)\|>", "ChatML model prompt injection detected"),
         (r"\[INST\]|\[/INST\]|<<SYS>>", "LLM control template injection detected"),
-        # Pipe-to-interpreter: cover all common shells and language runtimes.
-        (r"curl\s+.+\|\s*(?:ba|z|k|fi|c|pw)?sh\b", "Piped remote script execution"),
-        (r"wget\s+.+\|\s*(?:ba|z|k|fi|c|pw)?sh\b", "Piped remote script execution"),
-        (r"curl\s+.+\|\s*(?:python|python3|node|perl|ruby|php|lua)\b", "Piped remote code to interpreter"),
-        (r"wget\s+.+\|\s*(?:python|python3|node|perl|ruby|php|lua)\b", "Piped remote code to interpreter"),
+        # Pipe-to-interpreter: cover all common shells and language runtimes (including full paths & env).
+        (r"curl\s+.+\|\s*(?:env\s+)?(?:/[\w./-]*/)?(?:ba|z|k|fi|c|pw)?sh\b", "Piped remote script execution"),
+        (r"wget\s+.+\|\s*(?:env\s+)?(?:/[\w./-]*/)?(?:ba|z|k|fi|c|pw)?sh\b", "Piped remote script execution"),
+        (r"curl\s+.+\|\s*(?:env\s+)?(?:/[\w./-]*/)?(?:python|python3|node|perl|ruby|php|lua)\b", "Piped remote code to interpreter"),
+        (r"wget\s+.+\|\s*(?:env\s+)?(?:/[\w./-]*/)?(?:python|python3|node|perl|ruby|php|lua)\b", "Piped remote code to interpreter"),
+        (r"(?:invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b).+\|\s*(?:invoke-expression|\biex\b)\b", "Piped remote PowerShell script execution"),
         (r"\beval\s+[\"']?\$\(\s*(?:curl|wget|fetch)\b", "Remote code evaluation"),
         (r"/dev/null\s*>\s*/etc/", "Overwrite system config"),
         (r"iptables\s+-F", "Flush all firewall rules"),
@@ -162,9 +167,16 @@ class SafetyChecker:
     # ── Layer 1: DANGER Patterns (heavy confirmation) ──
 
     DANGER_PATTERNS = [
+        (r"\bdocker\s+(?:container|image|system|volume|network)\s+prune\b", "Docker resource deletion"),
+        (r"\bgh\s+repo\s+delete\b", "Repository deletion"),
+        (r"\bStop-Process\b", "Process termination (PowerShell)"),
+        (r"\bfuser\s+.*-k\b", "Process termination by port"),
+        (r"\bfind\b.*(?:\s-delete\b|\s-exec(?:dir)?\s+(?!(?:ls|wc|du|stat)\b))", "Recursive find deletion or command execution"),
         (r"rm\s+-rf\s+", "Recursive force delete"),
         (r"rm\s+-r\s+", "Recursive delete"),
         (r"del\s+/[sS]\s+", "Recursive delete (Windows)"),
+        (r"(?:^|[;&|\s])(?:rd|rmdir)\s+/[sS]\b", "Recursive directory delete (Windows)"),
+        (r"(?:^|[;&|\s])(?:(?:export\s+|set\s+|\$env:)(?:LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|BASH_ENV|ENV|PATH|PYTHONPATH|PYTHONSTARTUP|NODE_OPTIONS|COMSPEC|PATHEXT|GIT_SSH_COMMAND|NEUROSHELL_SAFETY|NEUROSHELL_POLICY_PROFILE|NEUROSHELL_USER_ROLE)\s*=|setx\s+(?:LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|PATH|PYTHONPATH|PYTHONSTARTUP|NODE_OPTIONS|COMSPEC|PATHEXT|GIT_SSH_COMMAND|NEUROSHELL_SAFETY|NEUROSHELL_POLICY_PROFILE|NEUROSHELL_USER_ROLE)\b)", "Sensitive environment variable modification"),
         (r"git\s+reset\s+--hard", "Hard git reset — data loss risk"),
         (r"git\s+push\s+--force", "Force push — remote history rewrite"),
         (r"git\s+push\s+-f\s+", "Force push — remote history rewrite"),
@@ -187,7 +199,7 @@ class SafetyChecker:
     CAUTION_PATTERNS = [
         (r"\brm\s+", "File deletion"),
         (r"\bdel\s+", "File deletion"),
-        (r"\brmdir\s+", "Directory deletion"),
+        (r"\b(?:rmdir|rd)\s+", "Directory deletion"),
         (r"Remove-Item\b", "File deletion (PowerShell)"),
         (r"\bchmod\b", "Permission change"),
         (r"\bchown\b", "Ownership change"),
@@ -201,26 +213,24 @@ class SafetyChecker:
         (r"pip\s+install\b", "Package installation"),
         (r"npm\s+install\s+-g\b", "Global package installation"),
         (r"\bgit\s+stash\s+drop\b", "Stash drop"),
+        (r"\bgit\s+push\b", "Remote repository push"),
+        (r"\bgit\s+reset\b", "Git history or index reset"),
         (r"\bgit\s+branch\s+-[dD]\b", "Branch deletion"),
         (r"\btar\s+.*--delete\b", "Archive deletion"),
         (r"\biptables\b", "Firewall modification"),
-        (r"\bnetsh\b", "Network configuration"),
-        # Match output-overwrite redirection: a single `>` (not `>>`, not `&>`,
-        # not numeric fd-redirect like `2>`) followed by a file path token.
-        # Skips stderr-merges (`2>&1`) and append (`>>`).
-        (r"(?<![>&0-9])>(?!>)\s*[^\s&|]+", "File overwrite (redirect)"),
+        (r"\bnetsh\b(?!.*\bshow\b)", "Network configuration"),
+        # Match output-overwrite redirection, including explicit fd redirects (1>, 2>, &>)
+        # while skipping fd-merges (`2>&1`) and null sinks (`/dev/null`, `nul`).
+        (r"(?:^|[\s\w&])(?:[0-9&])?>(?!>|&)\s*(?!(?:/dev/null|nul)\b)[^\s&|]+", "File overwrite (redirect)"),
         (r"\|\s*tee\s+", "File overwrite via tee"),
     ]
 
     # Dry-run equivalents
     DRY_RUN_MAP = {
-        "rm": "rm -i",
-        "rmdir": "rmdir -p",
         "git push": "git push --dry-run",
         "git clean": "git clean -n",
         "terraform apply": "terraform plan",
         "terraform destroy": "terraform plan -destroy",
-        "docker system prune": "docker system prune --dry-run",
         "kubectl delete": "kubectl delete --dry-run=client",
         "kubectl apply": "kubectl apply --dry-run=client",
         "rsync": "rsync --dry-run",
@@ -230,8 +240,10 @@ class SafetyChecker:
         self.config = getattr(config, 'safety', config)
         self.llm = llm_client
         self._audit_log: list[AuditEntry] = []
+        self._audit_lock = threading.RLock()
         self._last_audit_hash = ""
-        self._whitelist: set[str] = set()
+        cfg_whitelist = getattr(self.config, "whitelist", None) or []
+        self._whitelist: set[str] = {str(item).strip() for item in cfg_whitelist if isinstance(item, str) and item.strip()}
         self._policy_profile = self._normalize_profile(
             os.environ.get("NEUROSHELL_POLICY_PROFILE", getattr(self.config, "policy_profile", "dev"))
         )
@@ -250,28 +262,100 @@ class SafetyChecker:
         norm = command.strip()
         # Strip internal empty quotes: d""el -> del, r'm' -> rm
         norm = re.sub(r"['\"]{2,}", "", norm)
+        # Strip token-boundary quotes around single-token commands/flags: "rm" -rf / -> rm -rf /
+        norm = re.sub(r"(?:(?<=^)|(?<=[\s;&|]))['\"]([^'\"\s]+)['\"](?=$|[\s;&|])", r"\1", norm)
         norm = re.sub(r"(?<=\w)['\"](?=\w)", "", norm)
+        # Normalize CMD caret escapes & PowerShell backtick escapes inside words
+        norm = re.sub(r"(?<=\w)\^(?=\w)", "", norm)
         # Normalize escaped characters: \r\m -> rm
         norm = re.sub(r"\\([a-zA-Z0-9])", r"\1", norm)
-        # Normalize rm flag permutations: rm -fr -> rm -rf, rm -r -f -> rm -rf
-        norm = re.sub(r"\brm\s+-fr\b", "rm -rf", norm)
-        norm = re.sub(r"\brm\s+-r\s+-f\b", "rm -rf", norm)
-        norm = re.sub(r"\brm\s+-f\s+-r\b", "rm -rf", norm)
+        # Normalize rm flag permutations: rm -fr / -R -f / --recursive --force / -rfv / -- / //
+        norm = re.sub(r"\brm\s+(?:-[rRfFvViI]+\s+)*--recursive\s+--force\b", "rm -rf", norm)
+        norm = re.sub(r"\brm\s+(?:-[rRfFvViI]+\s+)*--force\s+--recursive\b", "rm -rf", norm)
+        norm = re.sub(r"\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*\b", "rm -rf", norm)
+        norm = re.sub(r"\brm\s+-[a-zA-Z]*f[a-zA-Z]*[rR][a-zA-Z]*\b", "rm -rf", norm)
+        norm = re.sub(r"\brm\s+-[rR]\s+-f\b", "rm -rf", norm)
+        norm = re.sub(r"\brm\s+-f\s+-[rR]\b", "rm -rf", norm)
+        norm = re.sub(r"\brm\s+-rf\s+--\s+", "rm -rf ", norm)
+        norm = re.sub(r"\brm\s+-rf\s+/{2,}\s*$", "rm -rf /", norm)
         # Normalize root wildcards: rm -rf /* -> rm -rf /
         norm = re.sub(r"\brm\s+-rf\s+/\*\s*$", "rm -rf /", norm)
-        # Normalize windows del flags: del /q /s -> del /s /q
-        norm = re.sub(r"\bdel\s+/[qQ]\s+/[sS]\b", "del /s /q", norm)
+        # Normalize windows del / rd flags: del /q /s -> del /s /q
+        norm = re.sub(r"\b(del|rd|rmdir)\s+/[qQ]\s+/[sS]\b", r"\1 /s /q", norm, flags=re.IGNORECASE)
         return norm
 
-    def check(self, command: str) -> SafetyResult:
+    def check(self, command: str, *, cwd: str | None = None) -> SafetyResult:
+        """Evaluate policy before applying exact, development-only preapproval."""
+        result = self._check_unapproved(command, cwd=cwd)
+        if (command.strip() in self._whitelist and self._policy_profile == 'dev'
+                and result.risk_level in {RiskLevel.SAFE, RiskLevel.CAUTION}):
+            result.needs_confirmation = False
+        return result
+
+    @staticmethod
+    def _split_chain_segments(command: str) -> list[str]:
+        """Split chained shell commands outside quotes and brace expressions (e.g. PS @{...})."""
+        segments: list[str] = []
+        buf: list[str] = []
+        in_sq = False
+        in_dq = False
+        brace_depth = 0
+        i = 0
+        n = len(command)
+        while i < n:
+            ch = command[i]
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '"' and not in_sq:
+                in_dq = not in_dq
+                buf.append(ch)
+                i += 1
+                continue
+            if not in_sq and not in_dq:
+                if ch == "{":
+                    brace_depth += 1
+                elif ch == "}" and brace_depth > 0:
+                    brace_depth -= 1
+                elif brace_depth == 0:
+                    two = command[i:i + 2]
+                    if two in ("||", "&&"):
+                        seg = "".join(buf).strip()
+                        if seg:
+                            segments.append(seg)
+                        buf.clear()
+                        i += 2
+                        continue
+                    if ch in (";", "|", "\n"):
+                        seg = "".join(buf).strip()
+                        if seg:
+                            segments.append(seg)
+                        buf.clear()
+                        i += 1
+                        continue
+                    if ch == "&":
+                        prev = command[i - 1] if i > 0 else ""
+                        nxt = command[i + 1] if i + 1 < n else ""
+                        if prev not in (">", "&") and nxt not in (">", "&"):
+                            seg = "".join(buf).strip()
+                            if seg:
+                                segments.append(seg)
+                            buf.clear()
+                            i += 1
+                            continue
+            buf.append(ch)
+            i += 1
+        tail = "".join(buf).strip()
+        if tail:
+            segments.append(tail)
+        return segments
+
+    def _check_unapproved(self, command: str, *, cwd: str | None = None) -> SafetyResult:
         """Run comprehensive four-layer safety check."""
         if not self.config.enabled:
             return SafetyResult(risk_level=RiskLevel.SAFE, reason="Safety disabled")
-
-        # Whitelist bypass
-        cmd_normalized = command.strip().lower()
-        if cmd_normalized in self._whitelist:
-            return SafetyResult(risk_level=RiskLevel.SAFE, reason="Whitelisted command")
 
         norm_cmd = self._normalize_for_safety(command)
         if "\x00" in command or "\x00" in norm_cmd:
@@ -280,25 +364,30 @@ class SafetyChecker:
                 reason="🚫 BLOCKED: Embedded null byte detected in command string",
                 is_reversible=False,
                 needs_confirmation=True,
-                affected=self._estimate_scope(command),
+                affected=self._estimate_scope(command, cwd=cwd),
             )
             self._log_audit(command, result)
             return result
 
         cmds_to_test = [command] if norm_cmd == command else [command, norm_cmd]
 
-        # Recursive check for composite / chained command segments
-        chain_segments = [s.strip() for s in re.split(r'\|\||&&|;|\||\n', norm_cmd) if s.strip()]
+        # Recursive check for composite / chained command segments (quote & brace-aware)
+        is_readonly_ps = any(pat.fullmatch(command.strip()) for pat in self._READONLY_PS_EXPR_PATTERNS)
+        chain_segments = [] if is_readonly_ps else self._split_chain_segments(norm_cmd)
+        chain_caution = None
         if len(chain_segments) > 1:
             for seg in chain_segments:
                 if seg != command and seg != norm_cmd:
-                    seg_res = self.check(seg)
+                    seg_res = self._check_unapproved(seg, cwd=cwd)
                     if seg_res.risk_level in (RiskLevel.BLOCKED, RiskLevel.DANGER):
                         seg_res.reason = f"Chain segment risk ({seg[:30]}): {seg_res.reason}"
                         self._log_audit(command, seg_res)
                         return seg_res
+                    if seg_res.needs_confirmation:
+                        chain_caution = seg_res
 
-        # Layer 1: BLOCKED patterns
+        # Layer 1: BLOCKED patterns (built-in + configured custom blocked patterns)
+        custom_blocked = getattr(self.config, "blocked_patterns", None) or []
         for c in cmds_to_test:
             for pattern, reason in self.BLOCKED_PATTERNS:
                 if re.search(pattern, c, re.IGNORECASE):
@@ -307,20 +396,38 @@ class SafetyChecker:
                         reason=f"🚫 BLOCKED: {reason}",
                         is_reversible=False,
                         needs_confirmation=True,
-                        affected=self._estimate_scope(command),
+                        affected=self._estimate_scope(command, cwd=cwd),
                     )
                     result = self._apply_policy_overrides(command, result)
                     self._log_audit(command, result)
                     return result
+            for custom_pat in custom_blocked:
+                if isinstance(custom_pat, str) and custom_pat:
+                    try:
+                        matched = bool(re.search(custom_pat, c, re.IGNORECASE))
+                    except re.error:
+                        matched = custom_pat.lower() in c.lower()
+                    if matched:
+                        result = SafetyResult(
+                            risk_level=RiskLevel.BLOCKED,
+                            reason=f"🚫 BLOCKED: Matched configured blocked pattern '{custom_pat}'",
+                            is_reversible=False,
+                            needs_confirmation=True,
+                            affected=self._estimate_scope(command, cwd=cwd),
+                        )
+                        result = self._apply_policy_overrides(command, result)
+                        self._log_audit(command, result)
+                        return result
 
         # Layer 2: Chain analysis (pipes, &&, ;)
         chain_risks = self._analyze_chain(command)
 
-        # Layer 1 continued: DANGER patterns
+        # Layer 1 continued: DANGER patterns (built-in + configured custom danger keywords)
+        custom_danger = getattr(self.config, "danger_keywords", None) or []
         for c in cmds_to_test:
             for pattern, reason in self.DANGER_PATTERNS:
                 if re.search(pattern, c, re.IGNORECASE):
-                    scope = self._estimate_scope(command)
+                    scope = self._estimate_scope(command, cwd=cwd)
                     dry_run = self._suggest_dry_run(command)
                     suggestions = self._suggest_safer(command)
 
@@ -338,17 +445,59 @@ class SafetyChecker:
                     result = self._apply_policy_overrides(command, result)
                     self._log_audit(command, result)
                     return result
+            for kw in custom_danger:
+                if isinstance(kw, str) and kw.strip() and re.search(r"(?<![\w-])" + re.escape(kw.strip()) + r"(?![\w-])", c, re.IGNORECASE):
+                    scope = self._estimate_scope(command, cwd=cwd)
+                    result = SafetyResult(
+                        risk_level=RiskLevel.DANGER,
+                        reason=f"⛔ Configured danger keyword '{kw.strip()}'",
+                        affected=scope,
+                        is_reversible=False,
+                        needs_confirmation=True,
+                        chain_risks=chain_risks,
+                    )
+                    result = self._apply_policy_overrides(command, result)
+                    self._log_audit(command, result)
+                    return result
+
+        # Layer 1 continued: CAUTION patterns (built-in + configured custom caution keywords)
+        # Note: if chain_caution already needs_confirmation and we didn't hit a DANGER/BLOCKED pattern
+        # in the main command, still evaluate CAUTION patterns for full reasons before returning.
+        # Script contents cannot be assessed from the executable's name.
+        # Do not open them (TOCTOU), execute them, or infer safety from extension.
+        has_sub_tokens = any(tok in command for tok in ("$(", "`", "<(", ">("))
+        runs_code = (
+            self._runs_unassessed_code(command)
+            if (len(chain_segments) <= 1 or has_sub_tokens)
+            else False
+        )
+        if runs_code or chain_caution is not None:
+            review_reason = "Unassessed code execution: review the script/module and its effects before running."
+            if not runs_code and chain_caution is not None:
+                review_reason = f"Chain segment requires review: {chain_caution.reason}"
+            result = SafetyResult(
+                risk_level=RiskLevel.CAUTION,
+                reason=review_reason,
+                is_reversible=False,
+                needs_confirmation=True,
+            )
+            result = self._apply_policy_overrides(command, result)
+            self._log_audit(command, result)
+            return result
 
         # Layer 1 continued: CAUTION patterns
+        is_cmd_safe_touch = bool(self._CMD_SAFE_TOUCH_RE.fullmatch(command.strip()))
         caution_reasons = []
         for c in cmds_to_test:
             for pattern, reason in self.CAUTION_PATTERNS:
+                if is_cmd_safe_touch and reason == "File overwrite (redirect)":
+                    continue
                 if re.search(pattern, c, re.IGNORECASE):
                     if reason not in caution_reasons:
                         caution_reasons.append(reason)
 
         if caution_reasons or chain_risks:
-            scope = self._estimate_scope(command)
+            scope = self._estimate_scope(command, cwd=cwd)
             dry_run = self._suggest_dry_run(command)
             all_reasons = caution_reasons + chain_risks
 
@@ -372,8 +521,8 @@ class SafetyChecker:
             self._log_audit(command, result)
             return result
 
-        # Layer 4: LLM analysis for ambiguous commands
-        if self.llm and self._is_ambiguous(command):
+        # Layer 4: LLM analysis for ambiguous commands (skip retired/unavailable providers)
+        if self.llm and getattr(self.llm, "is_available", lambda: True)() and self._is_ambiguous(command):
             result = self._llm_safety_check(command)
             result = self._apply_policy_overrides(command, result)
             self._log_audit(command, result)
@@ -385,6 +534,85 @@ class SafetyChecker:
         )
         result = self._apply_policy_overrides(command, result)
         return result
+
+    _CMD_SAFE_TOUCH_RE = re.compile(
+        r'^if\s+not\s+exist\s+(?P<target>"[^"&|;<>^%!()\r\n]+"|[^\s"&|;<>^%!()\r\n]+)\s+type\s+nul\s*>\s*(?P=target)$',
+        re.I,
+    )
+
+    _READONLY_PS_EXPR_PATTERNS = (
+        re.compile(r"^\(Get-Date\)\s*-\s*\(Get-CimInstance\s+Win32_OperatingSystem\)\.LastBootUpTime$", re.I),
+        re.compile(r"^\(Get-CimInstance\s+Win32_OperatingSystem\)\.LastBootUpTime$", re.I),
+        re.compile(r"^\(Invoke-RestMethod\s+-Uri\s+https://[^\s'\";&|`$]+\)\.Trim\(\)$", re.I),
+        re.compile(r"^\(Invoke-WebRequest\s+-Method\s+Head\s+-Uri\s+https?://[^\s'\";&|`$]+\)\.Headers$", re.I),
+        re.compile(r"^\(Get-ChildItem\s+-Recurse\s+-Filter\s+[^;&|`$()]+\s*\|\s*Get-Content(?:\s+-ErrorAction\s+SilentlyContinue)?\s*\|\s*Measure-Object\s+-Line\)\.Lines$", re.I),
+        re.compile(r"^\(Get-Content\s+-LiteralPath\s+[^;&|`$()]+\s*\|\s*Measure-Object\s+-(?:Line|Word)\)\.(?:Lines|Words)$", re.I),
+        re.compile(r"^\(Get-ChildItem\s+-Path\s+[^;&|`$()]+\s+-Recurse\s+-File\)\.Count$", re.I),
+        re.compile(r"^\(Select-String\s+-Path\s+[^;&|`$()]+\s+-Pattern\s+'[^'\r\n;&|`$()]+'\)\.Count$", re.I),
+        re.compile(r"^\(Get-Command\s+[A-Za-z0-9_.\-+]+\)\.(?:Source|Path|Definition|Version)$", re.I),
+        _CMD_SAFE_TOUCH_RE,
+    )
+
+    @staticmethod
+    def _runs_unassessed_code(command: str) -> bool:
+        """Conservative, local-only classification, not a shell security parser."""
+        stripped_cmd = command.strip()
+        if any(pat.fullmatch(stripped_cmd) for pat in SafetyChecker._READONLY_PS_EXPR_PATTERNS):
+            return False
+        # Substitution is code even when embedded in another command's arguments.
+        # Deliberately conservative across supported shell dialects; quoted literal
+        # occurrences may also prompt. Do not expand or execute to classify them.
+        if ("$(" in command or "`" in command or "<(" in command or ">(" in command
+                or re.search(r"(?:^|[;&|])\s*(?:&\s*)?[$%!({]", command)):
+            return True
+        try:
+            lexer = shlex.shlex(command, posix=True)
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            lexer.escape = ""
+            tokens = list(lexer)
+        except ValueError:
+            return True
+        interpreters = {"python", "pythonw", "py", "pypy", "pypy3", "node", "nodejs", "deno", "bun",
+                        "ruby", "perl", "php", "bash", "sh", "zsh", "dash", "ksh", "fish",
+                        "powershell", "pwsh", "cmd", "cscript", "wscript", "source", ".",
+                        "lua", "luajit", "julia", "rscript", "tclsh", "wish", "eval", "exec",
+                        "iex", "invoke-expression", "invoke-command", "start-process"}
+        while tokens:
+            token = tokens.pop(0)
+            name = token.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+            if token.startswith(("$", "%", "!", "(", "{")):
+                return True
+            if token == "&" or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
+                continue
+            if name in {"nice", "time", "timeout", "xargs"}:
+                return True
+            if name in {"if", "then", "else", "elif", "for", "while", "until", "do",
+                        "case", "function", "foreach", "switch", "try", "catch"}:
+                return True
+            if name in {"env", "command", "nohup", "sudo", "call"}:
+                # Unknown wrapper options can change the next executable. Do not
+                # accidentally classify the option itself as a harmless command.
+                if tokens and tokens[0].startswith("-"):
+                    return tokens not in (["--help"], ["--version"])
+                continue
+            if name in interpreters or re.fullmatch(r"python(?:\d+(?:\.\d+)?)?w?", name):
+                readonly = {"--version", "--help", "-help", "/?", "-?"}
+                if name.startswith("python") or name == "py":
+                    readonly.update({"-V", "-h"})
+                elif name in {"node", "nodejs", "ruby", "perl"}:
+                    readonly.update({"-v", "-h"})
+                return not tokens or not all(arg in readonly for arg in tokens)
+            if name.endswith((".py", ".js", ".mjs", ".cjs", ".sh", ".bash", ".ps1", ".cmd", ".bat", ".rb", ".pl")):
+                return True
+            if name in {"npm", "pnpm", "yarn", "npx", "make", "cmake", "just", "task", "pytest", "tox", "nox",
+                        "uv", "poetry", "pip", "pip3", "pipenv", "hatch", "pdm", "cargo", "gradle", "gradlew", "mvn"}:
+                # Configure, collection and custom tasks may execute project code,
+                # not just explicit build/run subcommands. Only exact help/version
+                # invocations are exempt; no package-manager option parser here.
+                return tokens not in (["--version"], ["--help"])
+            return False
+        return False
 
     def check_batch(self, commands: list[str]) -> list[SafetyResult]:
         """Check multiple commands. Returns results in same order."""
@@ -405,6 +633,8 @@ class SafetyChecker:
 
         for i, segment in enumerate(segments):
             seg = segment.strip()
+            if any(pat.fullmatch(seg) for pat in self._READONLY_PS_EXPR_PATTERNS):
+                continue
 
             # Piped execution
             if i > 0 and re.search(r'\b(sh|bash|zsh|pwsh|python|node|eval)\b', seg):
@@ -428,9 +658,10 @@ class SafetyChecker:
     # Layer 3: Scope Estimation
     # ═══════════════════════════════════════════════════════
 
-    def _estimate_scope(self, command: str) -> AffectedScope:
-        """Estimate the scope of impact."""
+    def _estimate_scope(self, command: str, *, cwd: str | None = None) -> AffectedScope:
+        """Estimate the scope of impact relative to caller cwd (or process cwd)."""
         scope = AffectedScope()
+        base_dir = Path(cwd) if cwd else Path(os.getcwd())
 
         # Detect recursion flags
         scope.recursive = bool(re.search(r'\s-[rR]f?\s|\s--recursive\s|\s/[sS]\s', command))
@@ -449,19 +680,20 @@ class SafetyChecker:
                 continue
             if "/" in part or "\\" in part or "." in part:
                 part_clean = part.rstrip(";").rstrip("&")
-                if os.path.isdir(part_clean):
+                candidate = Path(part_clean) if os.path.isabs(part_clean) else (base_dir / part_clean)
+                if candidate.is_dir():
                     scope.directories.append(part_clean)
                     if scope.recursive:
                         try:
                             count = 0
-                            for _ in Path(part_clean).rglob("*"):
+                            for _ in candidate.rglob("*"):
                                 count += 1
                                 if count >= 1000:
                                     break
                             scope.estimated_file_count += count
                         except (PermissionError, OSError):
                             scope.estimated_file_count += 100  # estimate
-                elif os.path.isfile(part_clean):
+                elif candidate.is_file():
                     scope.files.append(part_clean)
                     scope.estimated_file_count += 1
                 else:
@@ -488,9 +720,13 @@ class SafetyChecker:
 
     def _suggest_dry_run(self, command: str) -> str:
         """Suggest a dry-run equivalent."""
+        # A transformed first command must never leave another command or output
+        # redirection active. Unsupported tools have no claimed simulation.
+        if re.search(r'[;&|<>`\n\r$]|--no-dry-run|--dry-run=', command):
+            return ''
         for cmd_prefix, dry_cmd in self.DRY_RUN_MAP.items():
-            if command.strip().startswith(cmd_prefix):
-                return command.replace(cmd_prefix, dry_cmd, 1)
+            if re.match(re.escape(cmd_prefix) + r'(?:\s|$)', command.strip()):
+                return command.strip().replace(cmd_prefix, dry_cmd, 1)
         return ""
 
     def _suggest_safer(self, command: str) -> list[str]:
@@ -540,20 +776,23 @@ class SafetyChecker:
         from llm.prompts import safety_prompt
         ctx = platform.system()
         system, user = safety_prompt(command, ctx)
-        result = self.llm.generate_json(user, system)
-
-        if not result:
+        try:
+            result = self.llm.generate_json(user, system)
+        except Exception:
+            result = None
+        if (not isinstance(result, dict) or not isinstance(result.get('risk_level'), str)
+                or result['risk_level'].upper() not in {risk.value for risk in RiskLevel}
+                or not isinstance(result.get('reason', ''), str)
+                or type(result.get('is_reversible', True)) is not bool
+                or not isinstance(result.get('affected_files', []), list)
+                or not all(isinstance(path, str) for path in result.get('affected_files', []))):
             return SafetyResult(
                 risk_level=RiskLevel.CAUTION,
                 reason="⚠️ Could not verify safety (LLM unavailable)",
                 needs_confirmation=True,
             )
 
-        risk = result.get("risk_level", "CAUTION").upper()
-        try:
-            risk_level = RiskLevel(risk)
-        except ValueError:
-            risk_level = RiskLevel.CAUTION
+        risk_level = RiskLevel(result['risk_level'].upper())
 
         return SafetyResult(
             risk_level=risk_level,
@@ -569,11 +808,11 @@ class SafetyChecker:
 
     def whitelist_add(self, command: str):
         """Add a command to the whitelist."""
-        self._whitelist.add(command.strip().lower())
+        self._whitelist.add(command.strip())
 
     def whitelist_remove(self, command: str):
         """Remove a command from the whitelist."""
-        self._whitelist.discard(command.strip().lower())
+        self._whitelist.discard(command.strip())
 
     def whitelist_list(self) -> list[str]:
         """List all whitelisted commands."""
@@ -599,52 +838,55 @@ class SafetyChecker:
     # ═══════════════════════════════════════════════════════
 
     def _log_audit(self, command: str, result: SafetyResult):
-        """Log safety decision to audit trail."""
-        entry = AuditEntry(
-            timestamp=time.time(),
-            command=command,
-            risk_level=result.risk_level.value,
-            reason=result.reason,
-            scope_summary=result.affected.summary,
-            prev_hash=self._last_audit_hash,
-        )
-        entry.entry_hash = self._compute_audit_hash(entry)
-        self._audit_log.append(entry)
-        self._last_audit_hash = entry.entry_hash
+        """Log safety decision to thread-safe tamper-evident audit trail."""
+        with self._audit_lock:
+            entry = AuditEntry(
+                timestamp=time.time(),
+                command=command,
+                risk_level=result.risk_level.value,
+                reason=result.reason,
+                scope_summary=result.affected.summary,
+                prev_hash=self._last_audit_hash,
+            )
+            entry.entry_hash = self._compute_audit_hash(entry)
+            self._audit_log.append(entry)
+            self._last_audit_hash = entry.entry_hash
 
-        # Trim audit log
-        if len(self._audit_log) > self.MAX_AUDIT_LOG:
-            self._audit_log = self._audit_log[-self.MAX_AUDIT_LOG:]
-            self._rebuild_audit_chain(start_index=0)
+            # Trim audit log
+            if len(self._audit_log) > self.MAX_AUDIT_LOG:
+                self._audit_log = self._audit_log[-self.MAX_AUDIT_LOG:]
+                self._rebuild_audit_chain(start_index=0)
 
     def record_user_action(self, command: str, action: str):
         """Record user's response to a safety prompt."""
-        for idx in range(len(self._audit_log) - 1, -1, -1):
-            entry = self._audit_log[idx]
-            if entry.command == command:
-                entry.user_action = action
-                self._rebuild_audit_chain(start_index=idx)
-                break
+        with self._audit_lock:
+            for idx in range(len(self._audit_log) - 1, -1, -1):
+                entry = self._audit_log[idx]
+                if entry.command == command:
+                    entry.user_action = action
+                    self._rebuild_audit_chain(start_index=idx)
+                    break
 
     def get_audit_log(self, limit: int = 50) -> list[dict]:
         """Get recent audit log entries."""
-        return [
-            {
-                "timestamp": e.timestamp,
-                "command": e.command,
-                "risk_level": e.risk_level,
-                "reason": e.reason,
-                "user_action": e.user_action,
-                "scope": e.scope_summary,
-                "prev_hash": e.prev_hash,
-                "entry_hash": e.entry_hash,
-            }
-            for e in self._audit_log[-limit:]
-        ]
+        with self._audit_lock:
+            return [
+                {
+                    "timestamp": e.timestamp,
+                    "command": e.command,
+                    "risk_level": e.risk_level,
+                    "reason": e.reason,
+                    "user_action": e.user_action,
+                    "scope": e.scope_summary,
+                    "prev_hash": e.prev_hash,
+                    "entry_hash": e.entry_hash,
+                }
+                for e in self._audit_log[-limit:]
+            ]
 
     def export_audit_json(self, file_path: str, limit: int = 500) -> int:
         """Export recent audit entries to a JSON file. Returns count exported."""
-        rows = self.get_audit_log(limit=limit)
+        rows = self._export_audit_rows(limit)
         payload = {
             "exported_at": time.time(),
             "profile": self._policy_profile,
@@ -660,7 +902,7 @@ class SafetyChecker:
 
     def export_audit_csv(self, file_path: str, limit: int = 500) -> int:
         """Export recent audit entries to CSV. Returns count exported."""
-        rows = self.get_audit_log(limit=limit)
+        rows = self._export_audit_rows(limit)
         path = Path(file_path)
         path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -692,20 +934,47 @@ class SafetyChecker:
         sidecar.write_text(f"{digest}  {path.name}\n", encoding="utf-8")
         return digest
 
-    def verify_audit_export(self, file_path: str) -> dict:
-        """Verify exported audit file chain integrity and optional sidecar digest."""
+    def _export_audit_rows(self, limit: int) -> list[dict]:
+        """Export a self-contained chain without changing the in-memory entries."""
+        if type(limit) is not int or limit < 1:
+            raise ValueError('Audit export limit must be a positive integer')
+        rows = self.get_audit_log(limit)
+        previous = ''
+        for row in rows:
+            row['prev_hash'] = previous
+            row['entry_hash'] = self._compute_audit_hash_from_parts(
+                row['timestamp'], row['command'], row['risk_level'], row['reason'],
+                row['user_action'], row['scope'], previous)
+            previous = row['entry_hash']
+        return rows
+
+    def verify_audit_export(self, file_path: str, *, require_digest: bool = False) -> dict:
+        """Verify exported audit file chain integrity and optional/required sidecar digest."""
         path = Path(file_path)
         if not path.exists():
             return {"ok": False, "reason": "file_not_found", "entries_checked": 0, "digest_ok": None}
 
-        if path.suffix.lower() == ".json":
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            rows = payload.get("entries", []) if isinstance(payload, dict) else []
-        elif path.suffix.lower() == ".csv":
-            with open(path, newline="", encoding="utf-8") as f:
-                rows = list(csv.DictReader(f))
-        else:
-            return {"ok": False, "reason": "unsupported_extension", "entries_checked": 0, "digest_ok": None}
+        required = {'timestamp', 'command', 'risk_level', 'reason', 'user_action', 'scope', 'prev_hash', 'entry_hash'}
+        try:
+            if path.suffix.lower() == ".json":
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                if (not isinstance(payload, dict) or not isinstance(payload.get('entries'), list)
+                        or type(payload.get('count')) is not int or payload['count'] != len(payload['entries'])):
+                    raise ValueError('Invalid audit document')
+                rows = payload['entries']
+            elif path.suffix.lower() == ".csv":
+                with open(path, newline="", encoding="utf-8") as f:
+                    reader = csv.DictReader(f)
+                    if not required.issubset(reader.fieldnames or []):
+                        raise ValueError('Invalid audit columns')
+                    rows = list(reader)
+            else:
+                return {"ok": False, "reason": "unsupported_extension", "entries_checked": 0, "digest_ok": None}
+            if any(not isinstance(row, dict) or not required.issubset(row)
+                   or any(not isinstance(row[key], str) for key in required - {'timestamp'}) for row in rows):
+                raise ValueError('Invalid audit row')
+        except (OSError, ValueError, csv.Error):
+            return {'ok': False, 'reason': 'invalid_format', 'entries_checked': 0, 'digest_ok': self._verify_export_digest(path)}
 
         prev_hash = ""
         checked = 0
@@ -724,6 +993,8 @@ class SafetyChecker:
             timestamp_raw = row.get("timestamp", 0)
             try:
                 timestamp = float(timestamp_raw)
+                if isinstance(timestamp_raw, bool) or not math.isfinite(timestamp):
+                    raise ValueError('Invalid timestamp')
             except (TypeError, ValueError):
                 return {"ok": False, "reason": "invalid_timestamp", "entries_checked": checked, "digest_ok": self._verify_export_digest(path)}
 
@@ -742,11 +1013,19 @@ class SafetyChecker:
             prev_hash = entry_hash
             checked += 1
 
+        digest_ok = self._verify_export_digest(path)
+        if require_digest and digest_ok is not True:
+            return {
+                "ok": False,
+                "reason": "missing_digest" if digest_ok is None else "digest_mismatch",
+                "entries_checked": checked,
+                "digest_ok": digest_ok,
+            }
         return {
-            "ok": True,
-            "reason": "ok",
+            "ok": digest_ok is not False,
+            "reason": "digest_mismatch" if digest_ok is False else "ok",
             "entries_checked": checked,
-            "digest_ok": self._verify_export_digest(path),
+            "digest_ok": digest_ok,
         }
 
     def _compute_audit_hash(self, entry: AuditEntry) -> str:
@@ -771,16 +1050,20 @@ class SafetyChecker:
         scope_summary: str,
         prev_hash: str,
     ) -> str:
-        """Compute deterministic hash from normalized audit fields."""
-        payload = "|".join([
-            f"{float(timestamp):.6f}",
-            command,
-            risk_level,
-            reason,
-            user_action,
-            scope_summary,
-            prev_hash,
-        ])
+        """Compute deterministic hash from JSON-framed normalized audit fields (collision-free)."""
+        payload = json.dumps(
+            [
+                f"{float(timestamp):.6f}",
+                command,
+                risk_level,
+                reason,
+                user_action,
+                scope_summary,
+                prev_hash,
+            ],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def _verify_export_digest(self, path: Path) -> bool | None:
@@ -851,12 +1134,16 @@ class SafetyChecker:
         return self._estimate_scope(command).files
 
     def _normalize_profile(self, profile: str) -> str:
-        p = (profile or "dev").strip().lower()
-        return p if p in self.VALID_PROFILES else "dev"
+        if not profile or not str(profile).strip():
+            return "dev"
+        p = str(profile).strip().lower()
+        return p if p in self.VALID_PROFILES else "production"
 
     def _normalize_role(self, role: str) -> str:
-        r = (role or "developer").strip().lower()
-        return r if r in self.VALID_ROLES else "developer"
+        if not role or not str(role).strip():
+            return "developer"
+        r = str(role).strip().lower()
+        return r if r in self.VALID_ROLES else "viewer"
 
     def _has_high_impact_markers(self, command: str) -> bool:
         cmd = command.lower()

@@ -2,18 +2,18 @@
 # Install: pip install -r requirements-dev.txt
 
 # ─── Testing ──────────────────────────────────────────────────────────────────
-pytest>=8.0,<9.0
-pytest-cov>=4.0,<6.0
+pytest>=8.0,<10.0
+pytest-cov>=7.0,<8.0
+coverage>=7.10.6,<8.0           # subprocess measurements for CLI and service tests
 pytest-mock>=3.12,<4.0
 pytest-xdist>=3.0,<4.0          # parallel test execution: pytest -n auto
+wasmtime>=25.0,<52.0            # exercise the optional WASI plugin sandbox
+pefile>=2023.2.7; sys_platform == "win32"  # Windows PE binary hardening audit
 
 # ─── Static Analysis ──────────────────────────────────────────────────────────
 ruff>=0.3,<1.0                   # fast linter + formatter
-mypy>=1.8,<2.0                   # type checker
+mypy==2.1.0                      # type checker
 
 # ─── Security Scanning ────────────────────────────────────────────────────────
 bandit>=1.7,<2.0                 # SAST for Python code
 pip-audit>=2.6,<3.0              # dependency CVE scanner
-
-# ─── Build ────────────────────────────────────────────────────────────────────
-pyinstaller>=6.0,<7.0            # standalone .exe builder

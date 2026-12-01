@@ -1,38 +1,32 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
-NeuroShell Workflow Engine + Vulnerability Scanner + Audit Trail
-Tier 1+2: Natural language workflows, security scanning, compliance logging.
+Local audit helpers and explicit security-tool suggestions.
+The legacy natural-language scheduler is an inert compatibility type.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import os
 import platform
 import re
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
+
+from core.retired_scheduler import reject as _reject_schedule
 
 logger = logging.getLogger("neuroshell.enterprise")
 
 # ═══════════════════════════════════════════════════════════
 # Natural Language Workflow Engine
 # ═══════════════════════════════════════════════════════════
-
-WORKFLOW_PATTERNS = {
-    r"every\s+(\d+)\s+minutes?\s*,?\s*(.+)": ("interval_min", None),
-    r"every\s+(\d+)\s+hours?\s*,?\s*(.+)": ("interval_hour", None),
-    r"every\s+day\s+at\s+(\d{1,2}(?::\d{2})?)\s*(?:am|pm)?\s*,?\s*(.+)": ("daily", None),
-    r"every\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+at\s+(\d{1,2}(?::\d{2})?)\s*,?\s*(.+)": ("weekly", None),
-    r"at\s+(\d{1,2}:\d{2})\s*,?\s*(.+)": ("once", None),
-}
-
-DAY_MAP = {"monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4, "friday": 5, "saturday": 6, "sunday": 0}
-
 
 @dataclass
 class WorkflowTask:
@@ -47,81 +41,12 @@ class WorkflowTask:
 
 
 class WorkflowEngine:
-    """Compile natural language schedules into cron/schtasks."""
-
-    def __init__(self):
-        self.is_windows = platform.system() == "Windows"
-        self._workflows: list[WorkflowTask] = []
-
-    def parse(self, user_input: str) -> WorkflowTask | None:
-        """Parse natural language workflow description."""
-        user_lower = user_input.lower().strip()
-
-        for pattern, (sched_type, _) in WORKFLOW_PATTERNS.items():
-            match = re.search(pattern, user_lower)
-            if not match:
-                continue
-            groups = match.groups()
-
-            if sched_type == "interval_min":
-                minutes, cmd_text = groups[0], groups[1]
-                cron = f"*/{minutes} * * * *"
-                schtasks = f'schtasks /create /tn "neuroshell_task" /tr "{cmd_text}" /sc minute /mo {minutes}'
-                return self._build_task(f"Every {minutes}min", sched_type, minutes, cmd_text, cron, schtasks)
-
-            elif sched_type == "interval_hour":
-                hours, cmd_text = groups[0], groups[1]
-                cron = f"0 */{hours} * * *"
-                schtasks = f'schtasks /create /tn "neuroshell_task" /tr "{cmd_text}" /sc hourly /mo {hours}'
-                return self._build_task(f"Every {hours}h", sched_type, hours, cmd_text, cron, schtasks)
-
-            elif sched_type == "daily":
-                time_str, cmd_text = groups[0], groups[1]
-                hour, minute = self._parse_time(time_str)
-                cron = f"{minute} {hour} * * *"
-                schtasks = f'schtasks /create /tn "neuroshell_task" /tr "{cmd_text}" /sc daily /st {hour:02d}:{minute:02d}'
-                return self._build_task(f"Daily at {hour}:{minute:02d}", sched_type, time_str, cmd_text, cron, schtasks)
-
-            elif sched_type == "weekly":
-                day, time_str, cmd_text = groups[0], groups[1], groups[2]
-                hour, minute = self._parse_time(time_str)
-                day_num = DAY_MAP.get(day, 0)
-                cron = f"{minute} {hour} * * {day_num}"
-                day_abbr = day[:3].upper()
-                schtasks = f'schtasks /create /tn "neuroshell_task" /tr "{cmd_text}" /sc weekly /d {day_abbr} /st {hour:02d}:{minute:02d}'
-                return self._build_task(f"Every {day} at {hour}:{minute:02d}", sched_type, f"{day} {time_str}", cmd_text, cron, schtasks)
-
-        return None
-
-    def _build_task(self, name, stype, sval, cmd_text, cron, schtasks) -> WorkflowTask:
-        commands = [c.strip() for c in re.split(r",\s*(?:then\s+|and\s+)?", cmd_text) if c.strip()]
-        task = WorkflowTask(name=name, schedule_type=stype, schedule_value=sval, commands=commands, cron_expression=cron, schtasks_command=schtasks)
-        self._workflows.append(task)
-        return task
-
-    def get_install_command(self, task: WorkflowTask) -> str:
-        """Get the OS-specific command to install the workflow."""
-        if self.is_windows:
-            return task.schtasks_command
-        cmd_chain = " && ".join(task.commands)
-        return f'(crontab -l 2>/dev/null; echo "{task.cron_expression} {cmd_chain}") | crontab -'
-
-    def _parse_time(self, time_str: str) -> tuple[int, int]:
-        s = time_str.strip().lower()
-        is_pm = "pm" in s
-        is_am = "am" in s
-        s = s.replace("am", "").replace("pm", "").strip()
-        parts = s.split(":")
-        try:
-            hour = int(parts[0])
-            minute = int(parts[1]) if len(parts) > 1 else 0
-            if is_pm and hour < 12:
-                hour += 12
-            elif is_am and hour == 12:
-                hour = 0
-            return hour % 24, minute % 60
-        except (ValueError, IndexError):
-            return 0, 0
+    """Compatibility tombstone for the retired schedule generator."""
+    __init__ = _reject_schedule
+    parse = _reject_schedule
+    _build_task = _reject_schedule
+    get_install_command = _reject_schedule
+    _parse_time = _reject_schedule
 
 
 # ═══════════════════════════════════════════════════════════
@@ -147,23 +72,26 @@ class VulnerabilityScanner:
         cwd_path = Path(cwd)
         scans = []
 
-        # Python dependencies
+        # Python dependencies (never auto-install tools via `|| pip install`)
         if (cwd_path / "requirements.txt").exists():
-            scans.append(("Python dependency audit", "pip-audit 2>/dev/null || pip install pip-audit && pip-audit"))
-            scans.append(("Python safety check", "safety check --file requirements.txt 2>/dev/null || pip install safety && safety check --file requirements.txt"))
+            scans.append(("Python dependency audit", "pip-audit -r requirements.txt"))
+            scans.append(("Python safety check", "safety check --file requirements.txt"))
 
         # Node dependencies
         if (cwd_path / "package.json").exists():
-            scans.append(("NPM security audit", "npm audit --json 2>/dev/null | head -50"))
+            scans.append(("NPM security audit", "npm audit --json"))
             scans.append(("NPM outdated packages", "npm outdated"))
 
         # Docker
         if (cwd_path / "Dockerfile").exists():
-            scans.append(("Dockerfile security scan", "docker scout cves 2>/dev/null || echo 'Install docker scout for container scanning'"))
+            scans.append(("Dockerfile security scan", "docker scout cves"))
 
         # Git secrets
         if (cwd_path / ".git").is_dir():
-            scans.append(("Git secrets detection", "git log --all --diff-filter=A --name-only --format='' | grep -iE '(password|secret|key|token|api_key|credentials)' | head -20"))
+            if not self.is_windows:
+                scans.append(("Git secrets detection", "git log --all --diff-filter=A --name-only --format='' | grep -iE '(password|secret|key|token|api_key|credentials)' | head -20"))
+            else:
+                scans.append(("Git secrets detection", 'git log --all --diff-filter=A --name-only --format="" | findstr /i "password secret key token api_key credentials"'))
 
         # General file permission check
         if not self.is_windows:
@@ -176,11 +104,14 @@ class VulnerabilityScanner:
         if (cwd_path / ".env").exists():
             git_ignore = cwd_path / ".gitignore"
             if git_ignore.exists():
-                content = git_ignore.read_text()
+                content = git_ignore.read_text(encoding="utf-8", errors="replace")
                 if ".env" not in content:
-                    scans.append(("⚠️ .env not in .gitignore", "echo '.env' >> .gitignore"))
+                    scans.append(("⚠️ .env not in .gitignore", "echo .env >> .gitignore"))
             else:
-                scans.append(("⚠️ No .gitignore found", "echo '.env\nnode_modules/\n__pycache__/' > .gitignore"))
+                if self.is_windows:
+                    scans.append(("⚠️ No .gitignore found", 'powershell -NoProfile -Command "Set-Content -Path .gitignore -Value @(\'.env\',\'node_modules/\',\'__pycache__/\')"'))
+                else:
+                    scans.append(("⚠️ No .gitignore found", "printf '.env\\nnode_modules/\\n__pycache__/\\n' > .gitignore"))
 
         return scans
 
@@ -221,12 +152,56 @@ class AuditEntry:
 class AuditTrail:
     """SOC2/ISO-compliant audit logging with RBAC enforcement and SHA-256 hash-chaining."""
 
+    _VIEWER_READONLY_TOOLS = frozenset({
+        "ls", "dir", "pwd", "whoami", "hostname", "uname", "uptime", "date",
+        "cat", "head", "tail", "wc", "grep", "rg", "findstr", "which", "where",
+        "df", "du", "free", "ps", "top", "env", "id", "stat", "file",
+        "git", "docker", "kubectl",
+    })
+    _VIEWER_SUBCOMMAND_ALLOWLIST = {
+        "git": frozenset({"status", "log", "diff", "branch", "tag", "show", "rev-parse", "remote"}),
+        "docker": frozenset({"ps", "images", "logs", "inspect", "stats", "info", "version"}),
+        "kubectl": frozenset({"get", "describe", "logs", "version", "cluster-info"}),
+    }
+
     def __init__(self, log_dir: Path | None = None):
         self.log_dir = log_dir or Path.home() / ".neuroshell" / "audit"
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._current_role = UserRole.ADMIN
         self._user = os.environ.get("USER", os.environ.get("USERNAME", "unknown"))
+        self._lock = threading.Lock()
         self._last_hash = self._get_last_hash()
+
+    @staticmethod
+    def _canonical_payload(
+        prev_hash: str,
+        timestamp: str,
+        user: str,
+        role: str,
+        command: str,
+        risk_score: int,
+        action: str,
+        cwd: str,
+        duration_ms: float,
+        exit_code: int,
+    ) -> bytes:
+        return json.dumps(
+            {
+                "prev_hash": prev_hash,
+                "timestamp": timestamp,
+                "user": user,
+                "role": role,
+                "command": command,
+                "risk_score": risk_score,
+                "action": action,
+                "cwd": cwd,
+                "duration_ms": duration_ms,
+                "exit_code": exit_code,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
 
     def _get_last_hash(self) -> str:
         """Retrieve the latest hash from existing logs to maintain chain continuity."""
@@ -247,59 +222,90 @@ class AuditTrail:
             self._current_role = role
 
     def check_permission(self, command: str, risk_score: int = 0) -> tuple[bool, str]:
-        """Check if current role can execute this command."""
+        """Check if current role can execute this command (fail-closed for viewer)."""
+        from core.shell_syntax import has_shell_operators
+
         perms = ROLE_PERMISSIONS.get(self._current_role, set())
-        cmd_lower = command.lower()
+        cmd_stripped = (command or "").strip()
+        cmd_lower = cmd_stripped.lower()
+
+        if self._current_role == UserRole.VIEWER:
+            if not cmd_stripped or has_shell_operators(cmd_stripped):
+                return False, "Role 'viewer' cannot execute shell operators or redirections"
+            tokens = cmd_stripped.split()
+            base = os.path.basename(tokens[0]).lower().removesuffix(".exe")
+            if base not in self._VIEWER_READONLY_TOOLS:
+                return False, f"Role 'viewer' is restricted to read-only commands ('{base}' not allowed)"
+            if base in self._VIEWER_SUBCOMMAND_ALLOWLIST:
+                sub = tokens[1].lower() if len(tokens) > 1 else ""
+                if sub not in self._VIEWER_SUBCOMMAND_ALLOWLIST[base]:
+                    return False, f"Role 'viewer' cannot run '{base} {sub}'"
+            if risk_score >= 4:
+                return False, f"Role 'viewer' cannot run elevated-risk commands (score {risk_score}/10)"
+            return True, "OK"
 
         if risk_score >= 8 and "sudo" not in perms:
             return False, f"Role '{self._current_role}' cannot run critical-risk commands (score {risk_score}/10)"
-        if any(d in cmd_lower for d in ["rm -rf", "del /s", "format", "drop database"]) and "delete" not in perms:
+        if (
+            re.search(r"\b(?:rm\s+-[a-z]*[rf]|del\s+/[sqf]|rmdir\s+/s|format\s+[a-z]:|mkfs\.|drop\s+(?:database|table))\b", cmd_lower)
+            and "delete" not in perms
+        ):
             return False, f"Role '{self._current_role}' cannot run destructive commands"
-        if ("sudo " in cmd_lower or "runas " in cmd_lower) and "sudo" not in perms:
+        if re.search(r"\b(?:sudo|doas|runas)\b", cmd_lower) and "sudo" not in perms:
             return False, f"Role '{self._current_role}' cannot use elevated privileges"
-        if ("shutdown" in cmd_lower or "reboot" in cmd_lower) and "shutdown" not in perms:
+        if re.search(r"\b(?:shutdown|reboot|poweroff|halt)\b", cmd_lower) and "shutdown" not in perms:
             return False, f"Role '{self._current_role}' cannot shutdown/reboot"
         return True, "OK"
 
     def log(self, command: str, risk_score: int, action: str, cwd: str = ".",
             duration_ms: float = 0, exit_code: int = 0, hmac_key: bytes | None = None) -> AuditEntry:
-        """Log command execution with tamper-evident cryptographic hash chaining."""
-        import hashlib
-        import hmac
-        ts = datetime.now().isoformat()
-        prev = self._last_hash
-        payload = f"{prev}:{ts}:{self._user}:{self._current_role}:{command}:{risk_score}:{action}:{cwd}:{exit_code}"
-
-        if hmac_key:
-            curr_hash = hmac.new(hmac_key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
-        else:
-            curr_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-        entry = AuditEntry(
-            timestamp=ts,
-            user=self._user, role=self._current_role,
-            command=command, risk_score=risk_score,
-            action=action, cwd=cwd,
-            duration_ms=duration_ms, exit_code=exit_code,
-            prev_hash=prev, entry_hash=curr_hash,
-        )
-        self._last_hash = curr_hash
-
-        # Append to daily log file
-        log_file = self.log_dir / f"audit_{datetime.now().strftime('%Y-%m-%d')}.jsonl"
+        """Log command execution with thread-safe, tamper-evident cryptographic hash chaining."""
         try:
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(asdict(entry)) + "\n")
-        except Exception as e:
-            logger.warning("Audit log write failed: %s", e)
-        return entry
+            from intelligence.pii_scrubber import scrub
+            safe_command = scrub(command)
+        except Exception:
+            safe_command = command
+
+        with self._lock:
+            ts = datetime.now().isoformat()
+            prev = self._last_hash
+            payload = self._canonical_payload(
+                prev, ts, self._user, self._current_role,
+                safe_command, risk_score, action, cwd, duration_ms, exit_code,
+            )
+
+            if hmac_key:
+                curr_hash = hmac.new(hmac_key, payload, hashlib.sha256).hexdigest()
+            else:
+                curr_hash = hashlib.sha256(payload).hexdigest()
+
+            entry = AuditEntry(
+                timestamp=ts,
+                user=self._user, role=self._current_role,
+                command=safe_command, risk_score=risk_score,
+                action=action, cwd=cwd,
+                duration_ms=duration_ms, exit_code=exit_code,
+                prev_hash=prev, entry_hash=curr_hash,
+            )
+
+            # Append to daily log file before advancing in-memory _last_hash
+            log_file = self.log_dir / f"audit_{datetime.now().strftime('%Y-%m-%d')}.jsonl"
+            try:
+                fd = os.open(
+                    str(log_file),
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                    0o600,
+                )
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(asdict(entry)) + "\n")
+                    f.flush()
+                self._last_hash = curr_hash
+            except Exception as e:
+                logger.warning("Audit log write failed: %s", e)
+            return entry
 
     def verify_chain(self, hmac_key: bytes | None = None) -> tuple[bool, int, str]:
-        """Verify cryptographic integrity of all chained audit records.
-        Returns: (is_valid, total_verified_count, message)
-        """
-        import hashlib
-        import hmac
+        """Verify cryptographic integrity of all chained audit records (including genesis prev_hash)."""
         log_files = sorted(self.log_dir.glob("audit_*.jsonl"))
         if not log_files:
             return True, 0, "No audit logs to verify."
@@ -315,20 +321,43 @@ class AuditTrail:
                     item = json.loads(line)
                     curr_prev = item.get("prev_hash", "")
 
-                    if curr_prev != expected_prev and total_count > 0:
+                    if not hmac.compare_digest(str(curr_prev), str(expected_prev)):
                         return False, total_count, f"Hash chain broken at {item.get('timestamp')}: expected {expected_prev[:8]}.. got {curr_prev[:8]}.."
 
-                    payload = f"{curr_prev}:{item.get('timestamp')}:{item.get('user')}:{item.get('role')}:{item.get('command')}:{item.get('risk_score')}:{item.get('action')}:{item.get('cwd')}:{item.get('exit_code', 0)}"
-
+                    payload = self._canonical_payload(
+                        curr_prev,
+                        item.get("timestamp", ""),
+                        item.get("user", ""),
+                        item.get("role", ""),
+                        item.get("command", ""),
+                        item.get("risk_score", 0),
+                        item.get("action", ""),
+                        item.get("cwd", ""),
+                        item.get("duration_ms", 0),
+                        item.get("exit_code", 0),
+                    )
                     if hmac_key:
-                        recomputed = hmac.new(hmac_key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+                        recomputed = hmac.new(hmac_key, payload, hashlib.sha256).hexdigest()
                     else:
-                        recomputed = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+                        recomputed = hashlib.sha256(payload).hexdigest()
 
-                    if recomputed != item.get("entry_hash"):
-                        return False, total_count, f"Signature mismatch at {item.get('timestamp')}: data was altered."
+                    stored_hash = str(item.get("entry_hash") or "")
+                    if not hmac.compare_digest(recomputed, stored_hash):
+                        # Legacy pre-canonical format compatibility fallback for existing logs
+                        legacy_payload = (
+                            f"{curr_prev}:{item.get('timestamp')}:{item.get('user')}:{item.get('role')}:"
+                            f"{item.get('command')}:{item.get('risk_score')}:{item.get('action')}:"
+                            f"{item.get('cwd')}:{item.get('exit_code', 0)}"
+                        ).encode()
+                        legacy_hash = (
+                            hmac.new(hmac_key, legacy_payload, hashlib.sha256).hexdigest()
+                            if hmac_key
+                            else hashlib.sha256(legacy_payload).hexdigest()
+                        )
+                        if not hmac.compare_digest(legacy_hash, stored_hash):
+                            return False, total_count, f"Signature mismatch at {item.get('timestamp')}: data was altered."
 
-                    expected_prev = item.get("entry_hash")
+                    expected_prev = stored_hash
                     total_count += 1
             except Exception as e:
                 return False, total_count, f"Audit verification error: {e}"

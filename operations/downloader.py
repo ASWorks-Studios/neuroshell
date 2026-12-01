@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Universal Terminal Downloader Engine for NeuroShell.
 Downloads anything from the terminal:
@@ -18,22 +18,29 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from email.message import Message
 from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 # Ensure neuroshell root is on sys.path regardless of execution CWD
 _NEUROSHELL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _NEUROSHELL_ROOT not in sys.path:
     sys.path.insert(0, _NEUROSHELL_ROOT)
 
+from core.scope_client import require_scope
+from core.scoped_network import urlopen
 from ui.table_formatter import AdaptiveTableFormatter
-
 
 # ANSI Colors
 C_RESET = "\033[0m"
@@ -69,7 +76,7 @@ class DownloadResult:
             return f"✔ Application successfully installed via package manager: {self.target}"
         if self.target_type == "repo":
             return f"✔ Repository cloned to: {self.destination}"
-        
+
         size_mb = self.bytes_downloaded / (1024 * 1024)
         speed = (size_mb / self.elapsed_seconds) if self.elapsed_seconds > 0 else 0
         resumed_str = " (Resumed)" if self.resumed else ""
@@ -88,7 +95,7 @@ class UniversalDownloader:
     Dynamically identifies URLs, apps, or git repositories.
     """
 
-    USER_AGENT = "NeuroShell/5.0 (+https://github.com/abneeshsingh21/neuroshell; UniversalDownloader)"
+    USER_AGENT = "NeuroShell/5.0 (+https://github.com/ASWorks-Studios/neuroshell; UniversalDownloader)"
     CHUNK_SIZE = 64 * 1024  # 64 KB chunks
 
     # Common apps mapping to known winget/brew package IDs when shorthand is used
@@ -126,6 +133,7 @@ class UniversalDownloader:
         custom_filename: str | None = None,
         resume: bool = True,
         show_progress: bool = True,
+        expected_sha256: str | None = None,
     ) -> DownloadResult:
         """
         Main entrypoint: download any URL, git repo, or application.
@@ -133,10 +141,23 @@ class UniversalDownloader:
         clean_target = target.strip().strip("'\"")
         if not clean_target:
             return DownloadResult(success=False, target="", target_type="", error_message="Target is empty")
+        if expected_sha256 is not None and (
+            not isinstance(expected_sha256, str)
+            or not re.fullmatch(r"[a-fA-F0-9]{64}", expected_sha256)
+            or not clean_target.startswith(("http://", "https://", "ftp://"))
+            or self._is_git_target(clean_target)
+        ):
+            return DownloadResult(success=False, target=clean_target, target_type="file",
+                error_message="Expected SHA-256 must be 64 hexadecimal characters for a direct file URL")
 
         # 0. Check if target is a batch URL file
         if clean_target.startswith(("-f ", "--file ")) or (os.path.isfile(clean_target) and clean_target.endswith((".txt", ".urls"))):
-            batch_file = clean_target.replace("-f ", "").replace("--file ", "").strip()
+            if clean_target.startswith("-f "):
+                batch_file = clean_target.removeprefix("-f ").strip()
+            elif clean_target.startswith("--file "):
+                batch_file = clean_target.removeprefix("--file ").strip()
+            else:
+                batch_file = clean_target
             return self._download_batch_from_file(batch_file, destination=destination)
 
         # 0.5. Check if target is an explicit academic paper or PDF query
@@ -161,6 +182,7 @@ class UniversalDownloader:
                 custom_filename=custom_filename,
                 resume=resume,
                 show_progress=show_progress,
+                expected_sha256=expected_sha256,
             )
 
         # 3. Check if input has explicit 'paper' or 'pdf' prefix (e.g., "paper attention is all you need")
@@ -188,117 +210,50 @@ class UniversalDownloader:
         custom_filename: str | None = None,
         resume: bool = True,
         show_progress: bool = True,
+        expected_sha256: str | None = None,
     ) -> DownloadResult:
-        """Streaming file downloader with Range resume and progress animation."""
+        """Stage and validate a transfer before atomically publishing the file."""
         start_time = time.time()
-        dest_dir = Path(destination) if destination and Path(destination).is_dir() else self.default_dir
-        dest_dir.mkdir(parents=True, exist_ok=True)
-
+        initial_response = None
+        resource_url = url
         try:
-            req = Request(url, headers={"User-Agent": self.USER_AGENT})
-            with urlopen(req, timeout=15) as head_resp:
-                headers = head_resp.headers
-                content_len = headers.get("Content-Length")
-                total_bytes = int(content_len) if content_len and content_len.isdigit() else 0
-                accept_ranges = headers.get("Accept-Ranges", "").lower() == "bytes"
-
-                # Extract filename
-                filename = custom_filename or self._extract_filename(url, headers)
-
-            # Target file path
+            if custom_filename is not None:
+                self._validate_filename(custom_filename)
+            if expected_sha256 is not None and not re.fullmatch(r"[a-fA-F0-9]{64}", expected_sha256):
+                raise ValueError("Expected SHA-256 must be 64 hexadecimal characters")
+            request_headers = {"User-Agent": self.USER_AGENT, "Accept-Encoding": "identity"}
+            headers: Any = {}
+            # HEAD is optional; it must not consume a second GET or a file body.
+            if urlparse(url).scheme in {"http", "https"}:
+                try:
+                    with urlopen(Request(url, headers=request_headers, method="HEAD"), timeout=15) as response:
+                        headers = response.headers
+                        resource_url = response.geturl()
+                except HTTPError as error:
+                    error.close()
+                    if error.code not in {405, 501}:
+                        raise
+                    initial_response = urlopen(Request(url, headers=request_headers), timeout=30)
+                    headers = initial_response.headers
+                    resource_url = initial_response.geturl()
+            filename = custom_filename or self._extract_filename(url, headers)
             if destination and not Path(destination).is_dir():
                 target_file = Path(destination)
-                target_file.parent.mkdir(parents=True, exist_ok=True)
             else:
+                dest_dir = Path(destination) if destination else self.default_dir
                 target_file = dest_dir / filename
-
-            # Auto-resume checking
-            existing_bytes = 0
-            open_mode = "wb"
-            is_resumed = False
-
-            if resume and target_file.exists() and total_bytes > 0:
-                cur_size = target_file.stat().st_size
-                if cur_size < total_bytes and accept_ranges:
-                    existing_bytes = cur_size
-                    open_mode = "ab"
-                    is_resumed = True
-                elif cur_size == total_bytes:
-                    # Already completely downloaded
-                    hasher = hashlib.sha256()
-                    with open(target_file, "rb") as f:
-                        for chunk in iter(lambda: f.read(65536), b""):
-                            hasher.update(chunk)
-                    return DownloadResult(
-                        success=True,
-                        target=url,
-                        target_type="file",
-                        destination=target_file,
-                        bytes_downloaded=cur_size,
-                        total_bytes=total_bytes,
-                        elapsed_seconds=0.01,
-                        sha256=hasher.hexdigest(),
-                        resumed=True,
-                    )
-
-            # Build download request
-            req_headers = {"User-Agent": self.USER_AGENT}
-            if existing_bytes > 0:
-                req_headers["Range"] = f"bytes={existing_bytes}-"
-
-            download_req = Request(url, headers=req_headers)
-            hasher = hashlib.sha256()
-
-            # Hash existing bytes if resuming
-            if existing_bytes > 0:
-                with open(target_file, "rb") as ef:
-                    for chunk in iter(lambda: ef.read(65536), b""):
-                        hasher.update(chunk)
-
-            downloaded = existing_bytes
-
-            if show_progress:
-                print(f"\n  {C_BOLD}{C_CYAN}⬇ Downloading: {C_WHITE}{filename}{C_RESET}")
-                if is_resumed:
-                    print(f"  {C_YELLOW}⚡ Resuming download from {existing_bytes / (1024 * 1024):.2f} MB...{C_RESET}")
-
-            with urlopen(download_req, timeout=30) as resp, open(target_file, open_mode) as out_f:
-                last_update = time.time()
-                bytes_since_update = 0
-
-                while True:
-                    chunk = resp.read(self.CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    out_f.write(chunk)
-                    hasher.update(chunk)
-                    downloaded += len(chunk)
-                    bytes_since_update += len(chunk)
-
-                    now = time.time()
-                    if show_progress and (now - last_update) >= 0.15:
-                        speed_mb = (bytes_since_update / (1024 * 1024)) / (now - last_update)
-                        self._print_progress_bar(downloaded, total_bytes, speed_mb)
-                        last_update = now
-                        bytes_since_update = 0
-
-            if show_progress:
-                # 100% completion bar
-                self._print_progress_bar(downloaded, downloaded, 0.0, finished=True)
-                print()
-
-            elapsed = time.time() - start_time
-            return DownloadResult(
-                success=True,
-                target=url,
-                target_type="file",
-                destination=target_file,
-                bytes_downloaded=downloaded,
-                total_bytes=total_bytes or downloaded,
-                elapsed_seconds=elapsed,
-                sha256=hasher.hexdigest(),
-                resumed=is_resumed,
-            )
+            self._validate_filename(target_file.name)
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            # Resolve only the parent: replacing a final symlink must never write
+            # through it. The same destination shares a lock across URLs/processes.
+            target_key = os.path.normcase(str(target_file.parent.resolve() / target_file.name))
+            state_base = target_file.parent / (".neuroshell-download-" + hashlib.sha256(target_key.encode()).hexdigest()[:24])
+            with self._transfer_lock(state_base.with_suffix(".lock")):
+                if target_file.is_symlink():
+                    raise ValueError("Download destination must not be a symbolic link")
+                return self._transfer_file(url, target_file, state_base, headers, request_headers,
+                    resume and initial_response is None, show_progress, expected_sha256, start_time,
+                    resource_url, initial_response)
 
         except Exception as e:
             return DownloadResult(
@@ -308,22 +263,208 @@ class UniversalDownloader:
                 error_message=str(e),
                 elapsed_seconds=time.time() - start_time,
             )
+        finally:
+            if initial_response is not None:
+                initial_response.close()
+
+    @staticmethod
+    def _validate_filename(filename: str) -> None:
+        """Accept one portable filename, never an alternate path or device."""
+        if (not filename or filename in {".", ".."} or filename[-1:] in {".", " "}
+            or any(ord(char) < 32 or ord(char) == 127 or char in '/\\:<>"|?*' for char in filename)
+            or re.match(r"^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", filename, re.IGNORECASE)):
+            raise ValueError("Download filename must be a single portable filename")
+
+    @staticmethod
+    def _open_state(path: Path):
+        """Open a private regular sidecar without following links or truncating."""
+        if path.is_symlink():
+            raise ValueError("Download state must not be a symbolic link")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Download state must be a private regular file")
+            return os.fdopen(fd, "r+b")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @classmethod
+    @contextmanager
+    def _transfer_lock(cls, path: Path) -> Iterator[None]:
+        # Advisory locks are released by the OS even after a crash. Keep the
+        # inode in place so waiting/new processes cannot lock different files.
+        with cls._open_state(path) as lock:
+            if sys.platform == "win32":
+                import msvcrt
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError as error:
+                    raise OSError("Another download is using this destination") from error
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as error:
+                    raise OSError("Another download is using this destination") from error
+            try:
+                yield
+            finally:
+                if sys.platform == "win32":
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    @staticmethod
+    def _content_length(headers: Any) -> int | None:
+        value = headers.get("Content-Length")
+        if value is None:
+            return None
+        if not re.fullmatch(r"[0-9]+", value):
+            raise ValueError("Invalid Content-Length")
+        return int(value)
+
+    @staticmethod
+    def _strong_etag(headers: Any) -> str:
+        value = headers.get("ETag", "")
+        return value if re.fullmatch(r'"[^"\r\n]*"', value) else ""
+
+    def _transfer_file(self, url: str, target_file: Path, state_base: Path, headers: Any,
+        request_headers: dict[str, str], resume: bool, show_progress: bool,
+        expected_sha256: str | None, start_time: float, resource_url: str,
+        initial_response: Any = None) -> DownloadResult:
+        partial = state_base.with_suffix(".part")
+        metadata_path = state_base.with_suffix(".json")
+        url_key = hashlib.sha256(url.encode()).hexdigest()
+        resource_key = hashlib.sha256(resource_url.encode()).hexdigest()
+        hasher = hashlib.sha256()
+        downloaded = 0
+        total_bytes = self._content_length(headers)
+        etag = self._strong_etag(headers)
+        try:
+            with self._open_state(metadata_path) as metadata_file:
+                metadata = json.loads(metadata_file.read(8192))
+            if not isinstance(metadata, dict):
+                metadata = {}
+        except (ValueError, UnicodeError):
+            metadata = {}
+        with self._open_state(partial) as out_f:
+            if (resume and etag and total_bytes is not None
+                and metadata.get("url") == url_key and metadata.get("etag") == etag
+                and metadata.get("resource") == resource_key
+                and metadata.get("total") == total_bytes):
+                for chunk in iter(lambda: out_f.read(self.CHUNK_SIZE), b""):
+                    hasher.update(chunk)
+                size = out_f.tell()
+                if (0 < size < total_bytes and size == metadata.get("size")
+                    and hasher.hexdigest() == metadata.get("sha256")):
+                    downloaded = size
+            if downloaded:
+                request_headers = {**request_headers, "Range": f"bytes={downloaded}-", "If-Range": etag}
+            else:
+                hasher = hashlib.sha256()
+                out_f.seek(0)
+                out_f.truncate()
+            with (initial_response if initial_response is not None else
+                  urlopen(Request(url, headers=request_headers), timeout=30)) as response:
+                status = response.getcode()
+                response_length = self._content_length(response.headers)
+                response_etag = self._strong_etag(response.headers)
+                response_key = hashlib.sha256(response.geturl().encode()).hexdigest()
+                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raise ValueError("Unsupported Content-Encoding for file download")
+                is_resumed = status == 206
+                if is_resumed:
+                    content_range = response.headers.get("Content-Range", "")
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
+                    if not downloaded or not match:
+                        raise ValueError("Unexpected or invalid Content-Range")
+                    begin, end, total = map(int, match.groups())
+                    if (begin != downloaded or end != total - 1 or total != total_bytes
+                        or end < begin or response_etag != etag or response_key != resource_key
+                        or (response_length is not None and response_length != end - begin + 1)):
+                        raise ValueError("Inconsistent range or validator in resumed response")
+                elif status in {200, None}:  # FTP has no HTTP status or resume contract.
+                    downloaded = 0
+                    hasher = hashlib.sha256()
+                    out_f.seek(0)
+                    out_f.truncate()
+                    total_bytes = response_length
+                    etag = response_etag
+                    resource_key = response_key
+                else:
+                    raise ValueError(f"Unexpected download response status: {status}")
+                if show_progress:
+                    print(f"\n  {C_BOLD}{C_CYAN}⬇ Downloading: {C_WHITE}{target_file.name}{C_RESET}")
+                try:
+                    last_update = time.time()
+                    bytes_since_update = 0
+                    while True:
+                        chunk = response.read(self.CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                        hasher.update(chunk)
+                        downloaded += len(chunk)
+                        bytes_since_update += len(chunk)
+                        if total_bytes is not None and downloaded > total_bytes:
+                            raise ValueError("Transfer exceeds declared Content-Length")
+                        now = time.time()
+                        if show_progress and now - last_update >= 0.15:
+                            speed_mb = bytes_since_update / (1024 * 1024) / (now - last_update)
+                            self._print_progress_bar(downloaded, total_bytes or 0, speed_mb)
+                            last_update, bytes_since_update = now, 0
+                    if total_bytes is not None and downloaded != total_bytes:
+                        raise ValueError(f"Incomplete transfer: received {downloaded} of {total_bytes} bytes")
+                    if expected_sha256 is not None and hasher.hexdigest() != expected_sha256.lower():
+                        raise ValueError("Downloaded file does not match expected SHA-256")
+                finally:
+                    out_f.flush()
+                    os.fsync(out_f.fileno())
+                    metadata = {"url": url_key, "resource": resource_key, "etag": etag, "total": total_bytes,
+                        "size": downloaded, "sha256": hasher.hexdigest()}
+                    # A crash during this write can only disable resume; the
+                    # final file remains intact and partial bytes are rehashed.
+                    with self._open_state(metadata_path) as metadata_file:
+                        metadata_file.truncate(0)
+                        metadata_file.write(json.dumps(metadata).encode("utf-8"))
+                        metadata_file.flush()
+                        os.fsync(metadata_file.fileno())
+        os.replace(partial, target_file)
+        # Publication has already succeeded; housekeeping cannot undo success.
+        try:
+            metadata_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if show_progress:
+            self._print_progress_bar(downloaded, downloaded, 0.0, finished=True)
+            print()
+        return DownloadResult(success=True, target=url, target_type="file", destination=target_file,
+            bytes_downloaded=downloaded, total_bytes=downloaded, elapsed_seconds=time.time() - start_time,
+            sha256=hasher.hexdigest(), resumed=is_resumed)
 
     def _extract_filename(self, url: str, headers: Any) -> str:
         """Extract clean filename from Content-Disposition header or URL path."""
-        # Check Content-Disposition
+        # Both header and URL names are untrusted suggestions, never paths.
         cd = headers.get("Content-Disposition", "")
         if cd:
-            m = re.search(r'filename\*?=(?:UTF-8\'\')?["\']?([^"\';\r\n]+)', cd, re.IGNORECASE)
-            if m:
-                return unquote(m.group(1).strip())
-
-        # Check URL path
-        parsed = urlparse(url)
-        path = unquote(parsed.path).rstrip("/")
-        name = os.path.basename(path)
-        if name and "." in name:
+            message = Message()
+            message["Content-Disposition"] = cd
+            candidate = message.get_filename()
+            if candidate:
+                name = candidate.replace("\\", "/").rsplit("/", 1)[-1]
+                try:
+                    self._validate_filename(name)
+                    return name
+                except ValueError:
+                    pass
+        name = unquote(urlparse(url).path).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        try:
+            self._validate_filename(name)
             return name
+        except ValueError:
+            pass
 
         # Content-Type fallback
         ct = headers.get("Content-Type", "").lower()
@@ -375,10 +516,12 @@ class UniversalDownloader:
     # ═══════════════════════════════════════════════════════
 
     def _is_git_target(self, target: str) -> bool:
-        """Detect if target represents a Git repository."""
-        if target.endswith(".git"):
+        """Detect if target represents a Git repository without accepting CLI flags."""
+        if not target or target.startswith("-") or any(c.isspace() or ord(c) < 32 for c in target):
+            return False
+        if re.match(r"^(?:https?|ssh|git)://[^\s]+\.git$", target, re.IGNORECASE):
             return True
-        if target.startswith("git@"):
+        if re.match(r"^git@[A-Za-z0-9._-]+:[A-Za-z0-9_./-]+(?:\.git)?$", target):
             return True
         if re.match(r"^https?://(?:www\.)?github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?$", target):
             return True
@@ -388,23 +531,42 @@ class UniversalDownloader:
         return False
 
     def _download_git_repo(self, repo_target: str, destination: str | Path | None = None, show_progress: bool = True) -> DownloadResult:
-        """Clone a git repository using git CLI."""
+        """Clone a git repository using git CLI with option-injection protection."""
         start_time = time.time()
+        if not self._is_git_target(repo_target):
+            return DownloadResult(
+                success=False,
+                target=repo_target,
+                target_type="repo",
+                error_message="Invalid git repository target",
+                elapsed_seconds=time.time() - start_time,
+            )
         clone_url = repo_target
         if re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo_target):
             clone_url = f"https://github.com/{repo_target}.git"
         elif not clone_url.endswith(".git") and "github.com" in clone_url:
             clone_url = f"{clone_url.rstrip('/')}.git"
 
-        repo_name = clone_url.rstrip("/").split("/")[-1].replace(".git", "")
+        repo_name = clone_url.rstrip("/").split("/")[-1].removesuffix(".git")
+        try:
+            self._validate_filename(repo_name)
+        except ValueError as exc:
+            return DownloadResult(
+                success=False,
+                target=clone_url,
+                target_type="repo",
+                error_message=str(exc),
+                elapsed_seconds=time.time() - start_time,
+            )
         dest_path = Path(destination) if destination else (Path.cwd() / repo_name)
 
         if show_progress:
             print(f"\n  {C_BOLD}{C_CYAN}🐙 Cloning Repository: {C_WHITE}{clone_url}{C_RESET}")
             print(f"  {C_MUTED}Destination: {dest_path}{C_RESET}\n")
 
-        cmd = ["git", "clone", clone_url, str(dest_path)]
+        cmd = ["git", "clone", "--", clone_url, str(dest_path)]
         try:
+            require_scope('unconfined', 'git clone and its configured transports')
             res = subprocess.run(cmd, capture_output=False, text=True)
             if res.returncode == 0:
                 return DownloadResult(
@@ -442,6 +604,9 @@ class UniversalDownloader:
         """
         system = platform.system()
         clean = app_name.strip()
+        candidates: set[str] = set()
+        if not clean or clean.startswith("-"):
+            return None
         try:
             if system == "Windows":
                 cmd = ["winget", "search", clean, "--accept-source-agreements"]
@@ -458,31 +623,38 @@ class UniversalDownloader:
                             parts = re.split(r"\s{2,}", row.strip())
                             if len(parts) >= 2:
                                 name_col = parts[0]
-                                id_col = parts[1]
-                                if clean.lower() in name_col.lower() or clean.lower() in id_col.lower():
-                                    return id_col
-                                return id_col
+                                id_col = parts[1].split()[0]
+                                if clean.casefold() in {name_col.casefold(), id_col.casefold()}:
+                                    candidates.add(id_col)
             elif system == "Darwin":
                 cmd = ["brew", "search", clean]
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
                 if res.returncode == 0 and res.stdout:
                     for line in res.stdout.strip().splitlines():
-                        cand = line.strip()
-                        if cand and not cand.startswith("==>") and clean.lower() in cand.lower():
-                            return cand
+                        if line.strip().startswith("==>"):
+                            continue
+                        for cand in line.split():
+                            if cand.casefold() == clean.casefold():
+                                candidates.add(cand)
             else:
                 cmd = ["apt-cache", "search", clean]
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
                 if res.returncode == 0 and res.stdout:
                     lines = res.stdout.strip().splitlines()
-                    if lines:
-                        return lines[0].split()[0].strip()
+                    for line in lines:
+                        parts = line.split()
+                        if parts and parts[0].casefold() == clean.casefold():
+                            candidates.add(parts[0])
         except Exception:
             pass
-        return None
+        return next(iter(candidates)) if len(candidates) == 1 else None
 
     def _download_application(self, app_name: str) -> DownloadResult:
         """Resolve application name dynamically and invoke platform package manager."""
+        try:
+            require_scope('unconfined', 'package discovery and installation')
+        except PermissionError as exc:
+            return DownloadResult(success=False, target=app_name, target_type='app', error_message=str(exc))
         start_time = time.time()
         system = platform.system()
         clean_app = app_name.lower().replace("download ", "").replace("install ", "").strip()
@@ -510,17 +682,22 @@ class UniversalDownloader:
 
         print(f"\n  {C_BOLD}{C_CYAN}📦 Installing Application: {C_WHITE}{clean_app} ({pkg_id}){C_RESET}\n")
 
-        # Select package manager command
-        if system == "Windows":
-            cmd = f'winget install --id "{pkg_id}" --accept-source-agreements --accept-package-agreements'
-        elif system == "Darwin":
-            cmd = f'brew install "{pkg_id}"'
-        else:
-            cmd = f'sudo apt update && sudo apt install -y "{pkg_id}"'
-
-        print(f"  {C_MUTED}Executing: {cmd}{C_RESET}\n")
         try:
-            res = subprocess.run(cmd, shell=True)
+            from operations.package_commands import validate_package_id
+            pkg_id = validate_package_id(pkg_id, system)
+            if system == 'Windows':
+                commands = [['winget', 'install', '--id', pkg_id, '--exact',
+                             '--accept-source-agreements', '--accept-package-agreements']]
+            elif system == 'Darwin':
+                commands = [['brew', 'install', pkg_id]]
+            else:
+                commands = [['sudo', 'apt', 'update'], ['sudo', 'apt', 'install', '-y', pkg_id]]
+            for args in commands:
+                print(f"  {C_MUTED}Executing: {subprocess.list2cmdline(args)}{C_RESET}\n")
+                require_scope('unconfined', 'package installation')
+                res = subprocess.run(args, shell=False)
+                if res.returncode != 0:
+                    break
             if res.returncode == 0:
                 return DownloadResult(
                     success=True,
@@ -574,7 +751,7 @@ class UniversalDownloader:
             api_url = f"https://export.arxiv.org/api/query?search_query=ti:%22{quote(clean_query)}%22&max_results=1"
             req = Request(api_url, headers={"User-Agent": self.USER_AGENT})
             with urlopen(req, timeout=12) as resp:
-                xml_data = resp.read()
+                xml_data = resp.read(2 * 1024 * 1024)
 
             tree = ET.fromstring(xml_data)
             ns = {"atom": "http://www.w3.org/2005/Atom"}
@@ -584,7 +761,7 @@ class UniversalDownloader:
                 api_url = f"https://export.arxiv.org/api/query?search_query=all:%22{quote(clean_query)}%22&max_results=1"
                 req = Request(api_url, headers={"User-Agent": self.USER_AGENT})
                 with urlopen(req, timeout=12) as resp:
-                    xml_data = resp.read()
+                    xml_data = resp.read(2 * 1024 * 1024)
                 tree = ET.fromstring(xml_data)
                 entry = tree.find("atom:entry", ns)
 
@@ -634,27 +811,29 @@ class UniversalDownloader:
         clean_query = query.strip().strip("'\"")
         print(f"\n  {C_BOLD}{C_CYAN}🐙 Searching GitHub for Repository: {C_WHITE}'{clean_query}'{C_RESET}\n")
 
-        # 1. Try gh CLI search
-        try:
-            cmd = ["gh", "search", "repos", clean_query, "--limit", "1", "--json", "fullName,description"]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            if res.returncode == 0 and res.stdout:
-                data = json.loads(res.stdout)
-                if data and isinstance(data, list) and len(data) > 0:
-                    matched_repo = data[0].get("fullName")
-                    desc = data[0].get("description", "")
-                    if matched_repo:
-                        print(f"  {C_GREEN}✔ Found Repository: {C_BOLD}{matched_repo}{C_RESET} ({desc[:60]}...)")
-                        return self._download_git_repo(matched_repo, destination=destination, show_progress=show_progress)
-        except Exception:
-            pass
+        # 1. Try gh CLI search (guard against leading-dash flag injection)
+        if clean_query and not clean_query.startswith("-"):
+            try:
+                cmd = ["gh", "search", "repos", "--limit", "1", "--json", "fullName,description", "--", clean_query]
+                require_scope('unconfined', 'GitHub CLI and its configured transports')
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                if res.returncode == 0 and res.stdout:
+                    data = json.loads(res.stdout)
+                    if data and isinstance(data, list) and len(data) > 0:
+                        matched_repo = data[0].get("fullName")
+                        desc = data[0].get("description", "")
+                        if matched_repo:
+                            print(f"  {C_GREEN}✔ Found Repository: {C_BOLD}{matched_repo}{C_RESET} ({desc[:60]}...)")
+                            return self._download_git_repo(matched_repo, destination=destination, show_progress=show_progress)
+            except Exception:
+                pass
 
         # 2. Fallback to public GitHub Search API
         try:
             api_url = f"https://api.github.com/search/repositories?q={quote(clean_query)}&per_page=1"
             req = Request(api_url, headers={"User-Agent": self.USER_AGENT})
             with urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read())
+                data = json.loads(resp.read(2 * 1024 * 1024))
             if data.get("items"):
                 matched_repo = data["items"][0].get("full_name")
                 if matched_repo:
@@ -684,7 +863,7 @@ class UniversalDownloader:
         if not p.is_file():
             return DownloadResult(success=False, target=str(file_path), target_type="file", error_message=f"File not found: {file_path}")
 
-        with open(p, "r", encoding="utf-8", errors="replace") as f:
+        with open(p, encoding="utf-8", errors="replace") as f:
             targets = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
         if not targets:
@@ -696,7 +875,20 @@ class UniversalDownloader:
 
         for idx, t in enumerate(targets):
             print(f"  [{idx + 1}/{len(targets)}] Processing: {t}")
-            res = self.download(t, destination=destination, show_progress=True)
+            entry = t.strip().strip("'\"")
+            # Batch URL lists may only fetch direct file URLs or explicit git URLs —
+            # never recurse into nested batch files or trigger OS package installs.
+            if entry.startswith(("http://", "https://", "ftp://")) and not self._is_git_target(entry):
+                res = self._download_file_url(entry, destination=destination, show_progress=True)
+            elif self._is_git_target(entry) and entry.startswith(("http://", "https://", "ssh://", "git://", "git@")):
+                res = self._download_git_repo(entry, destination=destination, show_progress=True)
+            else:
+                res = DownloadResult(
+                    success=False,
+                    target=entry,
+                    target_type="file",
+                    error_message="Batch URL files only allow direct HTTP/HTTPS/FTP or explicit git repository URLs",
+                )
             results.append(res)
             status_str = "SUCCESS" if res.success else "FAILED"
             size_mb = f"{res.bytes_downloaded / (1024 * 1024):.2f}"
@@ -710,39 +902,52 @@ class UniversalDownloader:
         ))
 
         success_count = sum(1 for r in results if r.success)
+        failed_count = len(results) - success_count
         return DownloadResult(
-            success=(success_count > 0),
+            success=(success_count == len(results)),
             target=str(file_path),
             target_type="batch",
             destination=Path(destination) if destination else self.default_dir,
             bytes_downloaded=sum(r.bytes_downloaded for r in results),
             elapsed_seconds=sum(r.elapsed_seconds for r in results),
+            error_message="" if failed_count == 0 else f"{failed_count} of {len(results)} batch downloads failed",
         )
 
 
-# CLI Entrypoint: python -m operations.downloader [paper|repo|app|url] <target> [destination]
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python -m operations.downloader <url|repo|app|paper> [args...] [destination]")
-        sys.exit(1)
-
-    downloader = UniversalDownloader()
-    first_arg = sys.argv[1].lower()
-
-    if first_arg in ("paper", "pdf") and len(sys.argv) > 2:
-        query = " ".join(sys.argv[2:])
-        result = downloader.download(f"paper:{query}")
-    elif first_arg in ("repo", "github") and len(sys.argv) > 2:
-        query = " ".join(sys.argv[2:])
-        result = downloader.download(f"repo:{query}")
-    elif first_arg in ("-f", "--file") and len(sys.argv) > 2:
-        file_arg = sys.argv[2]
-        dest_arg = sys.argv[3] if len(sys.argv) > 3 else None
-        result = downloader.download(f"-f {file_arg}", destination=dest_arg)
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(description="Download files, repositories, or applications")
+    parser.add_argument("targets", nargs="*", help="URL [destination], app, or paper/repo query")
+    parser.add_argument("-f", "--file", dest="batch", help="File containing download URLs")
+    parser.add_argument("--sha256", help="Expected SHA-256 for a direct file URL")
+    parser.add_argument("--output", "-o", help="Destination file or existing directory")
+    parser.add_argument("--filename", help="A single portable output filename")
+    parser.add_argument("--no-resume", action="store_true")
+    args = parser.parse_args(argv)
+    if args.batch:
+        if len(args.targets) > 1:
+            parser.error("A URL list accepts at most one destination")
+        target = f"-f {args.batch}"
+        destination = args.output or (args.targets[0] if args.targets else None)
     else:
-        target_arg = sys.argv[1]
-        dest_arg = sys.argv[2] if len(sys.argv) > 2 else None
-        result = downloader.download(target_arg, destination=dest_arg)
+        if not args.targets:
+            parser.error("A target is required")
+        kind = args.targets[0].lower()
+        if kind in {"paper", "pdf", "repo", "github"}:
+            if len(args.targets) < 2:
+                parser.error("A search query is required")
+            target = kind + ":" + " ".join(args.targets[1:])
+            destination = args.output
+        else:
+            if len(args.targets) > 2:
+                parser.error("A direct target accepts at most one destination")
+            target = args.targets[0]
+            destination = args.output or (args.targets[1] if len(args.targets) == 2 else None)
+    result = UniversalDownloader().download(target, destination=destination,
+        custom_filename=args.filename, resume=not args.no_resume, expected_sha256=args.sha256)
+    print(result.summary())
+    return 0 if result.success else 1
 
-    print("\n" + result.summary())
-    sys.exit(0 if result.success else 1)
+
+if __name__ == "__main__":
+    raise SystemExit(main())

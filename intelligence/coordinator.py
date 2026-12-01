@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Coordinator — Swarm Task Manager
 
@@ -51,6 +51,9 @@ class Coordinator:
         if intent == "smart_open":
             tool = self._tools_registry.get("smart_open_tool")
             if tool:
+                if not tool.can_use_tool(query=user_input):
+                    yield {'type': 'error', 'message': 'Tool permission denied'}
+                    return
                 yield {"type": "progress", "message": "Delegating to SmartOpen Agent..."}
                 async for chunk in tool.call(query=user_input):
                     yield chunk
@@ -60,27 +63,25 @@ class Coordinator:
             tool = self._tools_registry.get("git_tool")
             if tool:
                 yield {"type": "progress", "message": "Delegating to Git Agent..."}
-                # For Git, in a real implementation we'd use LLM to extract arguments
-                # Here we mock a basic status call
-                async for chunk in tool.call(action="status"):
+                action = 'status' if user_input.strip().lower() == 'git status' else 'log'
+                if not tool.can_use_tool(action=action):
+                    yield {'type': 'error', 'message': 'Tool permission denied'}
+                    return
+                async for chunk in tool.call(action=action):
                     yield chunk
                 return
 
-        # Default fallback to Translator / Local Execution
-        yield {"type": "progress", "message": "No dedicated agent found, routing to local Translator..."}
-        # In a fully connected implementation, this would invoke the stripped-down Translator
-        # For now we yield a placeholder fallback result
-        yield {"type": "result", "data": "Routed to command execution fallback"}
+        yield {'type': 'error', 'message': 'No supported tool route. Submit the request through the main command preview.'}
 
     def _detect_intent(self, user_input: str) -> str:
         """
         Detects if the query should be routed to a specific agent using heuristics.
         In the future, this can use a fast LLM classification call.
         """
-        lower = user_input.lower()
+        lower = user_input.strip().lower()
         if lower.startswith("open ") or lower.startswith("launch "):
             return "smart_open"
-        if "git" in lower or "clone" in lower:
+        if lower in {'git status', 'git log'}:
             return "git"
 
         return "general"

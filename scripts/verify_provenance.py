@@ -31,7 +31,7 @@ Example
   python3 scripts/verify_provenance.py \\
       --pubkey update_signing.pub \\
       --statement provenance.intoto.json --sig provenance.intoto.json.sig \\
-      --expect-builder https://github.com/abneeshsingh21/neuroshell/.github/workflows/release.yml@refs/heads/main \\
+      --expect-builder https://github.com/ASWorks-Studios/neuroshell/.github/workflows/release.yml@refs/heads/main \\
       --artifact NeuroShell-linux-x86_64.tar.gz:./NeuroShell-linux-x86_64.tar.gz
 """
 
@@ -238,10 +238,13 @@ def main(argv: list[str] | None = None) -> int:
                    help="local artifact to check against the signed subject digest")
     v.set_defaults(which="verify")
 
-    args, rest = ap.parse_known_args(argv)
-    if getattr(args, "which", None) != "verify" and not rest:
-        # bare form without the 'verify' subcommand
-        args = ap.parse_args(["verify", *(argv or [])])
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv:
+        ap.print_help(sys.stderr)
+        return 2
+    if raw_argv[0] not in ("verify", "-h", "--help"):
+        raw_argv = ["verify", *raw_argv]
+    args = ap.parse_args(raw_argv)
 
     if not args.dsse and not args.statement:
         print("error: either --statement (with --sig) or --dsse is required",

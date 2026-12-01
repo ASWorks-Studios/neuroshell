@@ -1,0 +1,131 @@
+{
+  "tracked_files": 370,
+  "extensions": {
+    "": 12,
+    ".yml": 6,
+    ".md": 20,
+    ".txt": 5,
+    ".rb": 1,
+    ".py": 240,
+    ".png": 12,
+    ".ico": 1,
+    ".svg": 1,
+    ".ps1": 4,
+    ".cpp": 3,
+    ".hpp": 27,
+    ".rc": 1,
+    ".json": 11,
+    ".toml": 4,
+    ".bash": 2,
+    ".fish": 2,
+    ".zsh": 2,
+    ".db": 1,
+    ".jinja": 1,
+    ".xml": 1,
+    ".cs": 1,
+    ".sh": 5,
+    ".desktop": 1,
+    ".yaml": 3,
+    ".ini": 1,
+    ".bat": 1,
+    ".ts": 1
+  },
+  "python_files": 240,
+  "python_lines": 63696,
+  "largest_python_files": [
+    [
+      3975,
+      "main.py"
+    ],
+    [
+      2620,
+      "intelligence\\_phrase_data.py"
+    ],
+    [
+      2003,
+      "scripts\\train\\generate_dataset.py"
+    ],
+    [
+      1502,
+      "intelligence\\translator.py"
+    ],
+    [
+      1352,
+      "intelligence\\smart_open.py"
+    ],
+    [
+      1296,
+      "llm\\client.py"
+    ],
+    [
+      1113,
+      "core\\executor.py"
+    ],
+    [
+      911,
+      "intelligence\\safety.py"
+    ],
+    [
+      904,
+      "core\\history.py"
+    ],
+    [
+      820,
+      "core\\context.py"
+    ],
+    [
+      748,
+      "operations\\downloader.py"
+    ],
+    [
+      714,
+      "core\\ipc_server.py"
+    ]
+  ],
+  "parse_errors": [],
+  "duplicate_functions": [
+    {
+      "file": "core\\history.py",
+      "function": "_conn",
+      "lines": [
+        90,
+        94
+      ]
+    }
+  ],
+  "except_pass_count": 257,
+  "catalogs": {
+    "models\\native_ai\\canonical_recipes.json": {
+      "count": 36,
+      "categories": {
+        "DOCKER": 11,
+        "GIT": 9,
+        "PROCESS": 4,
+        "SYSTEM": 2,
+        "FILESYSTEM": 5,
+        "NETWORK": 3,
+        "K8S": 2
+      }
+    },
+    "data\\kaggle_dataset\\canonical_recipes.json": {
+      "count": 74,
+      "categories": {
+        "DOCKER": 11,
+        "GIT": 13,
+        "K8S": 2,
+        "POLYGLOT_DEV": 4,
+        "PROCESS": 4,
+        "SYSTEM": 2,
+        "FILESYSTEM": 5,
+        "NETWORK": 3,
+        "SYSADMIN_CORE": 3,
+        "RECON_SCANNING": 6,
+        "WEB_SECURITY": 6,
+        "PRIVESC": 6,
+        "CRACKING": 5,
+        "ORCHESTRATION": 4
+      }
+    }
+  },
+  "mypy_errors": 164
+}

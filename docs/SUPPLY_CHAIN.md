@@ -1,3 +1,10 @@
+> **Historical/design reference — not current release certification.**
+> Consult [the current documentation index](README.md),
+> [product scope](PRODUCT_DIRECTION.md), and
+> [launch assessment](GLOBAL_LAUNCH_READINESS_2026_11_11.md) first. Earlier
+> capability, performance, installation and availability claims below may be
+> superseded. Do not use retired browser, cloud or agent setup instructions.
+
 # NeuroShell Supply Chain — Threat Model, Verification & Release Runbook
 
 Status: **implemented in v5.18** (Phase 10 of `docs/ENGINEERING_ROADMAP.md`;
@@ -56,7 +63,7 @@ binary you already trust:
 ```
 export NS_PUB=<64-hex Ed25519 public key from a trusted source>
 TAG=v5.18.0
-BASE=https://github.com/abneeshsingh21/neuroshell/releases/download/$TAG
+BASE=https://github.com/ASWorks-Studios/neuroshell/releases/download/$TAG
 ```
 
 1. **Download** the artifact you want plus the evidence files
@@ -80,7 +87,7 @@ BASE=https://github.com/abneeshsingh21/neuroshell/releases/download/$TAG
    python3 scripts/verify_provenance.py verify \
        --pubkey "$NS_PUB" \
        --statement provenance.intoto.json --sig provenance.intoto.json.sig \
-       --expect-builder https://github.com/abneeshsingh21/neuroshell/.github/workflows/release.yml@refs/heads/main \
+       --expect-builder https://github.com/ASWorks-Studios/neuroshell/.github/workflows/release.yml@refs/heads/main \
        --artifact NeuroShell-linux-x86_64.tar.gz:./NeuroShell-linux-x86_64.tar.gz
    ```
    (`--artifact` recomputes the local file's SHA-256 and compares it against

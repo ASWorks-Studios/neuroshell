@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Universal Polyglot Code Runner Subsystem for NeuroShell.
 Automatically discovers installed compilers, interpreters, and runtime toolchains,
@@ -20,16 +20,16 @@ compiles source files when necessary, and executes them with interactive streami
 
 from __future__ import annotations
 
-import argparse
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 
 # Ensure neuroshell root is on sys.path
 _NEUROSHELL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -93,10 +93,13 @@ class UniversalCodeRunner:
         ".swift": "swift",
         ".zig": "zig",
         ".sh": "bash",
+        ".bat": "batch",
+        ".cmd": "batch",
+        ".ps1": "powershell",
     }
 
     def __init__(self, cwd: Path | str | None = None):
-        self.cwd = Path(cwd) if cwd else Path.cwd()
+        self.cwd = (Path(cwd) if cwd else Path.cwd()).resolve()
 
     def identify_language(self, file_path: Path | str) -> str:
         """Identify programming language from file extension."""
@@ -106,43 +109,49 @@ class UniversalCodeRunner:
 
     def _find_python(self) -> str:
         """Find the most specific Python binary (preferring active .venv)."""
-        candidates = [
-            self.cwd / ".venv" / "Scripts" / "python.exe",
-            self.cwd / "venv" / "Scripts" / "python.exe",
-            self.cwd / ".venv" / "bin" / "python",
-            self.cwd / "venv" / "bin" / "python",
-        ]
+        executable = 'Scripts/python.exe' if _IS_WINDOWS else 'bin/python'
+        candidates = [self.cwd / directory / executable for directory in ('.venv', 'venv')]
         for c in candidates:
-            if c.exists():
+            if c.is_file():
                 return str(c)
         return sys.executable or shutil.which("python") or shutil.which("python3") or "python"
 
     def _find_cpp_compiler(self) -> tuple[str, str]:
         """Locate available C++ compiler: g++, clang++, or MSVC cl.exe."""
-        if shutil.which("g++"):
-            return "g++", "gcc"
-        if shutil.which("clang++"):
-            return "clang++", "clang"
-        if shutil.which("cl"):
-            return "cl", "msvc"
+        for name, flavor in (('g++', 'gcc'), ('clang++', 'clang'), ('cl', 'msvc')):
+            if compiler := shutil.which(name):
+                return compiler, flavor
         return "", ""
 
     def _find_c_compiler(self) -> tuple[str, str]:
         """Locate available C compiler: gcc, clang, or MSVC cl.exe."""
-        if shutil.which("gcc"):
-            return "gcc", "gcc"
-        if shutil.which("clang"):
-            return "clang", "clang"
-        if shutil.which("cl"):
-            return "cl", "msvc"
+        for name, flavor in (('gcc', 'gcc'), ('clang', 'clang'), ('cl', 'msvc')):
+            if compiler := shutil.which(name):
+                return compiler, flavor
         return "", ""
 
     def run(self, target_file: str, args: list[str] | None = None, interactive: bool = True) -> ExecutionResult:
         """Compile and execute any supported programming language file."""
-        args = args or []
+        if args is None:
+            args = []
+        if (not isinstance(args, Sequence) or isinstance(args, (str, bytes))
+                or not all(isinstance(arg, str) and '\x00' not in arg for arg in args)):
+            return ExecutionResult(False, 1, '', '', error='Program arguments must be a list of strings without NUL')
+        try:
+            return self._run_source(target_file, args, interactive)
+        except (OSError, ValueError) as exc:
+            return ExecutionResult(False, 1, self.identify_language(target_file), '', error=str(exc))
+
+    def _run_source(self, target_file: str, args: list[str], interactive: bool) -> ExecutionResult:
+        from core.scope_client import require_scope
+        require_scope('unconfined', 'source programs and compiler subprocesses')
         path = (self.cwd / target_file).resolve() if not os.path.isabs(target_file) else Path(target_file).resolve()
 
-        if not path.exists():
+        if not path.exists() and not path.suffix and path.parent.is_dir():
+            candidates = [p for p in path.parent.iterdir() if p.is_file() and p.stem == path.name]
+            if len(candidates) == 1:
+                path = candidates[0].resolve()
+        if not path.is_file():
             print(f"\n  {C_RED}❌ Source file not found: {C_BOLD}{target_file}{C_RESET}\n")
             return ExecutionResult(
                 success=False,
@@ -155,12 +164,20 @@ class UniversalCodeRunner:
         lang = self.identify_language(path)
         if lang == "unknown":
             print(f"\n  {C_YELLOW}⚠ Unknown file extension for: {C_BOLD}{path.name}{C_RESET}\n")
-            # Fallback to direct shell execution
-            return self._run_command(f'"{path}" {" ".join(args)}', lang="unknown", interactive=interactive)
+            return self._run_command([str(path), *args], language="unknown", interactive=interactive)
 
         print(f"\n  {C_BOLD}{C_CYAN}⚡ Polyglot Runner:{C_RESET} {C_WHITE}{path.name}{C_RESET} [{C_MAGENTA}{lang.upper()}{C_RESET}]")
 
-        if lang == "python":
+        if lang == "batch":
+            if not _IS_WINDOWS:
+                return ExecutionResult(False, 127, lang, "", error="CMD batch files require Windows")
+            return self._run_command([str(path), *args], language="batch", interactive=interactive)
+        elif lang == "powershell":
+            runtime = shutil.which('pwsh') or shutil.which('powershell')
+            if not runtime:
+                return ExecutionResult(False, 127, lang, "", error="PowerShell runtime not found")
+            return self._run_command([runtime, '-NoProfile', '-File', str(path), *args], language=lang, interactive=interactive)
+        elif lang == "python":
             return self._run_python(path, args, interactive=interactive)
         elif lang == "cpp":
             return self._run_cpp(path, args, interactive=interactive)
@@ -189,10 +206,7 @@ class UniversalCodeRunner:
 
     def _run_python(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         py = self._find_python()
-        cmd = f'"{py}" "{path}"'
-        if args:
-            cmd += " " + " ".join(args)
-        return self._run_command(cmd, language="python", interactive=interactive)
+        return self._run_command([py, str(path), *args], language="python", interactive=interactive)
 
     def _run_cpp(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         compiler, flavor = self._find_cpp_compiler()
@@ -201,24 +215,21 @@ class UniversalCodeRunner:
             return ExecutionResult(False, 1, "cpp", "", error="No C++ compiler found")
 
         bin_name = path.stem + (".exe" if _IS_WINDOWS else "")
-        bin_path = path.parent / bin_name
+        with tempfile.TemporaryDirectory(prefix="nsrun_") as tmpdir:
+            bin_path = Path(tmpdir) / bin_name
+            print(f"  {C_DIM}Compiling with {compiler} (C++20)...{C_RESET}")
+            if flavor in ("gcc", "clang"):
+                compile_cmd = [compiler, "-std=c++20", "-O2", str(path), "-o", str(bin_path)]
+            else:  # MSVC
+                compile_cmd = [compiler, "/EHsc", "/std:c++20", str(path), f"/Fe:{bin_path}", f"/Fo:{tmpdir}{os.sep}"]
 
-        print(f"  {C_DIM}Compiling with {compiler} (C++20)...{C_RESET}")
-        if flavor in ("gcc", "clang"):
-            compile_cmd = [compiler, "-std=c++20", "-O2", str(path), "-o", str(bin_path)]
-        else:  # MSVC
-            compile_cmd = [compiler, "/EHsc", "/std:c++20", str(path), f"/Fe:{bin_path}"]
+            comp_proc = subprocess.run(compile_cmd, cwd=str(path.parent), capture_output=True, text=True)
+            if comp_proc.returncode != 0:
+                print(f"  {C_RED}❌ Compilation failed:{C_RESET}\n{comp_proc.stderr or comp_proc.stdout}")
+                return ExecutionResult(False, comp_proc.returncode, "cpp", " ".join(compile_cmd), error=comp_proc.stderr or comp_proc.stdout, compiler_used=compiler)
 
-        comp_proc = subprocess.run(compile_cmd, cwd=str(path.parent), capture_output=True, text=True)
-        if comp_proc.returncode != 0:
-            print(f"  {C_RED}❌ Compilation failed:{C_RESET}\n{comp_proc.stderr or comp_proc.stdout}")
-            return ExecutionResult(False, comp_proc.returncode, "cpp", " ".join(compile_cmd), error=comp_proc.stderr or comp_proc.stdout, compiler_used=compiler)
-
-        print(f"  {C_GREEN}✔ Compiled successfully → {bin_name}{C_RESET}\n")
-        exec_cmd = f'"{bin_path}"'
-        if args:
-            exec_cmd += " " + " ".join(args)
-        return self._run_command(exec_cmd, language="cpp", compiler_used=compiler, interactive=interactive)
+            print(f"  {C_GREEN}✔ Compiled successfully → {bin_name}{C_RESET}\n")
+            return self._run_command([str(bin_path), *args], language="cpp", compiler_used=compiler, interactive=interactive)
 
     def _run_c(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         compiler, flavor = self._find_c_compiler()
@@ -227,24 +238,21 @@ class UniversalCodeRunner:
             return ExecutionResult(False, 1, "c", "", error="No C compiler found")
 
         bin_name = path.stem + (".exe" if _IS_WINDOWS else "")
-        bin_path = path.parent / bin_name
+        with tempfile.TemporaryDirectory(prefix="nsrun_") as tmpdir:
+            bin_path = Path(tmpdir) / bin_name
+            print(f"  {C_DIM}Compiling with {compiler}...{C_RESET}")
+            if flavor in ("gcc", "clang"):
+                compile_cmd = [compiler, "-O2", str(path), "-o", str(bin_path)]
+            else:  # MSVC
+                compile_cmd = [compiler, str(path), f"/Fe:{bin_path}", f"/Fo:{tmpdir}{os.sep}"]
 
-        print(f"  {C_DIM}Compiling with {compiler}...{C_RESET}")
-        if flavor in ("gcc", "clang"):
-            compile_cmd = [compiler, "-O2", str(path), "-o", str(bin_path)]
-        else:  # MSVC
-            compile_cmd = [compiler, str(path), f"/Fe:{bin_path}"]
+            comp_proc = subprocess.run(compile_cmd, cwd=str(path.parent), capture_output=True, text=True)
+            if comp_proc.returncode != 0:
+                print(f"  {C_RED}❌ Compilation failed:{C_RESET}\n{comp_proc.stderr or comp_proc.stdout}")
+                return ExecutionResult(False, comp_proc.returncode, "c", " ".join(compile_cmd), error=comp_proc.stderr or comp_proc.stdout, compiler_used=compiler)
 
-        comp_proc = subprocess.run(compile_cmd, cwd=str(path.parent), capture_output=True, text=True)
-        if comp_proc.returncode != 0:
-            print(f"  {C_RED}❌ Compilation failed:{C_RESET}\n{comp_proc.stderr or comp_proc.stdout}")
-            return ExecutionResult(False, comp_proc.returncode, "c", " ".join(compile_cmd), error=comp_proc.stderr or comp_proc.stdout, compiler_used=compiler)
-
-        print(f"  {C_GREEN}✔ Compiled successfully → {bin_name}{C_RESET}\n")
-        exec_cmd = f'"{bin_path}"'
-        if args:
-            exec_cmd += " " + " ".join(args)
-        return self._run_command(exec_cmd, language="c", compiler_used=compiler, interactive=interactive)
+            print(f"  {C_GREEN}✔ Compiled successfully → {bin_name}{C_RESET}\n")
+            return self._run_command([str(bin_path), *args], language="c", compiler_used=compiler, interactive=interactive)
 
     def _run_java(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         java = shutil.which("java")
@@ -253,10 +261,7 @@ class UniversalCodeRunner:
             return ExecutionResult(False, 1, "java", "", error="java not found")
 
         # In Java 11+, single files can be executed directly via `java <file>`
-        cmd = f'"{java}" "{path}"'
-        if args:
-            cmd += " " + " ".join(args)
-        return self._run_command(cmd, language="java", compiler_used="java", interactive=interactive)
+        return self._run_command([java, str(path), *args], language="java", compiler_used="java", interactive=interactive)
 
     def _run_rust(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         # Check if inside a Cargo project
@@ -265,9 +270,7 @@ class UniversalCodeRunner:
             cargo_toml = self.cwd / "Cargo.toml"
 
         if cargo_toml.exists() and shutil.which("cargo"):
-            cmd = "cargo run"
-            if args:
-                cmd += " -- " + " ".join(args)
+            cmd = ["cargo", "run", "--manifest-path", str(cargo_toml), "--", *args]
             return self._run_command(cmd, language="rust", compiler_used="cargo", interactive=interactive)
 
         rustc = shutil.which("rustc")
@@ -276,19 +279,16 @@ class UniversalCodeRunner:
             return ExecutionResult(False, 1, "rust", "", error="rustc not found")
 
         bin_name = path.stem + (".exe" if _IS_WINDOWS else "")
-        bin_path = path.parent / bin_name
+        with tempfile.TemporaryDirectory(prefix="nsrun_") as tmpdir:
+            bin_path = Path(tmpdir) / bin_name
+            print(f"  {C_DIM}Compiling with rustc...{C_RESET}")
+            comp_proc = subprocess.run([rustc, str(path), "-o", str(bin_path)], cwd=str(path.parent), capture_output=True, text=True)
+            if comp_proc.returncode != 0:
+                print(f"  {C_RED}❌ Compilation failed:{C_RESET}\n{comp_proc.stderr or comp_proc.stdout}")
+                return ExecutionResult(False, comp_proc.returncode, "rust", f"rustc {path.name}", error=comp_proc.stderr, compiler_used="rustc")
 
-        print(f"  {C_DIM}Compiling with rustc...{C_RESET}")
-        comp_proc = subprocess.run([rustc, str(path), "-o", str(bin_path)], cwd=str(path.parent), capture_output=True, text=True)
-        if comp_proc.returncode != 0:
-            print(f"  {C_RED}❌ Compilation failed:{C_RESET}\n{comp_proc.stderr or comp_proc.stdout}")
-            return ExecutionResult(False, comp_proc.returncode, "rust", f"rustc {path.name}", error=comp_proc.stderr, compiler_used="rustc")
-
-        print(f"  {C_GREEN}✔ Compiled successfully → {bin_name}{C_RESET}\n")
-        exec_cmd = f'"{bin_path}"'
-        if args:
-            exec_cmd += " " + " ".join(args)
-        return self._run_command(exec_cmd, language="rust", compiler_used="rustc", interactive=interactive)
+            print(f"  {C_GREEN}✔ Compiled successfully → {bin_name}{C_RESET}\n")
+            return self._run_command([str(bin_path), *args], language="rust", compiler_used="rustc", interactive=interactive)
 
     def _run_go(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         go = shutil.which("go")
@@ -296,25 +296,20 @@ class UniversalCodeRunner:
             print(f"  {C_RED}❌ Go compiler not found. Install Go via https://go.dev{C_RESET}\n")
             return ExecutionResult(False, 1, "go", "", error="go not found")
 
-        cmd = f'"{go}" run "{path}"'
-        if args:
-            cmd += " " + " ".join(args)
-        return self._run_command(cmd, language="go", compiler_used="go", interactive=interactive)
+        return self._run_command([go, 'run', str(path), *args], language="go", compiler_used="go", interactive=interactive)
 
     def _run_typescript(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         runner = shutil.which("tsx") or shutil.which("ts-node") or shutil.which("bun") or shutil.which("deno")
         if runner:
-            runner_name = Path(runner).stem
-            cmd = f'"{runner}" "{path}"' if runner_name != "deno" else f'"{runner}" run -A "{path}"'
-        elif shutil.which("npx"):
-            cmd = f'npx tsx "{path}"'
+            runner_name = Path(runner).stem.lower()
+            cmd = [runner, str(path)] if runner_name != "deno" else [runner, 'run', str(path)]
+        elif npx := shutil.which("npx"):
+            cmd = [npx, '--no-install', 'tsx', str(path)]
         else:
             print(f"  {C_RED}❌ TypeScript runtime not found. Install tsx via 'npm install -g tsx'.{C_RESET}\n")
             return ExecutionResult(False, 1, "typescript", "", error="tsx/ts-node not found")
 
-        if args:
-            cmd += " " + " ".join(args)
-        return self._run_command(cmd, language="typescript", interactive=interactive)
+        return self._run_command([*cmd, *args], language="typescript", interactive=interactive)
 
     def _run_javascript(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         node = shutil.which("node") or shutil.which("bun") or shutil.which("deno")
@@ -322,10 +317,8 @@ class UniversalCodeRunner:
             print(f"  {C_RED}❌ Node.js not found. Install Node from https://nodejs.org{C_RESET}\n")
             return ExecutionResult(False, 1, "javascript", "", error="node not found")
 
-        cmd = f'"{node}" "{path}"'
-        if args:
-            cmd += " " + " ".join(args)
-        return self._run_command(cmd, language="javascript", interactive=interactive)
+        cmd = [node, 'run', str(path)] if Path(node).stem.lower() == 'deno' else [node, str(path)]
+        return self._run_command([*cmd, *args], language="javascript", interactive=interactive)
 
     def _run_csharp(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         dotnet = shutil.which("dotnet")
@@ -333,9 +326,12 @@ class UniversalCodeRunner:
             print(f"  {C_RED}❌ .NET SDK not found. Install .NET SDK from https://dotnet.microsoft.com{C_RESET}\n")
             return ExecutionResult(False, 1, "csharp", "", error="dotnet not found")
 
-        cmd = f'"{dotnet}" run'
-        if args:
-            cmd += " -- " + " ".join(args)
+        projects = sorted(path.parent.glob('*.csproj'))
+        if not projects and path.parent != self.cwd:
+            projects = sorted(self.cwd.glob('*.csproj'))
+        if len(projects) != 1:
+            return ExecutionResult(False, 1, 'csharp', '', error='Specify a C# source in an unambiguous .csproj project')
+        cmd = [dotnet, 'run', '--project', str(projects[0]), '--', *args]
         return self._run_command(cmd, language="csharp", interactive=interactive)
 
     def _run_kotlin(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
@@ -351,10 +347,7 @@ class UniversalCodeRunner:
             print(f"  {C_RED}❌ Kotlin compilation failed:{C_RESET}\n{comp.stderr}")
             return ExecutionResult(False, comp.returncode, "kotlin", "kotlinc", error=comp.stderr)
 
-        cmd = f'"{java}" -jar "{jar_path}"'
-        if args:
-            cmd += " " + " ".join(args)
-        return self._run_command(cmd, language="kotlin", interactive=interactive)
+        return self._run_command([java, '-jar', str(jar_path), *args], language="kotlin", interactive=interactive)
 
     def _run_dart(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         dart = shutil.which("dart")
@@ -362,10 +355,7 @@ class UniversalCodeRunner:
             print(f"  {C_RED}❌ Dart SDK not found. Install Dart from https://dart.dev{C_RESET}\n")
             return ExecutionResult(False, 1, "dart", "", error="dart not found")
 
-        cmd = f'"{dart}" run "{path}"'
-        if args:
-            cmd += " " + " ".join(args)
-        return self._run_command(cmd, language="dart", interactive=interactive)
+        return self._run_command([dart, 'run', str(path), *args], language="dart", interactive=interactive)
 
     def _run_script_lang(self, lang: str, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         binary = shutil.which(lang)
@@ -373,39 +363,33 @@ class UniversalCodeRunner:
             print(f"  {C_RED}❌ Runtime for '{lang}' not found on PATH.{C_RESET}\n")
             return ExecutionResult(False, 1, lang, "", error=f"{lang} runtime not found")
 
-        cmd = f'"{binary}" "{path}"'
-        if args:
-            cmd += " " + " ".join(args)
-        return self._run_command(cmd, language=lang, interactive=interactive)
+        cmd = [binary, 'run', str(path), '--'] if lang == 'zig' else [binary, str(path)]
+        return self._run_command([*cmd, *args], language=lang, interactive=interactive)
 
-    def _run_command(self, cmd: str, language: str = "", compiler_used: str = "", interactive: bool = True) -> ExecutionResult:
+    def _run_command(self, cmd: Sequence[str], language: str = "", compiler_used: str = "", interactive: bool = True) -> ExecutionResult:
+        display = ''
         try:
-            if interactive:
-                # Direct interactive passthrough for full stdin/stdout terminal fidelity
-                proc = subprocess.run(cmd, shell=True, cwd=str(self.cwd))
-                success = proc.returncode == 0
-                return ExecutionResult(
-                    success=success,
-                    exit_code=proc.returncode,
-                    language=language,
-                    command_executed=cmd,
-                    compiler_used=compiler_used,
-                )
-            else:
-                proc = subprocess.run(cmd, shell=True, cwd=str(self.cwd), capture_output=True, text=True)
-                success = proc.returncode == 0
-                return ExecutionResult(
-                    success=success,
-                    exit_code=proc.returncode,
-                    language=language,
-                    command_executed=cmd,
-                    output=proc.stdout or "",
-                    error=proc.stderr or "",
-                    compiler_used=compiler_used,
-                )
+            from core.scope_client import require_scope
+            require_scope('unconfined', 'source programs and compiler subprocesses')
+            if isinstance(cmd, str) or not cmd or not all(isinstance(arg, str) and '\x00' not in arg for arg in cmd):
+                raise ValueError('Program execution requires a literal argument list')
+            argv: str | list[str] = list(cmd)
+            display = subprocess.list2cmdline(cmd) if _IS_WINDOWS else shlex.join(cmd)
+            if _IS_WINDOWS and Path(cmd[0]).suffix.lower() in {'.cmd', '.bat'}:
+                # CMD is required for batch files, but never interpolate an
+                # unquoted argument or allow percent/delayed expansion.
+                if any(any(c in arg for c in '%!"\r\n') for arg in cmd):
+                    raise ValueError('Argument cannot be represented literally in CMD')
+                interpreter = os.environ.get('COMSPEC', 'cmd.exe')
+                literal = ' '.join('"' + arg + '"' for arg in cmd)
+                argv = subprocess.list2cmdline([interpreter]) + ' /d /v:off /s /c "' + literal + '"'
+            proc = subprocess.run(argv, shell=False, cwd=str(self.cwd), capture_output=not interactive,
+                                  text=True, encoding='utf-8', errors='replace')
+            return ExecutionResult(proc.returncode == 0, proc.returncode, language, display,
+                                   output=proc.stdout or '', error=proc.stderr or '', compiler_used=compiler_used)
         except Exception as exc:
             print(f"\n  {C_RED}❌ Execution error: {exc}{C_RESET}\n")
-            return ExecutionResult(False, 1, language, cmd, error=str(exc), compiler_used=compiler_used)
+            return ExecutionResult(False, 1, language, display, error=str(exc), compiler_used=compiler_used)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -419,6 +403,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     runner = UniversalCodeRunner()
     result = runner.run(target_file, child_args, interactive=True)
+    if not result.success and result.error:
+        print(result.error, file=sys.stderr)
     return 0 if result.success else result.exit_code
 
 

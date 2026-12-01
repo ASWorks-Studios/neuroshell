@@ -19,11 +19,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.mcp_server import (  # noqa: E402
+    TOOL_DEFINITIONS,
     MCPAuditLog,
     MCPServer,
-    TOOL_DEFINITIONS,
 )
-
 
 # ─────────────────────────────────────────────────────────────
 # Helpers
@@ -171,7 +170,7 @@ class TestExecute:
         assert victim.exists()  # phase 1 must not touch the filesystem
 
         payload, is_error = tool(server, "neuroshell_execute",
-                                 {"command": cmd, "confirm": True})
+                                 {"command": cmd, "confirm": True, "approval_ticket": payload['approval_ticket']})
         assert not is_error
         assert payload["exit_code"] == 0
         assert not victim.exists()  # phase 2 actually ran
@@ -297,8 +296,8 @@ class TestAuditChain:
         victim = tmp_path / "d"
         victim.mkdir()
         cmd = f"rm -rf {victim}"
-        tool(server, "neuroshell_execute", {"command": cmd})
-        tool(server, "neuroshell_execute", {"command": cmd, "confirm": True})
+        preview, _ = tool(server, "neuroshell_execute", {"command": cmd})
+        tool(server, "neuroshell_execute", {"command": cmd, "confirm": True, 'approval_ticket': preview['approval_ticket']})
         entries = [json.loads(l) for l in
                    server.audit.path.read_text().strip().splitlines()]
         decisions = [e["decision"] for e in entries]

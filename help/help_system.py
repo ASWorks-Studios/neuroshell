@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Help System
 Interactive tutorial and contextual help with smart hints.
@@ -23,20 +23,23 @@ class HelpSystem:
     TOPICS = {
         "translate": HelpEntry(
             topic="translate",
-            title="Natural Language Translation",
-            content="Type in plain English and NeuroShell will convert it to a shell command.\n"
-                    "The NLP layer classifies your intent instantly, then the LLM translates complex requests.",
+            title="Natural Language Translation (Dual-Engine v2)",
+            content="Type in plain English and NeuroShell converts it 100% offline.\n"
+                    "Tier-1 BGE-Small INT8 ONNX matches 314 actions across 5 ecosystems in ~5ms,\n"
+                    "while Tier-2 Qwen2.5-Coder-0.5B handles open-ended requests and 2-4 step plans.\n"
+                    "Use [y] Run, [e] Edit, [x] Explain, or [n] Cancel to review proposals safely.",
             examples=[
-                '"show me big files" → find . -size +100M',
-                '"compress this folder" → tar -czf folder.tar.gz folder/',
-                '"find all TODO comments" → grep -rn "TODO" .',
+                '"show top 7 cpu processes" -> Get-Process / ps sorted by CPU',
+                '"compress folder logs into backup.tar.gz" -> tar -czf backup.tar.gz logs',
+                '"create directory logs and check git status" -> Safe 2-step plan',
             ],
         ),
         "fix": HelpEntry(
             topic="fix",
-            title="Error Auto-Fix",
-            content="When a command fails, type 'fix' and NeuroShell will analyze the error\n"
-                    "and suggest a fix. Previously successful fixes are cached for instant reuse.",
+            title="Smart Error Shield & Fixer LoRA",
+            content="When a command fails, type 'fix' and NeuroShell diagnoses the error\n"
+                    "locally using fast pattern classifiers and the 0ms hot-swap Fixer LoRA.\n"
+                    "All suggested repairs are screened by the Safety Shield before confirmation.",
             examples=[
                 'Type "fix" after any error',
                 'Type "fix last error" for explicit fix request',
@@ -44,22 +47,25 @@ class HelpSystem:
         ),
         "safety": HelpEntry(
             topic="safety",
-            title="Safety System",
-            content="Three-layer safety checks EVERY command:\n"
+            title="4-Layer Safety System",
+            content="Every command (including edited [e] commands and multi-step plans) passes 4 safety checks:\n"
                     "1. Pattern matching (instant): blocks rm -rf /, format C:, fork bombs\n"
-                    "2. Regex analysis (ms): flags destructive commands for confirmation\n"
-                    "3. LLM analysis (only when ambiguous): deep safety check",
+                    "2. Pipe & subshell analysis: flags unsafe redirections and chaining\n"
+                    "3. Blast-radius preview: counts affected files/MB before deletion\n"
+                    "4. RBAC Policy & Argument Fidelity: preserves exact counts/paths and enforces scope",
             examples=[
-                'rm -rf / → ⛔ BLOCKED',
-                'rm file.txt → ⚠️ CAUTION: File deletion [Y/n]',
-                'ls -la → ✅ SAFE',
+                'rm -rf / -> BLOCKED',
+                'rm file.txt -> CAUTION: File deletion [y/e/x/n]',
+                'ls -la -> SAFE',
             ],
         ),
         "explain": HelpEntry(
             topic="explain",
-            title="Command Explainer",
-            content="Use 'explain: <command>' to get a detailed breakdown of any command.",
+            title="Offline Command Explainer (Explainer LoRA)",
+            content="Press [x] at any interactive review prompt or use 'explain: <command>'\n"
+                    "to get an offline breakdown of flags and risks via the 0ms Explainer LoRA.",
             examples=[
+                'Press [x] on [y] Run [e] Edit [x] Explain [n] Cancel',
                 'explain: tar -xzf archive.tar.gz',
                 'explain: chmod 755 script.sh',
             ],
@@ -75,11 +81,12 @@ class HelpSystem:
         ),
         "search": HelpEntry(
             topic="search",
-            title="Semantic Search",
-            content="Search your command history by meaning, not keywords.\n"
-                    "Uses AI embeddings to find commands even with different wording.",
+            title="Semantic Search & Personal Cache",
+            content="Search command history via SQLite FTS5 (Ctrl+R) or by meaning.\n"
+                    "Verified safe translations are stored in your Personal Semantic Cache\n"
+                    "using 384-d BGE-Small vectors with strict number and filename guards.",
             examples=[
-                'search: "that docker fix I used last week"',
+                'Press Ctrl+R for instant FTS5 fuzzy history search',
                 'search: "cleaning up disk space"',
             ],
         ),
@@ -113,15 +120,12 @@ class HelpSystem:
         ),
         "plugins": HelpEntry(
             topic="plugins",
-            title="Plugin Trust & Capabilities",
-            content="Plugins are trust-gated and capability-limited in production mode.\n"
-                    "Untrusted plugins are blocked by default unless explicitly trusted.\n"
-                    "Capabilities control what plugins may do (execute commands, register hooks).",
-            examples=[
-                'Set env: NEUROSHELL_ALLOW_UNTRUSTED_PLUGINS=false',
-                'Trust plugin by name/hash via PluginSystem API',
-                'Review loaded plugin capabilities in dashboard/logs',
-            ],
+            title="Legacy Python Plugins Retired",
+            content="In-process Python plugins and /plugins are retired.\n"
+                    "No plugin code is loaded; files and trust records are preserved.\n"
+                    "Use explicit reviewed project commands. The separate WASM runtime\n"
+                    "is not enabled by these commands and is not production-qualified.",
+            examples=['help plugins'],
         ),
         "deploy": HelpEntry(
             topic="deploy",
@@ -224,30 +228,30 @@ class OnboardingTutorial:
 
     STEPS = [
         {
-            "title": "Welcome to NeuroShell! 🧠",
-            "content": "I'm your AI-powered terminal. I understand English AND shell commands.",
-            "prompt": "Try typing: show me all files",
+            "title": "Welcome to NeuroShell!",
+            "content": "I am your local-first terminal. I understand PowerShell, CMD, Bash, Zsh, Git + gh, and plain English 100% offline.",
+            "prompt": "Try typing: show top 5 cpu processes",
         },
         {
-            "title": "Safety First 🛡️",
-            "content": "I check every command for safety. Dangerous commands get blocked automatically.",
+            "title": "Review & Safety First",
+            "content": "Every command passes the 4-layer Safety Shield. Use [y] Run, [e] Edit, [x] Explain, or [n] Cancel before mutating disk.",
             "prompt": "Try typing: rm -rf /   (don't worry, I'll block it!)",
         },
         {
-            "title": "Error Auto-Fix 🔧",
-            "content": "When something fails, I can analyze the error and suggest a fix.",
-            "prompt": 'Try running a command that fails, then type: fix',
+            "title": "Smart Error Shield",
+            "content": "When a command fails, NeuroShell analyzes stderr locally with pattern diagnostics and the 0ms Fixer LoRA.",
+            "prompt": "Try running a command that fails, then type: fix",
         },
         {
-            "title": "Command Explanation 📖",
-            "content": "I can break down any command into simple explanations.",
+            "title": "Offline Command Explanation",
+            "content": "Press [x] during interactive review or type 'explain: <cmd>' for an instant local breakdown of flags and risks.",
             "prompt": "Try typing: explain: tar -xzf archive.tar.gz",
         },
         {
-            "title": "You're Ready! 🚀",
-            "content": "Type 'help' anytime to see all features.\n"
-                       "Press F2 for the dashboard. Type 'undo' to rollback.\n"
-                       "I learn from your patterns — the more you use me, the smarter I get!",
+            "title": "You're Ready!",
+            "content": "Type '/help' anytime to see shortcuts, or '/status' for diagnostics.\n"
+                       "Type 'undo' to rollback recorded file mutations.\n"
+                       "Safe commands you approve are remembered in your Personal Semantic Cache!",
             "prompt": "",
         },
     ]

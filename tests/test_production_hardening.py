@@ -10,12 +10,12 @@ can never silently regress:
 2. Duplicate `shutdown()` definitions shadowing background-service cleanup.
 3. `Path` local shadowing → UnboundLocalError in `deploy promote`.
 4. `VoiceCommandEngine` / `NeuroShellAPI` NameError in command handlers.
-5. server.py using nonexistent `SafetyResult.risk` attribute.
+5. Shared safety assessment exposes `risk_level` (browser terminal retired).
 6. AutoDream `finally` block referencing undefined `e` / None callback.
 7. Slash router stripping quotes from `/clip copy` payloads on POSIX.
 8. Smart-open well-known folder resolution failing off-Windows.
 9. Version drift between `__version__.py` and `pyproject.toml`.
-10. Constant-time API-key comparison in server auth.
+10. Retired browser authorization routes are covered in test_server_api.py.
 """
 
 import ast
@@ -83,47 +83,16 @@ class TestMainModuleHygiene:
 # ─── 4: lazy extension class references ─────────────────────────────────────
 
 class TestExtensionReferences:
-    def test_voice_hint_uses_scoped_import(self):
-        """The voice-unavailable path must import VoiceCommandEngine locally."""
+    def test_retired_voice_does_not_import_or_advertise_an_engine(self):
         src = (ROOT / "main.py").read_text(encoding="utf-8")
-        # Every use of VoiceCommandEngine outside the loader must be preceded
-        # by an import in the same handler.
-        assert "from extensions.platform_features import VoiceCommandEngine" in src
+        assert "from extensions.platform_features import VoiceCommandEngine" not in src
+        assert "Voice transcription is retired" in src
+        assert "pip install SpeechRecognition" not in src
 
-    def test_api_hint_uses_scoped_import(self):
+    def test_retired_api_never_imports_or_advertises_server(self):
         src = (ROOT / "main.py").read_text(encoding="utf-8")
-        assert "from extensions.platform_features import NeuroShellAPI" in src
-
-
-# ─── 5 & 10: server.py contract ─────────────────────────────────────────────
-
-class TestServerContract:
-    def test_server_uses_risk_level_attribute(self):
-        """SafetyResult exposes `risk_level`, not `risk` — the old attribute
-        crashed every command sent over /ws/terminal."""
-        src = (ROOT / "server.py").read_text(encoding="utf-8")
-        assert re.search(r"safety_res\.risk_level", src)
-        assert not re.search(r"safety_res\.risk\b(?!_level)", src)
-
-    def test_server_uses_constant_time_token_comparison(self):
-        src = (ROOT / "server.py").read_text(encoding="utf-8")
-        assert "secrets.compare_digest" in src, (
-            "API-key check must be constant-time to avoid timing side channels"
-        )
-
-    def test_all_websocket_endpoints_are_gated(self):
-        """Every WebSocket endpoint must pass through the shared auth gate."""
-        src = (ROOT / "server.py").read_text(encoding="utf-8")
-        ws_endpoints = re.findall(r"@app\.websocket\([^)]*\)\s*\nasync def (\w+)", src)
-        assert len(ws_endpoints) >= 3
-        for name in ws_endpoints:
-            body = src.split(f"async def {name}")[1].split("@app.")[0]
-            assert "_authorize_websocket" in body, f"{name} is missing the auth gate"
-
-    def test_safety_result_has_no_risk_alias_needed(self):
-        from intelligence.safety import RiskLevel, SafetyResult
-        res = SafetyResult(risk_level=RiskLevel.SAFE, reason="ok")
-        assert res.risk_level is RiskLevel.SAFE
+        assert "NeuroShellAPI" not in src
+        assert "API running on" not in src
 
 
 # ─── 6: AutoDream finally-block regression ──────────────────────────────────
@@ -218,10 +187,7 @@ class TestVersionConsistency:
             data = toml.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
         from __version__ import __version__
-        assert data["project"]["version"] == __version__, (
-            "pyproject.toml and __version__.py must agree — release artifacts "
-            "were previously stamped with three different versions"
-        )
+        assert data["project"]["version"] == __version__
 
     def test_version_is_pep440_like(self):
         from __version__ import __version__, __version_info__

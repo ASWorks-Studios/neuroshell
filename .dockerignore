@@ -32,6 +32,8 @@ msix_staging
 store_icons
 vscode-extension
 native_host
+neuroshell-web
+artifacts
 Formula
 assets
 docs
@@ -39,3 +41,13 @@ tests
 test_*.py
 scripts/*.ps1
 scripts/*.bat
+*.obj
+*.exe
+*.pdb
+.coverage
+coverage_scope.json
+engagement_report.md
+
+# Model bundles are mounted explicitly after integrity validation
+models
+data/kaggle_dataset

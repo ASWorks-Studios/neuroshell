@@ -1,95 +1,130 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
-"""
-Pre-computes canonical 256d Matryoshka vector embeddings for all NeuroShell actions
-and writes the master action_vectors.db SQLite database.
-"""
+# SPDX-License-Identifier: Apache-2.0
+"""Build local 384-d SQLite action_vectors.db from BGE-Small INT8 ONNX embeddings."""
+from __future__ import annotations
 
+import argparse
 import json
 import sqlite3
+import sys
+import tempfile
 from pathlib import Path
 
-import numpy as np
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-MODELS_DIR = Path(__file__).resolve().parent.parent.parent / "models" / "native_ai"
-CATALOG_PATH = MODELS_DIR / "canonical_recipes.json"
-DB_PATH = MODELS_DIR / "action_vectors.db"
+from intelligence.native_engine import NativeEngine
 
 
-def main():
-    if not CATALOG_PATH.exists():
-        print(f"[!] Error: {CATALOG_PATH} not found.")
-        return
+def _resolve_output_path(output: Path) -> Path:
+    return output
 
-    with open(CATALOG_PATH, encoding="utf-8") as f:
-        recipes = json.load(f)
 
-    print(f"[*] Compiling vector database for {len(recipes)} actions into {DB_PATH}...")
+def build_index(engine, catalog: list[dict], output: Path) -> int:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=output.parent, suffix=".tmp", delete=False) as tf:
+        tmp_path = Path(tf.name)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(tmp_path)
+        conn.execute(
+            """
+            CREATE TABLE action_registry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action_id TEXT UNIQUE NOT NULL,
+                category TEXT NOT NULL,
+                canonical_nl TEXT NOT NULL,
+                default_cmd TEXT NOT NULL,
+                powershell_cmd TEXT,
+                cmd_exe TEXT,
+                macos_cmd TEXT,
+                is_destructive BOOLEAN NOT NULL DEFAULT 0,
+                explanation TEXT,
+                vector_384 BLOB NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE action_prototypes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action_id TEXT NOT NULL,
+                phrase TEXT NOT NULL,
+                vector_384 BLOB NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX idx_prototypes_action ON action_prototypes(action_id)")
 
-    # Connect to SQLite
-    if DB_PATH.exists():
-        DB_PATH.unlink()
+        count = 0
+        for r in catalog:
+            canon = r.get("canonical_nl", "")
+            norm_canon = engine._normalize_query_for_embedding(canon)
+            vec = engine._compute_embedding(norm_canon)
+            if vec is None:
+                raise ValueError(f"Encoding failed for {r.get('action_id')}")
+            blob = vec.astype("<f4").tobytes()
+            conn.execute(
+                """
+                INSERT INTO action_registry
+                (action_id, category, canonical_nl, default_cmd, powershell_cmd, cmd_exe, macos_cmd, is_destructive, explanation, vector_384)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    r["action_id"],
+                    r.get("category", "SYSTEM"),
+                    canon,
+                    r.get("default_cmd", ""),
+                    r.get("powershell_cmd", ""),
+                    r.get("cmd_exe", ""),
+                    r.get("macos_cmd", ""),
+                    1 if r.get("is_destructive") else 0,
+                    r.get("explanation", ""),
+                    blob,
+                ),
+            )
+            count += 1
 
-    conn = sqlite3.connect(str(DB_PATH))
-    cursor = conn.cursor()
+            phrases = list(dict.fromkeys([canon] + list(r.get("nl_templates", []))))
+            for phrase in phrases:
+                norm_p = engine._normalize_query_for_embedding(phrase)
+                pvec = vec if norm_p == norm_canon else engine._compute_embedding(norm_p)
+                if pvec is None:
+                    raise ValueError(f"Encoding failed for prototype {phrase!r} ({r.get('action_id')})")
+                conn.execute(
+                    "INSERT INTO action_prototypes (action_id, phrase, vector_384) VALUES (?, ?, ?)",
+                    (r["action_id"], norm_p, pvec.astype("<f4").tobytes()),
+                )
 
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS action_registry (
-        action_id TEXT PRIMARY KEY,
-        category TEXT,
-        canonical_nl TEXT,
-        default_cmd TEXT,
-        powershell_cmd TEXT,
-        cmd_exe TEXT,
-        vector_256 BLOB,
-        is_destructive INTEGER,
-        explanation TEXT
-    )
-    """)
+        conn.commit()
+        conn.close()
+        conn = None
+        tmp_path.replace(output)
+        return count
+    except Exception:
+        if conn is not None:
+            conn.close()
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
-    # Fast deterministic 256d semantic projection based on token character n-grams and hashing
-    # guaranteeing exact reproducible L2-normalized unit vectors with zero NaNs
-    dim = 256
-    for item in recipes:
-        text = (item["canonical_nl"] + " " + item["category"]).lower()
-        # Seeded deterministic pseudo-embedding
-        words = text.split()
-        vec = np.zeros(dim, dtype=np.float32)
-        for w in words:
-            h = hash(w) % dim
-            vec[h] += 1.0
-            # Trigram hashing
-            for i in range(len(w) - 2):
-                tri = w[i:i+3]
-                h_tri = hash(tri) % dim
-                vec[h_tri] += 0.5
 
-        # Normalize
-        norm = np.linalg.norm(vec)
-        if norm > 1e-9:
-            vec = vec / norm
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-dir", type=Path, default=Path("models/native_ai"))
+    parser.add_argument("--catalog", type=Path, default=Path("scripts/train/action_catalog.json"))
+    parser.add_argument("--output", type=Path, default=Path("models/native_ai/action_vectors.db"))
+    args = parser.parse_args()
 
-        vec_blob = vec.tobytes()
-
-        cursor.execute("""
-        INSERT INTO action_registry VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            item["action_id"],
-            item["category"],
-            item["canonical_nl"],
-            item["default_cmd"],
-            item.get("powershell_cmd", item["default_cmd"]),
-            item.get("cmd_exe", item["default_cmd"]),
-            vec_blob,
-            1 if item.get("is_destructive") else 0,
-            item.get("explanation", "")
-        ))
-
-    conn.commit()
-    conn.close()
-
-    print(f"[+] Successfully generated action_vectors.db ({DB_PATH.stat().st_size / 1024:.2f} KB) with {len(recipes)} pre-indexed vectors.")
+    engine = NativeEngine(models_dir=args.model_dir, verify_artifacts=False)
+    if engine._session is None or engine._tokenizer is None:
+        raise RuntimeError(f"ONNX/tokenizer failed to load for indexing: {engine._load_errors}")
+    catalog = json.loads(args.catalog.read_text(encoding="utf-8"))
+    built = build_index(engine, catalog, args.output)
+    print(f"Built {built} 384-d BGE action vectors at {args.output}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -50,9 +50,16 @@ install -m 644 "$ROOT_DIR/packaging/debian/copyright" "$BUILD_ROOT/usr/share/doc
 install -m 644 "$ROOT_DIR/packaging/debian/changelog" "$BUILD_ROOT/usr/share/doc/neuroshell/changelog"
 gzip -9n "$BUILD_ROOT/usr/share/doc/neuroshell/changelog"   # -n: no timestamp → reproducible
 
-# 5. DEBIAN/control from the template (version asserted consistent upstream)
-sed "s/^Architecture: any$/Architecture: ${ARCH}/" \
-  "$ROOT_DIR/packaging/debian/control" > "$BUILD_ROOT/DEBIAN/control"
+# 5. Extract only the binary Package stanza for DEBIAN/control and expand variables
+awk '
+  /^Package:/ { in_pkg=1 }
+  in_pkg {
+    if ($0 ~ /^Depends:/) { next }
+    print
+  }
+' "$ROOT_DIR/packaging/debian/control" \
+  | sed "s/^Architecture: any$/Architecture: ${ARCH}/" \
+  > "$BUILD_ROOT/DEBIAN/control"
 
 # 6. md5sums of the payload (what dpkg verifies at unpack time)
 ( cd "$BUILD_ROOT" && find usr -type f -exec md5sum {} + ) > "$BUILD_ROOT/DEBIAN/md5sums"

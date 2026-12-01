@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Test Suite for NeuroShell Universal App Uninstaller, Asset Deleter Subsystem,
 and Plain-English Error Shield with Actionable Smart Auto-Fixes.
@@ -34,11 +34,14 @@ class TestUniversalUninstaller:
 
     def test_discover_with_query_filtering(self):
         uninstaller = UniversalUninstaller()
-        # Query known system or common terms
-        query_results = uninstaller.discover_installed_apps("windows")
-        assert isinstance(query_results, list)
-        for app in query_results:
-            assert "windows" in app.name.lower() or "windows" in app.publisher.lower()
+        # Package-manager search may return unrelated rows; filter centrally.
+        backend_rows = [InstalledApp("Windows Terminal"), InstalledApp("App Installer"),
+                        InstalledApp("Kit", publisher="Windows Tools")]
+        with patch("operations.uninstaller._IS_WINDOWS", True), \
+             patch.object(uninstaller, "_query_windows_registry_apps", return_value=[]), \
+             patch.object(uninstaller, "_query_winget_apps", return_value=backend_rows):
+            results = uninstaller.discover_installed_apps("windows")
+        assert [app.name for app in results] == ["Windows Terminal", "Kit"]
 
     def test_print_app_list_runs_without_exceptions(self, capsys):
         uninstaller = UniversalUninstaller()

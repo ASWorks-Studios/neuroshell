@@ -60,6 +60,26 @@ name/
 neuroshell-web/
 .sixth/
 
-# Native AI Model Weights (Large binaries >100MB tracked in releases/Kaggle)
+# Native AI Model Weights & Runtime (Large binaries tracked in releases/Kaggle)
 *.onnx
 *.onnx.data
+*.gguf
+bin/llama/
+data/kaggle_*/
+
+# Generated native objects and local analysis reports
+*.o
+coverage_scope.json
+coverage.json
+coverage.xml
+htmlcov/
+
+# Local docs, scratch & desktop build artifacts
+*.docx
+scratch/
+artifacts/
+engagement_report.md
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+!bin/llama/.keep

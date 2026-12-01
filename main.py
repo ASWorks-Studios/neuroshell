@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 #!/usr/bin/env python3
 """
 NeuroShell v4 — AI-Powered Terminal
@@ -12,6 +12,7 @@ Usage:
 import atexit
 import os
 import platform
+import re
 import shlex
 import signal
 import sys
@@ -19,9 +20,20 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from core.scope_guard import ScopeGuard
 
 # Ensure project root is in path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 from config import NEUROSHELL_DIR, load_config
 
@@ -56,7 +68,7 @@ class NeuroShell:
     - Crash recovery with atexit
     """
 
-    def __init__(self):
+    def __init__(self, *, start_ipc: bool = True):
 
         # ── Fast path: config + session state (<0.5s) ──
         self.config = load_config()
@@ -72,16 +84,12 @@ class NeuroShell:
         self._running = True
         self._command_count = 0
         self.mode = "Builder"
-        self.edition = os.environ.get("NEUROSHELL_EDITION", "standard").lower()
-        if "--cyber" in sys.argv:
-            self.edition = "cyber"
-        self.cyber_scope = None
-        self.target_graph = None
-        self.rag_engine = None
-        self.recursive_learner = None
+        # Cyber edition is retired; NeuroShell Standard is the single active edition.
+        self.edition = "standard"
+        self.cyber_scope: ScopeGuard | None = None
 
         # Conversation memory for follow-ups
-        self._conversation_context = []  # last N (input, command, result) tuples
+        self._conversation_context: list[dict[str, Any]] = []
         self._MAX_MEMORY = 5
         self._FOLLOWUP_WORDS = {
             "now", "also", "then", "those", "that", "these",
@@ -92,6 +100,7 @@ class NeuroShell:
         # ── Background loading gate ──
         self._modules_ready = threading.Event()
         self._load_error = None
+        self._start_ipc = start_ipc
 
         # Start heavy loading in background
         self._loader_thread = threading.Thread(
@@ -102,18 +111,36 @@ class NeuroShell:
     def _wait_for_modules(self, timeout: float = 30.0) -> bool:
         """Block until heavy modules are loaded. Returns True if ready."""
         if self._modules_ready.is_set():
-            return True
-        print("  ⏳ Loading modules...", end="", flush=True)
+            return self._load_error is None
+        try:
+            print("  ⏳ Loading modules...", end="", flush=True)
+        except Exception:
+            pass
         ready = self._modules_ready.wait(timeout=timeout)
-        if ready:
-            print(" ✅")
-        else:
-            print(" ⚠️ timeout")
-        return ready
+        try:
+            if ready:
+                print(" ✅")
+            else:
+                print(" ⚠️ timeout")
+        except Exception:
+            pass
+        return ready and self._load_error is None
 
     def wait_for_modules(self, timeout: float = 30.0) -> bool:
         """Block until heavy modules are loaded. Returns True if ready."""
         return self._wait_for_modules(timeout=timeout)
+
+    def _working_directory(self) -> str:
+        from core.request_context import requested_directory
+        requested = requested_directory()
+        if requested is not None:
+            return requested
+        directory = getattr(getattr(self, 'executor', None), 'cwd', None)
+        return directory if isinstance(directory, str) else os.getcwd()
+
+    def _working_path(self, value: str) -> Path:
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else Path(self._working_directory()) / path
 
     def _load_heavy_modules(self):
         """Load all heavy modules in background thread."""
@@ -133,7 +160,10 @@ class NeuroShell:
 
             class _DefaultConsoleUI:
                 def print_info(self, msg, **kw): print(msg)
-                def print_error(self, msg, **kw): print(msg)
+                def print_error(self, msg, **kw):
+                    from core.request_context import record_command_error
+                    record_command_error(msg)
+                    print(msg)
                 def print_success(self, msg, **kw): print(msg)
                 def print_warning(self, msg, **kw): print(msg)
                 def print_result(self, cmd, res, **kw):
@@ -157,8 +187,10 @@ class NeuroShell:
             self.metrics = MetricsTracker()
 
             # ── LLM ──────────────────────────────────────
-            from llm.client import LLMClient
-            self.llm = LLMClient(self.config)
+            from core.runtime_settings import RuntimeSettings
+            from llm.runtime import LLMRuntime
+            self.llm = LLMRuntime(self.config)
+            self.runtime_settings = RuntimeSettings(self.config, self.llm)
 
             # ── NLP Fast Layer ───────────────────────────
             from nlp.entity_extractor import EntityExtractor
@@ -171,7 +203,6 @@ class NeuroShell:
 
             # ── Intelligence ─────────────────────────────
             import intelligence.pii_scrubber as _pii_scrubber
-            from intelligence.agent import AgentPlanner
             from intelligence.autocomplete import Autocomplete
             from intelligence.bookmarks import BookmarkManager
             from intelligence.chain_builder import ChainBuilder
@@ -200,7 +231,7 @@ class NeuroShell:
             self.chain_builder = ChainBuilder(self.llm, self.translator)
             self.project_detector = ProjectDetector()
             self.bookmarks = BookmarkManager(self.history)
-            self.agent = AgentPlanner(self.llm, self.executor, self.safety)
+            self.agent = None
             self.script_generator = ScriptGenerator(self.llm)
             self.phrase_dict = PhraseDictionary()
             self.offline_fallback = OfflineFallbackManager(self.config)
@@ -227,7 +258,6 @@ class NeuroShell:
             from extensions.auto_docs import AutoDocsGenerator
             from extensions.clipboard import ClipboardManager
             from extensions.config_editor import ConfigEditor
-            from extensions.plugin_system import PluginSystem
             from extensions.session_recorder import SessionRecorder
             from extensions.workspace_profiles import WorkspaceProfileManager
             from intelligence.deep_search import DeepSearch
@@ -235,13 +265,13 @@ class NeuroShell:
             from intelligence.smart_suggestions import SmartSuggester
             from llm.model_manager import ModelManager
             from operations.data_governance import DataGovernanceManager
-            from operations.git_ops import GitOps, GitTool
+            from operations.git_ops import GitOps
             from operations.update_manager import UpdateManager
 
             self.alias_manager = AliasManager()
             self.env_manager = EnvManager()
-            self.model_manager = ModelManager(self.config, self.llm)
-            self.config_editor = ConfigEditor(self.config)
+            self.model_manager = ModelManager(self.config, self.llm, self.runtime_settings)
+            self.config_editor = ConfigEditor(self.config, self.runtime_settings)
             self.command_timer = CommandTimer(self.executor)
             self.docs_generator = AutoDocsGenerator(self.history, None)
             self.smart_suggester = SmartSuggester(self.history, self.context)
@@ -249,71 +279,24 @@ class NeuroShell:
             self.ext_clipboard = ClipboardManager()
             self.ext_recorder = SessionRecorder()
             self.workspace_profiles = WorkspaceProfileManager()
-            self.plugin_system = PluginSystem()
             self.data_governance = DataGovernanceManager(NEUROSHELL_DIR / "logs", NEUROSHELL_DIR / "audit")
             self.update_manager = UpdateManager(NEUROSHELL_DIR / "release")
             self.git_ops = GitOps()
             self.deep_search = DeepSearch()
 
             # ── Cyber & Intelligence Engines ─────────────
-            from intelligence.rag_engine import DualRAGEngine
-            from intelligence.recursive_learner import RecursiveLearner
-            from editions.cyber.scope_guard import ScopeGuard
-            from editions.cyber.target_graph import TargetGraph
+            from core.scope_guard import ScopeGuard
 
-            self.rag_engine = DualRAGEngine()
-            self.recursive_learner = RecursiveLearner()
             self.cyber_scope = ScopeGuard()
-            self.target_graph = TargetGraph()
+            from core.session_state import SessionState
+            self.session_state = SessionState(self)
 
             # ── Phase 7 Agentic Features ─────────────────
-            from intelligence.coordinator import Coordinator
-            from intelligence.memory.session_memory import SessionMemory
             from intelligence.modes.plan_mode import PlanModeController
-            from intelligence.swarm import SwarmOrchestrator
-            from intelligence.tools.mode_tools import ModeTool
-            from intelligence.tools.task_tools import TaskSystemTool
-            from intelligence.tools.teammate_tool import TeammateTool
 
-            self.session_memory = SessionMemory(max_turns=15)
-            self.mcp_client = None
-            self.lsp_client = None
-
-            try:
-                from intelligence.mcp.mcp_client import MCPClient
-                from intelligence.tools.mcp_tool import MCPTool
-                self.mcp_client = MCPClient("http://localhost:8000")
-            except Exception:
-                pass
-
-            try:
-                from intelligence.lsp.lsp_client import LSPClient
-                from intelligence.tools.lsp_tool import LSPTool
-                self.lsp_client = LSPClient(["python", "-m", "pylsp"])
-            except Exception:
-                pass
-
-            from intelligence.tasks.task_manager import TaskManager
-            self.task_manager = TaskManager()
-
-            self.coordinator = Coordinator(self.llm, self.context)
-            if self.mcp_client is not None:
-                try:
-                    self.coordinator.register_tool(MCPTool(self.mcp_client))
-                except Exception:
-                    pass
-            if self.lsp_client is not None:
-                try:
-                    self.coordinator.register_tool(LSPTool(self.lsp_client))
-                except Exception:
-                    pass
-            self.coordinator.register_tool(TaskSystemTool(self.task_manager))
-            self.coordinator.register_tool(TeammateTool())
-            self.coordinator.register_tool(GitTool(self.git_ops))
 
             self.plan_mode = PlanModeController()
-            self.coordinator.register_tool(ModeTool(self.plan_mode))
-            self.swarm_orchestrator = SwarmOrchestrator(self.llm, self.context)
+            self.swarm_orchestrator = None
 
             # ── Intelligence Background Services ─────────
             try:
@@ -335,8 +318,6 @@ class NeuroShell:
 
             # ── Tier 1-4: Production Extensions ─────────
             try:
-                from extensions.agent_mode import AutonomousAgent as ExtAgent
-                from extensions.agent_mode import SmartErrorRecovery
                 from extensions.desktop_features import (
                     CommandPalette,
                     DiffPreview,
@@ -345,26 +326,22 @@ class NeuroShell:
                     SnippetManager,
                     ThemeEngine,
                 )
-                from extensions.enterprise import AuditTrail, VulnerabilityScanner, WorkflowEngine
+                from extensions.enterprise import AuditTrail, VulnerabilityScanner
+                from extensions.error_recovery import SmartErrorRecovery
                 from extensions.platform_features import (
                     MachineSync,
-                    NeuroShellAPI,
                     SmartNotifications,
-                    VoiceCommandEngine,
                 )
                 from extensions.session_memory import SessionMemory as ExtSessionMemory
                 from extensions.smart_intel import detect_project, explain_command, score_risk
 
                 self.ext_recovery = SmartErrorRecovery(is_windows=__import__('platform').system() == 'Windows')
-                self.ext_agent = ExtAgent(recovery=self.ext_recovery)
+                self.ext_agent = None
                 self.ext_memory = ExtSessionMemory()
-                self.ext_workflow = WorkflowEngine()
                 self.ext_scanner = VulnerabilityScanner()
                 self.ext_audit = AuditTrail()
                 self.ext_notifications = SmartNotifications()
-                self.ext_api = NeuroShellAPI(translator=self.translator)
                 self.ext_sync = MachineSync()
-                self.ext_voice = VoiceCommandEngine()
                 self.ext_palette = CommandPalette()
                 self.ext_snippets = SnippetManager()
                 self.ext_themes = ThemeEngine()
@@ -396,8 +373,8 @@ class NeuroShell:
             from operations.github_access import GitHubAccessManager
             from operations.runtime_ops import RuntimeSLOMonitor
             self.deploy_manager = DeployManager(NEUROSHELL_DIR / "deploy" / "state.json")
-            self.browser_access = BrowserAccessManager(Path.cwd())
-            self.github_access = GitHubAccessManager(Path.cwd(), NEUROSHELL_DIR / "github_context.json")
+            self.browser_access = BrowserAccessManager(Path(self._working_directory()))
+            self.github_access = GitHubAccessManager(Path(self._working_directory()), NEUROSHELL_DIR / "github_context.json")
             self.runtime_slo = RuntimeSLOMonitor()
 
             # ── Help ─────────────────────────────────────
@@ -419,9 +396,16 @@ class NeuroShell:
             )
 
             # ── High-Speed IPC Server ───────────────────
-            from core.ipc_server import NamedPipeServer
-            self.ipc_server = NamedPipeServer(self)
-            self.ipc_server.start()
+            if self._start_ipc:
+                from core.ipc_server import NamedPipeServer
+                self.ipc_server = NamedPipeServer(self, local_authority=True)
+                self.ipc_server.start()
+                if not self.ipc_server.wait_started():
+                    from core.session_state import RemoteSessionState
+                    endpoint = self.ipc_server.pipe_name if os.name == 'nt' else str(self.ipc_server.socket_path)
+                    self.ipc_server.stop()
+                    self.session_state = RemoteSessionState(self, endpoint)
+                    self.session_state.snapshot()
 
             # Signal ready
             self._modules_ready.set()
@@ -483,7 +467,7 @@ class NeuroShell:
         threading.Thread(target=_async_warmup, daemon=True, name="Warmup").start()
 
         # Start session
-        cwd = os.getcwd()
+        cwd = self._working_directory()
         ws = self.context._detect_workspace(cwd) if hasattr(self.context, '_detect_workspace') else ""
         self.history.start_session(self.session_id, cwd, ws or "")
 
@@ -535,6 +519,16 @@ class NeuroShell:
         try:
             if hasattr(self, "history") and self.history:
                 self.history.close()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "llm") and self.llm:
+                self.llm.close()
+        except Exception:
+            pass
+        try:
+            from intelligence.local_slm import shutdown_local_slm
+            shutdown_local_slm()
         except Exception:
             pass
 
@@ -601,7 +595,7 @@ class NeuroShell:
 
         while self._running:
             try:
-                cwd = os.getcwd()
+                cwd = self._working_directory()
                 git_ctx = self.context._get_git_context(cwd)
 
                 # Build rich prompt
@@ -648,19 +642,67 @@ class NeuroShell:
         self.shutdown()
 
     def process_input(self, user_input: str):
-        """Process user input through the full pipeline."""
+        """Close the request trace on every route, including handler failures."""
         cid = self.tracer.start_trace()
-        start_time = time.time()
+        start_time = time.perf_counter()
         self.metrics.count("inputs")
         self._command_count += 1
+        try:
+            return self._process_input(user_input, cid)
+        finally:
+            self.metrics.record_latency("total_pipeline", (time.perf_counter() - start_time) * 1000)
+            self.tracer.end_trace(cid)
+
+    def _process_input(self, user_input: str, cid: str):
+        from intelligence.action_contract import clarification_reason
+        from intelligence.request_language import normalize_request
+
+        if not isinstance(user_input, str) or not user_input.strip():
+            return
+        user_input = user_input.strip()
+        from core.retired_python_plugins import MESSAGE as retired_plugin_message
+        from core.retired_python_plugins import is_retired_python_plugin_request
+        if is_retired_python_plugin_request(user_input):
+            self.ui.print_info(retired_plugin_message)
+            return
+        from core.retired_auxiliary import MESSAGE as retired_api_message
+        from core.retired_auxiliary import is_retired_api_request
+        if is_retired_api_request(user_input):
+            self.ui.print_info(retired_api_message)
+            return
+        from core.retired_scheduler import MESSAGE as retired_schedule_message
+        from core.retired_scheduler import is_retired_schedule_request
+        if is_retired_schedule_request(user_input):
+            self.ui.print_info(retired_schedule_message)
+            return
+        manager = getattr(self, 'session_state', None)
+        if manager is not None:
+            try:
+                manager.snapshot()  # Refresh edition and planning before dispatch.
+            except (OSError, ValueError) as exc:
+                if user_input.lower() not in {'/exit', 'exit', 'quit'}:
+                    self.ui.print_error(str(exc))
+                    return
+        planner = getattr(self, 'plan_mode', None)
+        if planner is not None and planner.is_active and user_input.split()[0].lower() not in {
+                '/plan', '/help', '/?', 'help', '/exit', 'exit', 'quit',
+                '/scope', '/mode', '/edition', '/status'}:
+            self._preview_plan_request(user_input)
+            return
+        # Guard English before convenience handlers can extract a partial target.
+        # Explicit shell grammar (e.g. `if`, quoted arguments to echo) is retained.
+        english = normalize_request(user_input)
+        if not english.lower().startswith(('explain ', 'explain:')) and re.match(r"^(?:please|can you|could you|would you|show|list|create|make|new|open|launch|read|view|delete|remove|clean|run|start|stop|explain|tell|how|what|preview|simulate|dry-run)\b", english, re.I):
+            reason = clarification_reason(english)
+            if reason:
+                self.ui.print_info(reason)
+                return
 
         # ── Degraded Fallback ──
         if getattr(self, '_degraded', False):
             # In degraded mode, bypass NLP and intelligence, just run raw shell
             self._handle_shell_command(user_input, cid)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
+
             return
 
         # ── Step 1: NLP Pre-processing (<5ms) ──────
@@ -672,43 +714,33 @@ class NeuroShell:
         # ── Slash Command Router (/) ──
         if lower.startswith("/"):
             if self._handle_slash_command(user_input, cid):
-                total_ms = (time.time() - start_time) * 1000
-                self.metrics.record_latency("total_pipeline", total_ms)
-                self.tracer.end_trace(cid)
+
                 return
 
         if lower.startswith("explain:") or lower.startswith("explain "):
-            command = user_input.split(":", 1)[-1].strip() if ":" in user_input else user_input[7:].strip()
+            command = user_input[len("explain:") if lower.startswith("explain:") else len("explain "):].strip()
             if not command:
                 command = self._last_command
             self._handle_explain(command, cid)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
+
             return
 
         if lower == "fix":
             self._handle_fix(cid)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
+
             return
 
         if lower == "undo":
             self._handle_undo()
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
+
             return
 
         # ── Alias commands ──
         if lower == "aliases":
             print(self.alias_manager.get_formatted_list())
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("alias "):
             self._handle_alias_set(user_input[6:])
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("unalias "):
             name = user_input[8:].strip()
@@ -716,18 +748,15 @@ class NeuroShell:
                 self.ui.print_info(f"  ✅ Removed alias: {name}")
             else:
                 self.ui.print_info(f"  ❌ No alias named '{name}'")
-            self.tracer.end_trace(cid)
             return
 
         # ── Environment variable commands ──
         if lower == "env":
             print(self.env_manager.get_formatted_list())
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("env "):
             query = user_input[4:].strip()
             print(self.env_manager.get_formatted_var(query))
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("setenv "):
             parsed = self.env_manager.parse_set_command(user_input[7:])
@@ -736,7 +765,6 @@ class NeuroShell:
                 self.ui.print_info(f"  ✅ Set {parsed[0]}={parsed[1]}")
             else:
                 self.ui.print_info("  Usage: setenv KEY=VALUE or setenv KEY VALUE")
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("unsetenv "):
             name = user_input[9:].strip()
@@ -744,51 +772,42 @@ class NeuroShell:
                 self.ui.print_info(f"  ✅ Unset {name}")
             else:
                 self.ui.print_info(f"  ❌ '{name}' not found")
-            self.tracer.end_trace(cid)
             return
 
         # ── Model commands ──
         if lower == "models":
             print(self.model_manager.get_formatted_list())
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("model "):
             model_name = user_input[6:].strip()
             success, msg = self.model_manager.switch_model(model_name)
-            self.ui.print_info(f"  {'✅' if success else '❌'} {msg}")
-            self.tracer.end_trace(cid)
+            (self.ui.print_info if success else self.ui.print_error)(f"  {msg}")
             return
 
         # ── Config commands ──
         if lower == "config" or lower == "config show":
             print(self.config_editor.show())
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("config show "):
             section = user_input[12:].strip()
             print(self.config_editor.show(section))
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("config set "):
             parts = user_input[11:].strip().split(None, 1)
             if len(parts) == 2:
                 ok, msg = self.config_editor.set_value(parts[0], parts[1])
-                self.ui.print_info(f"  {msg}")
+                (self.ui.print_info if ok else self.ui.print_error)(f"  {msg}")
             else:
                 self.ui.print_info("  Usage: config set <key> <value>")
-            self.tracer.end_trace(cid)
             return
         if lower == "config reset":
             print(self.config_editor.reset_to_defaults())
-            self.tracer.end_trace(cid)
             return
         if lower == "config save":
-            print(self.config_editor.save())
-            self.tracer.end_trace(cid)
+            print(self.config_editor.save(raise_errors=True))
             return
         if lower == "config keys":
             print(self.config_editor.list_editable())
-            self.tracer.end_trace(cid)
             return
 
         # ── Safety policy commands ──
@@ -799,7 +818,6 @@ class NeuroShell:
                 self.ui.print_info(f"  👤 User role: {state.get('role', 'unknown')}")
             else:
                 self.ui.print_info("  Safety policy controls unavailable")
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("policy profile "):
@@ -812,7 +830,6 @@ class NeuroShell:
                     self.ui.print_info(f"  Active policy: {tag}")
             else:
                 self.ui.print_info("  ❌ Policy profile setting is not supported")
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("policy role "):
@@ -825,7 +842,6 @@ class NeuroShell:
                     self.ui.print_info(f"  Active policy: {tag}")
             else:
                 self.ui.print_info("  ❌ Policy role setting is not supported")
-            self.tracer.end_trace(cid)
             return
 
         if lower == "policy audit":
@@ -844,7 +860,6 @@ class NeuroShell:
                             self.ui.print_info(f"    ↳ {reason}")
             else:
                 self.ui.print_info("  ❌ Audit log is not supported by safety checker")
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("policy audit export"):
@@ -871,7 +886,6 @@ class NeuroShell:
                     self.ui.print_error(f"  ❌ Failed to export audit log: {e}")
             else:
                 self.ui.print_info("  ❌ Audit export is not supported by safety checker")
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("policy audit verify"):
@@ -879,7 +893,6 @@ class NeuroShell:
                 target = user_input[len("policy audit verify"):].strip()
                 if not target:
                     self.ui.print_info("  Usage: policy audit verify <file.json|file.csv>")
-                    self.tracer.end_trace(cid)
                     return
 
                 try:
@@ -907,7 +920,6 @@ class NeuroShell:
                     self.ui.print_error(f"  ❌ Failed to verify audit log: {e}")
             else:
                 self.ui.print_info("  ❌ Audit verification is not supported by safety checker")
-            self.tracer.end_trace(cid)
             return
 
         # ── Deployment commands ──
@@ -920,7 +932,6 @@ class NeuroShell:
                     f"  Active deployment: stage={current.get('stage')} version={current.get('version')}"
                 )
                 self.ui.print_info(f"  Config: {current.get('config_path')}")
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("deploy promote "):
@@ -929,7 +940,6 @@ class NeuroShell:
                 self.ui.print_info(
                     "  Usage: deploy promote <stage> <version> <config_path> <manifest.json> <SHA256SUMS> <public.pem>"
                 )
-                self.tracer.end_trace(cid)
                 return
 
             stage, version, cfg, manifest, checksums, pubkey = payload[:6]
@@ -951,21 +961,18 @@ class NeuroShell:
                 )
             except Exception as e:
                 self.ui.print_error(f"  ❌ Deployment promote failed: {e}")
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("deploy key add "):
             key_path = user_input[len("deploy key add "):].strip()
             if not key_path:
                 self.ui.print_info("  Usage: deploy key add <public.pem>")
-                self.tracer.end_trace(cid)
                 return
             try:
                 fp = self.deploy_manager.add_allowed_key(Path(key_path))
                 self.ui.print_info(f"  ✅ Trusted deploy key fingerprint added: {fp}")
             except Exception as e:
                 self.ui.print_error(f"  ❌ Failed to add trusted key: {e}")
-            self.tracer.end_trace(cid)
             return
 
         if lower == "deploy key list":
@@ -976,7 +983,6 @@ class NeuroShell:
                 self.ui.print_info("  Trusted deploy key fingerprints:")
                 for fp in items:
                     self.ui.print_info(f"  • {fp}")
-            self.tracer.end_trace(cid)
             return
 
         if lower == "deploy rollback":
@@ -988,14 +994,12 @@ class NeuroShell:
                 )
             except Exception as e:
                 self.ui.print_error(f"  ❌ Rollback failed: {e}")
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("deploy drift "):
             cfg = user_input[len("deploy drift "):].strip()
             if not cfg:
                 self.ui.print_info("  Usage: deploy drift <expected_config.toml>")
-                self.tracer.end_trace(cid)
                 return
             try:
                 drift = self.deploy_manager.detect_drift(Path(cfg))
@@ -1008,7 +1012,6 @@ class NeuroShell:
                 )
             except Exception as e:
                 self.ui.print_error(f"  ❌ Drift check failed: {e}")
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("deploy canary "):
@@ -1017,7 +1020,6 @@ class NeuroShell:
                 self.ui.print_info(
                     "  Usage: deploy canary <stage> <version> <config_path> <manifest.json> <SHA256SUMS> <public.pem> <max_burn_ratio>"
                 )
-                self.tracer.end_trace(cid)
                 return
 
             stage, version, cfg, manifest, checksums, pubkey, max_burn = payload[:7]
@@ -1048,7 +1050,6 @@ class NeuroShell:
                     )
             except Exception as e:
                 self.ui.print_error(f"  ❌ Canary deploy failed: {e}")
-            self.tracer.end_trace(cid)
             return
 
         if lower == "deploy audit":
@@ -1062,7 +1063,6 @@ class NeuroShell:
                         self.ui.print_info(f"  • {row.get('action')} @ {row.get('timestamp'):.0f}")
             except Exception as e:
                 self.ui.print_error(f"  ❌ Failed to read deploy audit: {e}")
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("deploy audit export"):
@@ -1075,14 +1075,12 @@ class NeuroShell:
                 self.ui.print_info(f"  ✅ Exported deployment audit to {out}")
             except Exception as e:
                 self.ui.print_error(f"  ❌ Failed to export deployment audit: {e}")
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("deploy audit verify"):
             target = user_input[len("deploy audit verify"):].strip()
             if not target:
                 self.ui.print_info("  Usage: deploy audit verify <file.json>")
-                self.tracer.end_trace(cid)
                 return
             try:
                 result = self.deploy_manager.verify_audit_export(Path(target))
@@ -1096,83 +1094,74 @@ class NeuroShell:
                     )
             except Exception as e:
                 self.ui.print_error(f"  ❌ Failed to verify deployment audit: {e}")
-            self.tracer.end_trace(cid)
             return
 
         # ── Timer & Stats ──
         if lower.startswith("time "):
             cmd = user_input[5:].strip()
-            timing = self.command_timer.time_command(cmd)
-            print(timing.display())
-            self.tracer.end_trace(cid)
+            self._handle_shell_command(cmd, cid)
             return
         if lower == "stats":
             print(self.command_timer.get_formatted_stats(self.metrics))
-            self.tracer.end_trace(cid)
             return
 
         # ── History export/import ──
         if lower.startswith("history export"):
             self._handle_history_export(user_input)
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("history import"):
-            filepath = user_input[15:].strip()
-            if filepath:
-                count = self.history.import_json(Path(filepath))
-                self.ui.print_info(f"  ✅ Imported {count} commands from {filepath}")
-            else:
-                self.ui.print_info("  Usage: history import <filepath.json>")
-            self.tracer.end_trace(cid)
+            from core.shell_syntax import split_control_arguments
+            try:
+                paths = split_control_arguments(user_input[len("history import"):].strip())
+                if len(paths) != 1:
+                    self.ui.print_info("  Usage: history import <filepath.json>")
+                    return
+                import_path = Path(paths[0])
+                if not import_path.is_absolute():
+                    import_path = Path(self.executor.cwd) / import_path
+                count = self.history.import_json(import_path)
+                self.ui.print_info(f"  ✅ Imported {count} commands from {import_path}")
+            except (ValueError, OSError) as exc:
+                self.ui.print_error(f"  History import failed: {exc}")
             return
 
         # ── Docs / Cheatsheet / Playbook ──
         if lower in ("docs", "docs generate"):
             output = self.docs_generator.generate_cheatsheet()
             print(output)
-            self.tracer.end_trace(cid)
             return
         if lower == "cheatsheet":
             output = self.docs_generator.generate_cheatsheet()
             print(output)
-            self.tracer.end_trace(cid)
             return
         if lower == "playbook":
             output = self.docs_generator.generate_error_playbook()
             print(output)
-            self.tracer.end_trace(cid)
             return
 
         # ── Bookmark commands (!save, !run, !list, !delete) ──
         if lower.startswith("!"):
             self._handle_bookmark(user_input, cid)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
+
             return
 
         # ── Agent mode (agent: <task>) ──
         if lower.startswith("agent:"):
             task_desc = user_input.split(":", 1)[1].strip()
             self._handle_agent(task_desc, cid)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
+
             return
 
         # ── Script generator (script: <description>) ──
         if lower.startswith("script:"):
             desc = user_input.split(":", 1)[1].strip()
             self._handle_script(desc, cid)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
+
             return
 
         # ── Smart Suggestions ──
         if lower in ("suggest", "suggestions"):
             print(self.smart_suggester.get_formatted())
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("suggest ") and lower[8:].strip().isdigit():
             idx = int(lower[8:].strip())
@@ -1182,7 +1171,6 @@ class NeuroShell:
                 self.process_input(cmd)
             else:
                 self.ui.print_info(f"  ❌ No suggestion #{idx}")
-            self.tracer.end_trace(cid)
             return
 
         # ── Pipeline templates list ──
@@ -1190,7 +1178,6 @@ class NeuroShell:
             builder = getattr(self, "pipeline_builder", None)
             if not builder:
                 self.ui.print_error("  Pipeline builder unavailable.")
-                self.tracer.end_trace(cid)
                 return
 
             templates = builder.list_templates()
@@ -1200,7 +1187,6 @@ class NeuroShell:
             for t in templates:
                 print(f"    ▸ {t}")
             print(f"\n  Total: {len(templates)} templates")
-            self.tracer.end_trace(cid)
             return
 
         # ── Dashboard ──
@@ -1212,47 +1198,28 @@ class NeuroShell:
                     input()  # wait for Enter
                 except (EOFError, OSError, ValueError):
                     pass
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
+
             return
 
         if lower.startswith("help"):
             topic = lower.replace("help", "").strip()
             print(self.help.get_help(topic))
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
+
             return
 
         # ═══════════════════════════════════════════════════════
         # Tier 1-4 Extension Commands
         # ═══════════════════════════════════════════════════════
 
-        # ── Voice mode ──
+        # Retired voice aliases never initialize a microphone or transcribe audio.
         if lower in ("voice", "listen", "voice mode"):
-            if hasattr(self, 'ext_voice') and self.ext_voice.available:
-                self.ui.print_info("  🎤 Listening... speak your command")
-                text = self.ext_voice.listen()
-                if text:
-                    self.ui.print_info(f"  🗣️ Heard: {text}")
-                    self.process_input(text)
-                else:
-                    self.ui.print_error("  Could not understand. Try again.")
-            else:
-                try:
-                    from extensions.platform_features import VoiceCommandEngine
-                    hint = VoiceCommandEngine.install_hint()
-                except Exception:
-                    hint = "pip install SpeechRecognition pyaudio"
-                self.ui.print_info(f"  🎤 Voice unavailable. Install: {hint}")
-            self.tracer.end_trace(cid)
+            self._handle_slash_voice([])
             return
 
         # ── Vulnerability scan ──
         if lower in ("scan", "security scan", "vuln scan", "scan project"):
             if hasattr(self, 'ext_scanner'):
-                scans = self.ext_scanner.get_scan_commands(os.getcwd())
+                scans = self.ext_scanner.get_scan_commands(self.executor.cwd)
                 if not scans:
                     self.ui.print_info("  No scannable project files found.")
                 else:
@@ -1261,12 +1228,12 @@ class NeuroShell:
                         self.ui.print_info(f"\n  📋 {desc}")
                         self.ui.print_info(f"  $ {cmd}")
                         try:
-                            result = self.executor.execute(cmd)
-                            if result.stdout:
-                                print(result.stdout[:500])
-                        except Exception:
-                            pass
-            self.tracer.end_trace(cid)
+                            result = self._handle_shell_command(cmd, cid)
+                            if result is None or not result.success:
+                                break
+                        except Exception as exc:
+                            self.ui.print_error(f"Security check failed: {exc}")
+                            break
             return
 
         # ── Risk score ──
@@ -1277,21 +1244,6 @@ class NeuroShell:
                 self.ui.print_info(f"  {risk.badge}  Risk: {risk.meter}")
                 for r in risk.reasons:
                     self.ui.print_info(f"    • {r}")
-            self.tracer.end_trace(cid)
-            return
-
-        # ── Workflow engine ──
-        if lower.startswith("schedule ") or lower.startswith("every "):
-            if hasattr(self, 'ext_workflow'):
-                task = self.ext_workflow.parse(user_input)
-                if task:
-                    install_cmd = self.ext_workflow.get_install_command(task)
-                    self.ui.print_info(f"  📅 Workflow: {task.name}")
-                    self.ui.print_info(f"  Commands: {', '.join(task.commands)}")
-                    self.ui.print_info(f"  Install with: {install_cmd}")
-                else:
-                    self.ui.print_info("  Could not parse workflow. Try: 'every day at 9 run git pull'")
-            self.tracer.end_trace(cid)
             return
 
         # ── Theme commands ──
@@ -1299,7 +1251,6 @@ class NeuroShell:
             if hasattr(self, 'ext_themes'):
                 self.ui.print_info(f"  🎨 Themes: {', '.join(self.ext_themes.list_themes())}")
                 self.ui.print_info(f"  Current: {self.ext_themes.current_name}")
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("theme "):
             name = user_input[6:].strip()
@@ -1307,7 +1258,6 @@ class NeuroShell:
                 self.ui.print_info(f"  🎨 Theme set to: {name}")
             else:
                 self.ui.print_info(f"  ❌ Unknown theme. Available: {', '.join(self.ext_themes.list_themes()) if hasattr(self, 'ext_themes') else 'none'}")
-            self.tracer.end_trace(cid)
             return
 
         # ── Snippet commands ──
@@ -1320,7 +1270,6 @@ class NeuroShell:
                         self.ui.print_info(f"    {s.name}: {s.command} ({s.use_count} uses)")
                 else:
                     self.ui.print_info("  No snippets saved. Use: snippet save <name> <command>")
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("snippet save "):
             parts = user_input[13:].strip().split(None, 1)
@@ -1329,7 +1278,6 @@ class NeuroShell:
                 self.ui.print_info(f"  ✅ Snippet saved: {parts[0]}")
             else:
                 self.ui.print_info("  Usage: snippet save <name> <command>")
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("snippet run "):
             name = user_input[12:].strip()
@@ -1340,7 +1288,6 @@ class NeuroShell:
                     self.process_input(s.command)
                 else:
                     self.ui.print_info(f"  ❌ No snippet named '{name}'")
-            self.tracer.end_trace(cid)
             return
 
         # ── Command palette ──
@@ -1354,28 +1301,36 @@ class NeuroShell:
                         self.ui.print_info(f"    [{r.category}] {r.name}: {r.command}")
                 else:
                     self.ui.print_info(f"  No commands matched '{query}'")
-            self.tracer.end_trace(cid)
             return
 
         # ── Notebook mode ──
         if lower == "notebook" or lower == "notebook show":
             if hasattr(self, 'ext_notebook'):
                 print(self.ext_notebook.export_markdown())
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("notebook note "):
             note = user_input[14:].strip()
             if hasattr(self, 'ext_notebook'):
                 self.ext_notebook.add_note(note)
                 self.ui.print_info("  📝 Note added to notebook")
-            self.tracer.end_trace(cid)
             return
         if lower.startswith("notebook save "):
             path = user_input[14:].strip()
             if hasattr(self, 'ext_notebook'):
-                self.ext_notebook.save(Path(path))
-                self.ui.print_info(f"  💾 Notebook saved to {path}")
-            self.tracer.end_trace(cid)
+                planner = getattr(self, 'plan_mode', None)
+                if planner is not None and planner.is_active:
+                    planner.add_to_plan(f"notebook save {path}")
+                    self.ui.print_info("  Plan mode: notebook save recorded without writing")
+                    return
+                resolved = self._working_path(path)
+                from core.scope_client import require_scope
+                try:
+                    require_scope('local_write', str(resolved))
+                except (PermissionError, OSError, ValueError) as exc:
+                    self.ui.print_error(f"  ❌ Cannot save notebook: {exc}")
+                    return
+                self.ext_notebook.save(resolved)
+                self.ui.print_info(f"  💾 Notebook saved to {resolved}")
             return
 
         # ── Diff preview ──
@@ -1388,41 +1343,19 @@ class NeuroShell:
                     self.ui.print_info(f"  $ {preview[0]}")
                 else:
                     self.ui.print_info(f"  No preview available for: {cmd}")
-            self.tracer.end_trace(cid)
             return
 
         # ── Audit commands ──
-        if lower == "audit" or lower == "audit report":
+        if lower == "audit report":
             if hasattr(self, 'ext_audit'):
                 print(self.ext_audit.export_report())
-            self.tracer.end_trace(cid)
+            else:
+                self.ui.print_info('Session audit trail is unavailable.')
             return
 
-        # ── API server ──
-        if lower == "api start" or lower == "start api":
-            if hasattr(self, 'ext_api'):
-                if self.ext_api.start():
-                    from extensions.platform_features import NeuroShellAPI
-                    self.ui.print_info(f"  🌐 API running on http://127.0.0.1:{self.ext_api.port}")
-                    self.ui.print_info(f"  Usage: {NeuroShellAPI.usage_hint()}")
-                else:
-                    self.ui.print_error("  API server failed to start")
-            self.tracer.end_trace(cid)
-            return
-
-        # ── Sync commands ──
-        if lower == "sync export":
-            if hasattr(self, 'ext_sync'):
-                path = self.ext_sync.export_config()
-                self.ui.print_info(f"  📤 Config exported to: {path}")
-            self.tracer.end_trace(cid)
-            return
-        if lower.startswith("sync import "):
-            filepath = user_input[12:].strip()
-            if hasattr(self, 'ext_sync'):
-                result = self.ext_sync.import_config(Path(filepath))
-                self.ui.print_info(f"  📥 Sync result: {result}")
-            self.tracer.end_trace(cid)
+        # Explicit local transfer; reviewed data is never executed here.
+        if re.match(r"^sync\s+(?:import|export)(?:\s|$)", lower):
+            self._handle_config_transfer(user_input)
             return
 
         # ── Memory/timeline commands ──
@@ -1438,7 +1371,6 @@ class NeuroShell:
                     self.ui.print_info("  No history yet.")
             else:
                 self.ui.print_info("  Session memory extension is not active.")
-            self.tracer.end_trace(cid)
             return
         if lower == "memory stats":
             if getattr(self, "ext_memory", None) is not None:
@@ -1447,80 +1379,53 @@ class NeuroShell:
                     self.ui.print_info(f"    {k}: {v}")
             else:
                 self.ui.print_info("  Session memory extension is not active.")
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("browser"):
             self._handle_browser_command(user_input)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
             return
 
-        if lower in ("my repos", "repos", "list repos", "show repos", "my repositories", "list my repos", "show my repos", "gh repo list", "github repos"):
+        if lower in ("my repos", "repos", "list repos", "show repos", "my repositories", "list my repos", "show my repos", "show all github repos", "list all github repos", "show all repos", "list all repos", "all github repos", "all repos", "gh repo list", "github repos"):
             self._handle_repos_list()
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("repos "):
             user_or_org = user_input[6:].strip()
             self._handle_repos_list(user_or_org)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("read ") or lower.startswith("view "):
             target = user_input[5:].strip()
             self._handle_read_command(target)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
             return
 
         if lower == "audit" or lower.startswith("audit "):
             target = user_input[6:].strip() if lower.startswith("audit ") else "."
             self._handle_audit_command(target)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("tree "):
             target = user_input[5:].strip()
             self._handle_tree_command(target)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
             return
 
         if lower == "mk" or lower.startswith("mk ") or lower.startswith("new ") or lower.startswith("scaffold "):
             self._handle_mk_command(user_input)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
             return
 
         if lower.startswith("github"):
             self._handle_github_command(user_input)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
             return
 
         if lower == "nsh" or lower.startswith("nsh "):
             import shlex
+
             from core.remote_executor import cli_main
             try:
                 argv = shlex.split(user_input)[1:]
                 cli_main(argv)
             except Exception as e:
                 self.ui.print_error(f"  Remote executor error: {e}")
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
             return
 
         # ── SmartOpen: intercept explicit desktop app / URL / folder opens ──
@@ -1535,9 +1440,6 @@ class NeuroShell:
             or lower in _POWER_WORDS
         ):
             self._handle_open_command(user_input)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
             return
 
         # NLP classification for everything else
@@ -1556,9 +1458,6 @@ class NeuroShell:
 
         if is_followup:
             self._handle_followup(user_input, cid)
-            total_ms = (time.time() - start_time) * 1000
-            self.metrics.record_latency("total_pipeline", total_ms)
-            self.tracer.end_trace(cid)
             return
 
         # ── Expand aliases before routing ──
@@ -1608,9 +1507,6 @@ class NeuroShell:
         verbosity = self.sentiment.get_verbosity_level()
         self.logger.debug("pipeline_complete", verbosity=verbosity, sentiment=sent.state)
 
-        total_ms = (time.time() - start_time) * 1000
-        self.metrics.record_latency("total_pipeline", total_ms)
-        self.tracer.end_trace(cid)
 
     # ═══════════════════════════════════════════════════════
     # Intent Handlers
@@ -1684,7 +1580,7 @@ class NeuroShell:
         try:
             if not hasattr(self, "github_access") or self.github_access is None:
                 from operations.github_access import GitHubAccessManager
-                self.github_access = GitHubAccessManager(Path.cwd())
+                self.github_access = GitHubAccessManager(Path(self._working_directory()))
 
             repos = self.github_access.repo_list(user_or_org=user_or_org, limit=30)
             self._cached_repos = repos
@@ -1718,9 +1614,21 @@ class NeuroShell:
         from rich.markdown import Markdown
         console = Console()
 
+        from core.shell_syntax import split_control_arguments
         target = self._resolve_repo_target(raw_target)
+        target = re.sub(r'^(?:the\s+)?(?:contents?\s+of\s+)?file\s+', '', target, flags=re.I)
+        if target.startswith(('"', "'")):
+            try:
+                parts = split_control_arguments(target)
+                if len(parts) != 1:
+                    raise ValueError('Specify one file or repository')
+                target = parts[0]
+            except ValueError as exc:
+                self.ui.print_error(str(exc))
+                return
+        directory = Path(self.executor.cwd)
         if not target:
-            if Path("README.md").exists():
+            if (directory / "README.md").is_file():
                 target = "README.md"
             elif hasattr(self, "_cached_repos") and self._cached_repos:
                 target = self._cached_repos[0].get("nameWithOwner", "")
@@ -1731,13 +1639,15 @@ class NeuroShell:
 
         # Local file
         p = Path(target)
+        if not p.is_absolute():
+            p = directory / p
         if p.exists() and p.is_file():
             try:
                 content = p.read_text(encoding="utf-8", errors="ignore")
                 if target.endswith(".md"):
                     console.print(Markdown(content))
                 else:
-                    console.print(content)
+                    console.print(content, markup=False, highlight=False)
                 return
             except Exception as e:
                 console.print(f"  [red]❌ Failed to read local file: {e}[/red]")
@@ -1747,7 +1657,7 @@ class NeuroShell:
         try:
             if not hasattr(self, "github_access") or self.github_access is None:
                 from operations.github_access import GitHubAccessManager
-                self.github_access = GitHubAccessManager(Path.cwd())
+                self.github_access = GitHubAccessManager(directory)
             console.print(f"\n  [bold cyan]📖 Fetching Remote README for '{target}'...[/bold cyan]\n")
             readme = self.github_access.repo_readme(target)
             console.print(Markdown(readme))
@@ -1761,22 +1671,26 @@ class NeuroShell:
 
         target = self._resolve_repo_target(raw_target) or "."
         if target == ".":
-            # Local Audit
-            console.print(Panel(
-                "[bold white]Target:[/bold white] Local Project\n"
-                "[bold white]Secret Leaks:[/bold white] [green]✅ 0 Exposed Secrets Found[/green]\n"
-                "[bold white]Safety Shield:[/bold white] [green]✅ 4-Layer Zero-Trust Verification Active[/green]\n"
-                "[bold white]Security Score:[/bold white] [bold green]98 / 100 (Enterprise Grade)[/bold green]",
-                title="🛡️ Local Zero-Trust Security Audit",
-                border_style="cyan"
-            ))
+            from operations.project_inspection import inspect_project
+            try:
+                report = inspect_project(Path(self.executor.cwd))
+                console.print('Local project metadata audit', style='bold cyan')
+                console.print(f"Directory: {report['directory']}", markup=False)
+                console.print(f"Files inventoried: {len(report['files'])}")
+                for key, label in [('has_ci', 'GitHub Actions workflow'), ('has_security_policy', 'Security policy'), ('has_license', 'License file')]:
+                    console.print(f"{label}: {'found' if report[key] else 'not found in inventory'}")
+                if report['truncated'] or report['errors']:
+                    console.print('Inventory is incomplete: file limit or filesystem access errors.', style='yellow')
+                console.print('No vulnerability or secret scan was performed; no security score is assigned.')
+            except (ValueError, OSError) as exc:
+                self.ui.print_error(f'Local audit failed: {exc}')
             return
 
         # Remote Audit
         try:
             if not hasattr(self, "github_access") or self.github_access is None:
                 from operations.github_access import GitHubAccessManager
-                self.github_access = GitHubAccessManager(Path.cwd())
+                self.github_access = GitHubAccessManager(Path(self._working_directory()))
             res = self.github_access.repo_security_audit(target)
             ci_status = "[green]✅ Active (GitHub Actions)[/green]" if res.get("has_ci") else "[yellow]⚠️ None[/yellow]"
             sec_status = "[green]✅ Found (SECURITY.md)[/green]" if res.get("has_security_policy") else "[yellow]⚠️ None[/yellow]"
@@ -1802,18 +1716,29 @@ class NeuroShell:
 
         target = self._resolve_repo_target(raw_target)
         if not target or target == ".":
-            from operations.runtime_ops import run_local_command
-            console.print(run_local_command("tree /F"))
+            from operations.project_inspection import inspect_project
+            try:
+                report = inspect_project(Path(self.executor.cwd), limit=2000)
+                console.print(report['directory'], markup=False)
+                for name in report['files'][:35]:
+                    console.print(f'  {name}', markup=False, highlight=False)
+                if len(report['files']) > 35 or report['truncated']:
+                    console.print('  ... (additional files omitted)')
+                if report['errors']:
+                    self.ui.print_error('Some directories could not be read.')
+            except (ValueError, OSError) as exc:
+                self.ui.print_error(f'Local tree failed: {exc}')
             return
 
         try:
             if not hasattr(self, "github_access") or self.github_access is None:
                 from operations.github_access import GitHubAccessManager
-                self.github_access = GitHubAccessManager(Path.cwd())
+                self.github_access = GitHubAccessManager(Path(self._working_directory()))
             tree = self.github_access.repo_tree(target)
-            console.print(f"\n  [bold cyan]🌲 Remote Directory Tree for '{target}':[/bold cyan]\n")
+            from rich.markup import escape as _rich_escape
+            console.print(f"\n  [bold cyan]🌲 Remote Directory Tree for '{_rich_escape(str(target))}':[/bold cyan]\n")
             for line in tree[:35]:
-                console.print(f"  [dim]├──[/dim] [white]{line}[/white]")
+                console.print(f"  [dim]├──[/dim] [white]{_rich_escape(str(line))}[/white]")
             if len(tree) > 35:
                 console.print(f"  [dim]... ({len(tree) - 35} more files)[/dim]")
             console.print()
@@ -1837,17 +1762,24 @@ class NeuroShell:
             self.ui.print_info("    • mk my-folder/                     (Folder only)")
             return
 
+        planner = getattr(self, 'plan_mode', None)
+        if planner is not None and planner.is_active:
+            planner.add_to_plan(user_input)
+            self.ui.print_info("  Plan mode: scaffolding recorded without writing files")
+            return
+
         targets = []
-        if ":" in raw and not raw.startswith("http"):
+        is_windows_drive = bool(re.match(r"^[A-Za-z]:[/\\]", raw))
+        b_open = raw.find("{")
+        b_close = raw.find("}")
+        if ":" in raw and not raw.startswith("http") and not is_windows_drive:
             base, items = raw.split(":", 1)
             base = base.strip()
             for it in items.split(","):
                 it = it.strip()
                 if it:
                     targets.append(os.path.join(base, it))
-        elif "{" in raw and "}" in raw:
-            b_open = raw.find("{")
-            b_close = raw.find("}")
+        elif 0 <= b_open < b_close:
             prefix = raw[:b_open]
             suffix = raw[b_close + 1:]
             inner = raw[b_open + 1:b_close]
@@ -1861,11 +1793,20 @@ class NeuroShell:
         if not targets:
             return
 
+        from core.scope_client import require_scope
+
         self.ui.print_info(f"  ⚡ Materializing Scaffolding ({len(targets)} targets):")
         for t in targets:
-            t_norm = os.path.normpath(t)
-            is_dir = t.endswith(("/", "\\")) or (not os.path.splitext(t)[1] and len(targets) == 1 and ":" not in raw and "{" not in user_input)
+            t_path = self._working_path(t)
+            t_norm = os.path.normpath(str(t_path))
+            is_dir = t.endswith(("/", "\\")) or (
+                not os.path.splitext(t)[1]
+                and len(targets) == 1
+                and (":" not in raw or is_windows_drive)
+                and "{" not in user_input
+            )
             try:
+                require_scope('local_write', t_norm)
                 if is_dir:
                     os.makedirs(t_norm, exist_ok=True)
                     self.ui.print_info(f"    • 📁 Created directory: {t_norm}")
@@ -2024,14 +1965,43 @@ class NeuroShell:
           6. Folder / file resolution     (open downloads folder)
           7. Fallback shell execution
         """
-        # ── 1. If target is a real file or directory on disk, open directly ──
-        if os.path.exists(target):
+        planner = getattr(self, 'plan_mode', None)
+        if planner is not None and planner.is_active:
+            planner.add_to_plan(target)
+            self.ui.print_info("  Plan mode: open request recorded without launching")
+            return
+
+        # ── 1. If target (with optional open/launch/start prefix stripped) is a real file/dir on disk ──
+        candidate_raw = target.strip()
+        for open_prefix in ("open ", "launch ", "start "):
+            if candidate_raw.lower().startswith(open_prefix):
+                candidate_raw = candidate_raw[len(open_prefix):].strip().strip('"\'')
+                break
+        candidate_path = self._working_path(candidate_raw) if candidate_raw else None
+        if candidate_path is not None and candidate_path.exists():
+            from core.scope_client import require_scope
             try:
-                os.startfile(target)  # Windows-native, no console flash
-                self.ui.print_info(f"  ✅ Opened: {target}")
+                require_scope('unconfined', f'desktop file launch: {candidate_path}')
+            except (PermissionError, OSError, ValueError) as exc:
+                self.ui.print_error(f"  ❌ Blocked from opening {candidate_path}: {exc}")
                 return
-            except Exception:
-                pass
+            _exec_exts = {
+                ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse",
+                ".msi", ".com", ".scr", ".hta", ".lnk", ".reg", ".jar",
+                ".py", ".sh", ".app", ".command",
+            }
+            if candidate_path.is_file() and candidate_path.suffix.lower() in _exec_exts:
+                if not self.ui.confirm(f"Launch executable/script '{candidate_path}'?"):
+                    self.ui.print_info("  Cancelled.")
+                    return
+            try:
+                if hasattr(os, "startfile"):
+                    os.startfile(str(candidate_path))  # Windows-native, no console flash
+                    self.ui.print_info(f"  ✅ Opened: {candidate_path}")
+                    return
+            except Exception as exc:
+                self.ui.print_error(f"  ❌ Failed to open {candidate_path}: {exc}")
+                return
 
         # ── 2. Primary: Route via dynamic AI translator ──
         if hasattr(self, "translator") and self.translator:
@@ -2051,55 +2021,56 @@ class NeuroShell:
 
         self.ui.print_error(f"  ❌ Could not resolve '{target}'.")
 
-    def _handle_shell_command(self, command: str, cid: str):
+    def _preview_plan_request(self, request: str):
+        """Planning never dispatches convenience handlers or executable tools."""
+        try:
+            translated = self.translator.translate(request)
+            command = getattr(translated, 'command', '')
+            message = ('Proposed command (not executed): ' + command if command else
+                       getattr(translated, 'explanation', '') or 'No executable plan could be prepared')
+            self.plan_mode.add_to_plan(f'Request: {request}\n{message}')
+            self.ui.print_info(message)
+        except Exception as exc:
+            self.ui.print_error(f'Unable to prepare plan: {exc}')
+
+    def _handle_shell_command(self, command: str, cid: str, *, is_destructive: bool = False,
+                              confidence: float = 1.0, shell: str | None = None):
         """Execute shell command through safety pipeline."""
         self.tracer.add_event(cid, "safety_check")
+        planner = getattr(self, 'plan_mode', None)
+        if planner is not None and planner.is_active:
+            planner.add_to_plan(command)
+            self.ui.print_info('Plan mode: command recorded without execution')
+            return None
 
-        # ── Scope Guard Check (Cyber Edition) ──
-        if getattr(self, "edition", "standard") == "cyber" and hasattr(self, 'cyber_scope') and self.cyber_scope:
-            in_scope, reason = self.cyber_scope.validate_command_string(command)
-            if not in_scope:
-                print(f"\n\033[38;2;248;113;113m❌ Scope Violation: {reason}\033[0m")
-                print("  \033[38;2;100;116;139mTarget is not in active scope. Use /scope add <target> to authorize.\033[0m\n")
-                return
+        # Use the authority that owns this session, never a console's stale copy.
+        from core.scope_client import require_scope
+        try:
+            state = require_scope('command', command)
+            self.edition = state['edition']
+        except PermissionError as exc:
+            self.ui.print_error(str(exc))
+            return
 
         # ── Safe Degradation Checks ──
         has_ui = hasattr(self, 'ui') and self.ui
-        has_safety = hasattr(self, 'safety') and self.safety
         has_network = hasattr(self, 'network') and self.network
 
-        if has_safety:
-            safety = self.safety.check(command)
-            policy_tag = self._policy_tag()
-            if safety.risk_level in (self._RiskLevel.DANGER, self._RiskLevel.BLOCKED):
-                if has_ui:
-                    self.ui.print_safety(safety)
-                    if policy_tag:
-                        self.ui.print_info(f"  🛡️ Blocked under policy {policy_tag}")
-                else:
-                    print(f"  ❌ Blocked: {safety.reason}")
-                self.metrics.count("blocked_commands")
-                return
-
-            if safety.needs_confirmation:
-                if has_ui:
-                    self.ui.print_safety(safety)
-                    if policy_tag:
-                        self.ui.print_info(f"  🛡️ Confirmation required by policy {policy_tag}")
-                    if not self.ui.confirm("Execute anyway?"):
-                        self.metrics.count("user_cancelled")
-                        return
-                else:
-                    print(f"  ⚠️ Warning: {safety.reason}. Skipping for safety in degraded mode.")
-                    return
-        # Dependency check (skip for cyber tools if WSL Kali bridge is available)
-        skip_dep = False
-        if platform.system().lower() == "windows":
-            from editions.cyber.wsl_bridge import WSLKaliBridge
-            if WSLKaliBridge.detect_wsl_distro().available:
-                skip_dep = any(c in command.lower() for c in ("nmap", "gobuster", "ffuf", "nuclei", "sqlmap", "hashcat", "john", "nikto", "wpscan", "masscan", "hydra"))
-
-        if not skip_dep and hasattr(self, 'dep_resolver') and self.dep_resolver:
+        from core.command_policy import CommandPlan, assess_command
+        selected_shell = shell or self.config.default_shell
+        plan = CommandPlan(command=command, cwd=self.executor.cwd, shell=selected_shell,
+                           is_destructive=is_destructive, confidence=confidence)
+        decision = assess_command(plan, getattr(self, "safety", None))
+        if not decision.allowed:
+            if has_ui:
+                self.ui.print_error(decision.reason)
+            self.metrics.count("blocked_commands")
+            return None
+        if decision.needs_confirmation:
+            if not has_ui or not self.ui.confirm(f"{decision.reason or decision.risk_level}. Execute?"):
+                self.metrics.count("user_cancelled")
+                return None
+        if hasattr(self, 'dep_resolver') and self.dep_resolver:
             dep_issues = self.dep_resolver.check_command(command)
             for issue in dep_issues:
                 if not issue.is_available:
@@ -2122,72 +2093,35 @@ class NeuroShell:
         # Execute with spinner for potentially slow commands
         self.tracer.add_event(cid, "execute")
 
-        capture = False
-        if has_safety:
-            capture = safety.risk_level == self._RiskLevel.CAUTION
-
-        is_cyber = getattr(self, "edition", "standard") == "cyber"
-        cyber_structured_cmds = (
-            "nmap", "gobuster", "ffuf", "nuclei", "sqlmap", "hashcat", "john",
-            "nikto", "wpscan", "masscan", "hydra", "aircrack-ng", "tcpdump",
-            "wireshark", "tshark", "subfinder", "amass", "enum4linux", "smbclient",
-            "crackmapexec", "responder", "msfconsole", "searchsploit", "dirb",
-            "dirbuster", "whatweb", "wafw00f", "arp-scan"
-        )
-        is_cyber_tool = any(c in command.lower() for c in cyber_structured_cmds)
+        capture = decision.risk_level == "CAUTION"
+        snap_paths: list[str] | None = None
+        if capture and getattr(self, "safety", None) is not None:
+            try:
+                est = self.safety._estimate_scope(command, cwd=self.executor.cwd)
+                snap_paths = [
+                    f for f in est.files
+                    if (Path(f) if os.path.isabs(f) else Path(self.executor.cwd) / f).is_file()
+                ] or None
+            except Exception:
+                snap_paths = None
 
         cmd_to_execute = command
-        if platform.system().lower() == "windows":
-            import shutil
-            from editions.cyber.wsl_bridge import WSLKaliBridge
-            distro_info = WSLKaliBridge.detect_wsl_distro()
-            if distro_info.available:
-                cmd_parts = command.strip().split()
-                first_word = cmd_parts[0].lower() if cmd_parts else ""
-                win_native_cmds = {
-                    "cmd", "powershell", "pwsh", "dir", "cd", "cls", "echo", "type",
-                    "del", "copy", "ipconfig", "ping", "netstat", "python", "git", "gh",
-                    "ssh", "nsh", "mstsc", "explorer"
-                }
-                if first_word not in win_native_cmds and (is_cyber_tool or (is_cyber and not shutil.which(first_word))):
-                    target_distro = distro_info.distro_name
-                    escaped_cmd = command.replace('"', '\\"')
-                    cmd_to_execute = f'wsl.exe -d {target_distro} -- bash -c "{escaped_cmd}"'
-                    if has_ui:
-                        self.ui.print_info(f"  ⚡ [WSL2 Bridge] Routing via {target_distro}...")
-            elif is_cyber_tool:
-                cmd_parts = command.strip().split()
-                first_word = cmd_parts[0].lower() if cmd_parts else ""
-                if not shutil.which(first_word) and has_ui:
-                    self.ui.print_info(f"  ⚠️ Security tool '{first_word}' is not installed on Windows host or in WSL.")
-                    self.ui.print_info(f"  💡 Quick Install: 'winget install Insecure.Nmap' or 'wsl --install -d kali-linux'")
 
+        # Confirmation and dependency checks may take time; scope can be revoked
+        # by another client while this command is waiting.
+        from core.scope_client import require_scope
+        try:
+            require_scope('command', command)
+        except PermissionError as exc:
+            self.ui.print_error(str(exc))
+            return None
         result = self.executor.execute(
             cmd_to_execute,
-            stream_callback=lambda line: print(line) if not (is_cyber and is_cyber_tool) else None,
+            stream_callback=lambda line: print(line),
             capture_snapshot=capture,
+            snapshot_paths=snap_paths,
+            shell=selected_shell,
         )
-
-        # Auto-retry with -Pn if target drops ping probes
-        if is_cyber_tool and "nmap" in command and "-Pn" not in command and (
-            "blocking our ping probes" in (result.stdout or "") or "0 hosts up" in (result.stdout or "")
-        ):
-            if has_ui:
-                self.ui.print_info("  ⚡ [Smart Retry] Target is dropping ICMP ping probes. Auto-engaging stealth bypass (-Pn)...")
-            retry_cmd = command.replace("nmap", "nmap -Pn", 1)
-            retry_exec = retry_cmd
-            if platform.system().lower() == "windows":
-                from editions.cyber.wsl_bridge import WSLKaliBridge
-                d = WSLKaliBridge.detect_wsl_distro()
-                if d.available:
-                    escaped_cmd = retry_cmd.replace('"', '\\"')
-                    retry_exec = f'wsl.exe -d {d.distro_name} -- bash -c "{escaped_cmd}"'
-            result = self.executor.execute(
-                retry_exec,
-                stream_callback=lambda line: print(line) if not (is_cyber and is_cyber_tool) else None,
-                capture_snapshot=capture,
-            )
-            command = retry_cmd
 
         self._last_command = command
         self.metrics.count("commands_executed")
@@ -2200,83 +2134,24 @@ class NeuroShell:
             self.tracer.add_event(cid, "parsed", output_type=parsed_output.output_type.value)
             language_hint = getattr(parsed_output, 'language_hint', "")
 
-        # ── Formatter Transformation & Output Display ──
-        formatted_table = ""
-        if result.stdout and (is_cyber or is_cyber_tool):
-            try:
-                from editions.cyber.cyber_formatter import CyberFormatter
-                formatted_table = CyberFormatter.auto_format(command, result.stdout)
-            except Exception:
-                formatted_table = ""
+        code = getattr(result, 'exit_code', getattr(result, 'returncode', 0))
+        if has_ui:
+            self.ui.print_result(command, result, language_hint=language_hint, parsed_output=parsed_output)
+        else:
+            print(f"[Exit code: {code}]")
+            if result.stdout:
+                print(result.stdout)
+            if result.stderr:
+                print(result.stderr)
 
-        # Auto-update Target Graph entities if in cyber mode
-        if is_cyber and result.stdout and hasattr(self, 'target_graph') and self.target_graph:
+        # Local diagnostics may suggest a fix, but never automatically execute it.
+        if code != 0 and getattr(self, 'fixer', None):
             try:
-                self._update_target_graph_from_output(command, result.stdout)
+                fix = self.fixer.fix(result.stderr or result.stdout or '', command)
+                if fix and fix.fix_command and fix.confidence >= 0.70:
+                    self.ui.print_info(f"Suggested command (not executed): {fix.fix_command}")
             except Exception:
                 pass
-
-        code = getattr(result, 'exit_code', getattr(result, 'returncode', 0))
-
-        if formatted_table and formatted_table != result.stdout:
-            print(formatted_table)
-        elif is_cyber and is_cyber_tool and result.stdout:
-            print(result.stdout)
-        elif not (is_cyber and is_cyber_tool):
-            if has_ui:
-                self.ui.print_result(command, result, language_hint=language_hint, parsed_output=parsed_output)
-            else:
-                print(f"\n[Exit code: {code}]")
-                if result.stdout:
-                    print(result.stdout)
-                if result.stderr:
-                    print(f"Error: {result.stderr}")
-
-        # ── Plain-English Smart Error & Recursive Self-Correction Loop ──
-        if code != 0:
-            err_text = result.stderr or result.stdout or ""
-            # Smart Error Diagnosis in Plain English
-            if is_cyber or is_cyber_tool:
-                try:
-                    from editions.cyber.cyber_formatter import CyberFormatter
-                    print(CyberFormatter.format_smart_error(command, err_text, code))
-                except Exception:
-                    pass
-
-            corrected_cmd = ""
-            # 1. Try recursive learner (for cyber flags & environment adjustments)
-            if hasattr(self, 'recursive_learner') and self.recursive_learner:
-                delta = self.recursive_learner.analyze_result(
-                    command=command,
-                    returncode=code,
-                    stdout=result.stdout or "",
-                    stderr=result.stderr or "",
-                )
-                if delta:
-                    card = self.recursive_learner.format_correction_card(delta)
-                    print("\n" + card)
-                    corrected_cmd = delta.suggested_command
-
-            # 2. Try offline ErrorFixer (for missing packages, syntax, permissions)
-            if not corrected_cmd and hasattr(self, 'fixer') and self.fixer:
-                fix_res = self.fixer.fix(err_text, command)
-                if fix_res and fix_res.fix_command and fix_res.confidence >= 0.70:
-                    print(f"\n  💡 \033[1mSmart Fix:\033[0m \033[32m{fix_res.fix_command}\033[0m ({fix_res.explanation})")
-                    corrected_cmd = fix_res.fix_command
-
-            # Interactive 1-key fix execution
-            if corrected_cmd and sys.stdin.isatty() and os.environ.get("NEUROSHELL_TEST_MODE") != "1":
-                try:
-                    choice = input(f"  Run suggested fix: '{corrected_cmd}'? [y/N]: ").strip().lower()
-                    if choice in ("y", "yes"):
-                        self._handle_shell_command(corrected_cmd, cid)
-                        if hasattr(self, 'recursive_learner') and self.recursive_learner:
-                            self.recursive_learner.consolidate_success(command, command, corrected_cmd)
-                except Exception:
-                    pass
-        else:
-            if hasattr(self, 'recursive_learner') and self.recursive_learner:
-                self.recursive_learner.consolidate_success(command, command, command)
 
         # Store in history
         if hasattr(self, 'history') and self.history:
@@ -2287,7 +2162,7 @@ class NeuroShell:
                     exit_code=result.exit_code,
                     stdout_preview=result.stdout[:500] if result.stdout else "",
                     stderr_preview=result.stderr[:200] if result.stderr else "",
-                    cwd=os.getcwd(),
+                    cwd=result.cwd,
                     shell=result.shell,
                     duration_ms=result.duration_ms,
                     session_id=self.session_id,
@@ -2317,7 +2192,7 @@ class NeuroShell:
                     command=command,
                     success=result.exit_code == 0,
                     duration_ms=result.duration_ms,
-                    context=os.getcwd(),
+                    context=result.cwd,
                 )
             except Exception:
                 pass
@@ -2349,7 +2224,7 @@ class NeuroShell:
         # 5. Workspace Profile auto-activation
         if hasattr(self, "workspace_profiles") and self.workspace_profiles:
             try:
-                self.workspace_profiles.activate(os.getcwd())
+                self.workspace_profiles.activate(result.cwd)
             except Exception:
                 pass
 
@@ -2372,53 +2247,15 @@ class NeuroShell:
             self._last_error_output = ""
 
         self.tracer.add_event(cid, "complete", exit_code=result.exit_code)
+        return result
 
-    def _update_target_graph_from_output(self, command: str, stdout: str) -> None:
-        """Parse reconnaissance scan outputs and update the persistent TargetGraph."""
-        if not hasattr(self, 'target_graph') or not self.target_graph or not stdout:
-            return
-
-        cmd_lower = command.lower()
-        # 1. Nmap port scan parsing
-        if "nmap" in cmd_lower:
-            ip = ""
-            for line in stdout.splitlines():
-                if "Nmap scan report for" in line:
-                    raw_target = line.replace("Nmap scan report for", "").strip()
-                    if "(" in raw_target and ")" in raw_target:
-                        parts = raw_target.split("(")
-                        hostname = parts[0].strip()
-                        ip_addr = parts[1].replace(")", "").strip()
-                        self.target_graph.add_host(ip_addr, hostname=hostname)
-                        ip = ip_addr
-                    else:
-                        self.target_graph.add_host(raw_target)
-                        ip = raw_target
-                elif "/tcp" in line or "/udp" in line:
-                    parts = line.strip().split()
-                    if len(parts) >= 3 and ip:
-                        port_proto = parts[0].split("/")
-                        if len(port_proto) == 2 and port_proto[0].isdigit():
-                            port = int(port_proto[0])
-                            proto = port_proto[1]
-                            state = parts[1]
-                            if "open" in state.lower():
-                                service = parts[2]
-                                version = " ".join(parts[3:]) if len(parts) > 3 else ""
-                                self.target_graph.add_port(ip, port, protocol=proto, service=service, version=version)
-
-        # 2. Gobuster / FFuF endpoint parsing
-        elif "gobuster" in cmd_lower or "ffuf" in cmd_lower:
-            m_url = re.search(r"-u\s+(https?://[^\s/]+)", command)
-            host = m_url.group(1).replace("http://", "").replace("https://", "").split(":")[0] if m_url else "web_target"
-            for line in stdout.splitlines():
-                m_path = re.search(r"(\S+)\s+\(Status:\s*(\d+)\)", line)
-                if m_path:
-                    path = m_path.group(1)
-                    status_code = int(m_path.group(2))
-                    self.target_graph.add_web_path(host, 80, path, status_code=status_code)
 
     def _handle_natural_language(self, user_input: str, entities, intent, cid: str):
+        from intelligence.action_contract import clarification_reason
+        reason = clarification_reason(user_input)
+        if reason:
+            self.ui.print_info(reason)
+            return
 
         # ---- v5.0 Offline/PII Hooks ----
         if getattr(self.config, 'raw_shell_mode', False):
@@ -2430,133 +2267,34 @@ class NeuroShell:
             self.ui.print_error('Raw Shell Mode: Command not found in offline dictionary. Try phrasing it differently.')
             return
 
-        # PII Scrubbing
-        safe_input = self.pii_scrubber.scrub(user_input)
-        if safe_input != user_input:
-            self.ui.print_info('🔒 PII Scrubber redacted sensitive data before cloud transmission.')
-            user_input = safe_input
-
-        # Check offline fallback
-        provider, reason = self.offline_fallback.get_active_provider()
-        if provider == 'ollama' and reason == 'offline-fallback':
-            self.ui.print_warning('☁️ Cloud unavailable. Pivoting to local Ollama.')
-            self.config.llm.provider = 'ollama'
-
-        # Optional: Test C++ parser just for benchmarking if enabled
-        if getattr(self, '_cpp_enabled', False):
-            try:
-                self.cpp_parser.parse(user_input)
-            except Exception:
-                pass
-
-        # ---- Cyber & Standard Fast Intent Synthesizer ----
-        if getattr(self, "edition", "standard") == "cyber":
-            from editions.cyber.cyber_patterns import translate_cyber_intent
-            cyber_cmd = translate_cyber_intent(user_input)
-            if cyber_cmd:
-                print(f"\n\033[1m\033[38;2;74;222;128m⚡ Cyber Synthesis:\033[0m \033[1m\033[38;2;241;245;249m{cyber_cmd}\033[0m")
-                if self.ui.confirm("Execute cyber command?"):
-                    return self._handle_shell_command(cyber_cmd, cid)
-                return
-
-        from editions.standard.dev_patterns import translate_dev_intent
-        dev_cmd = translate_dev_intent(user_input)
-        if dev_cmd:
-            print(f"\n\033[1m\033[38;2;56;189;248m⚡ Dev Synthesis:\033[0m \033[1m\033[38;2;241;245;249m{dev_cmd}\033[0m")
-            if self.ui.confirm("Execute command?"):
-                return self._handle_shell_command(dev_cmd, cid)
-            return
-
-        if hasattr(self, 'recursive_learner') and self.recursive_learner:
-            cached_cmd = self.recursive_learner.get_cached_fix(user_input)
-            if cached_cmd:
-                print(f"\n\033[1m\033[38;2;192;132;252m🧠 AutoDream Recall (<0.1ms):\033[0m \033[1m\033[38;2;241;245;249m{cached_cmd}\033[0m")
-                if self.ui.confirm("Execute recalled command?"):
-                    return self._handle_shell_command(cached_cmd, cid)
-                return
-
-        """Handle NL translation with entity enrichment and streaming."""
+        # One translator owns constraints, workspace selection and fallback.
+        # Keep literal local arguments intact; provider transport handles prompts.
         self.tracer.add_event(cid, "translate_start")
-
-        entity_dict = {}
-        if entities.has_entities:
-            entity_dict = {
-                "paths": entities.paths,
-                "packages": entities.packages,
-                "urls": entities.urls,
-                "numbers": entities.numbers,
-                "commands": entities.commands,
-                "git_refs": entities.git_refs,
-                "docker": entities.docker_entities,
-                "ports": [str(p) for p in entities.ports],
-                "env_vars": entities.env_vars,
-            }
-
-        # Show streaming indicator for LLM translations
-        import sys
-        sys.stdout.write("\r  🤖 Thinking")
-        sys.stdout.flush()
-        _dots = [0]
-        _orig_generate = None
-
-        # Wrap LLM generate to show streaming dots
-        if hasattr(self.translator, 'llm') and self.translator.llm:
-            _orig_generate = self.translator.llm.generate_json
-            def _streaming_generate(prompt, system_prompt=""):
-                # Show streaming dots during LLM call
-                stop_event = threading.Event()
-                def _animate():
-                    while not stop_event.is_set():
-                        _dots[0] = (_dots[0] % 3) + 1
-                        sys.stdout.write(f"\r  🤖 Thinking{'.' * _dots[0]}{'   ' if _dots[0] < 3 else ''}")
-                        sys.stdout.flush()
-                        stop_event.wait(0.4)
-                t = threading.Thread(target=_animate, daemon=True)
-                t.start()
-                try:
-                    result = _orig_generate(prompt, system_prompt)
-                finally:
-                    stop_event.set()
-                    sys.stdout.write("\r" + " " * 40 + "\r")
-                    sys.stdout.flush()
-                return result
-            self.translator.llm.generate_json = _streaming_generate
-
-        try:
-            translation = self.translator.translate(user_input, entity_dict)
-        finally:
-            # Restore original method
-            if _orig_generate:
-                self.translator.llm.generate_json = _orig_generate
-            sys.stdout.write("\r" + " " * 40 + "\r")
-            sys.stdout.flush()
-
+        entity_dict = ({kind: entities.by_type(kind) for kind in {e.entity_type for e in entities.entities}}
+                       if entities is not None else {})
+        translation = self.translator.translate(user_input, entity_dict)
         self.tracer.add_event(cid, "translate_done", confidence=translation.confidence)
-
         if not translation.command:
             self.ui.print_error(translation.explanation)
             return
-
         self.ui.print_translation(translation)
-
         if translation.provenance:
             self.provenance.record(translation.provenance)
-
-        if translation.confidence >= 0.8:
-            if self.ui.confirm("Execute?"):
-                self.feedback.record_accept("translation", user_input, translation.command)
-                self._handle_shell_command(translation.command, cid)
-            else:
-                self.feedback.record_reject("translation", user_input, translation.command)
-        else:
-            if self.ui.confirm("Low confidence. Execute anyway?"):
-                self.feedback.record_accept("translation", user_input, translation.command)
-                self._handle_shell_command(translation.command, cid)
-            else:
-                self.feedback.record_reject("translation", user_input, translation.command)
+        question = "Execute?" if translation.confidence >= .8 else "Low confidence. Execute anyway?"
+        if self.ui.confirm(question):
+            self.feedback.record_accept("translation", user_input, translation.command)
+            return self._handle_shell_command(translation.command, cid,
+                is_destructive=translation.is_destructive, confidence=translation.confidence)
+        self.feedback.record_reject("translation", user_input, translation.command)
 
     def _handle_followup(self, user_input: str, cid: str):
         """Handle follow-up requests using conversation memory."""
+        from intelligence.action_contract import clarification_reason
+        surface = re.sub(r"^(?:(?:now|also|then|only)\s+)+", "", user_input.strip(), flags=re.I)
+        reason = clarification_reason(surface)
+        if reason:
+            self.ui.print_info(reason)
+            return
         self.tracer.add_event(cid, "followup_start")
 
         # Build conversation context from memory
@@ -2571,7 +2309,8 @@ class NeuroShell:
         system_prompt = (
             "You are a shell command translator. The user is following up on previous commands.\n"
             "Given the conversation history and the new request, generate the next shell command.\n"
-            f"OS: {os.name}, Shell: {'powershell' if os.name == 'nt' else 'bash'}\n"
+            f"OS: {platform.system()}, Shell: {self.config.default_shell}\n"
+            f"Working directory: {self.executor.cwd}\n"
             "Respond with ONLY the shell command, nothing else."
         )
         prompt = f"Previous context:\n{context_str}\n\nNew request: {user_input}"
@@ -2586,22 +2325,24 @@ class NeuroShell:
             sys.stdout.flush()
 
             if response.success and response.text.strip():
-                command = response.text.strip().strip('`').strip()
-                # Clean markdown fencing
-                if command.startswith("```"):
-                    command = command.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+                command = response.text.strip()
+                fence = re.fullmatch(r"```[^\r\n`]*\r?\n(.*?)\r?\n```", command, re.S)
+                if fence:
+                    command = fence[1].strip()
+                elif "```" in command:
+                    self.ui.print_error("Incomplete or ambiguous command response; nothing executed.")
+                    return
+                if not command:
+                    self.ui.print_info("No follow-up command was selected.")
+                    return
 
                 self.ui.print_info(f"  🔄 Follow-up: {command}")
                 if self.ui.confirm("Execute?"):
-                    self._handle_shell_command(command, cid)
-                    # Record in conversation memory
-                    self._conversation_context.append({
-                        'input': user_input,
-                        'command': command,
-                        'output': '',
-                    })
-                    if len(self._conversation_context) > self._MAX_MEMORY:
-                        self._conversation_context.pop(0)
+                    result = self._handle_shell_command(command, cid)
+                    # Execution owns history; preserve the request on that one
+                    # entry only if the command actually ran.
+                    if result is not None and self._conversation_context:
+                        self._conversation_context[-1]['input'] = user_input
                 return
 
         sys.stdout.write("\r" + " " * 40 + "\r")
@@ -2722,72 +2463,7 @@ class NeuroShell:
             self.ui.print_info("  📌 Bookmark commands: !save <name> <cmd>, !run <name>, !list, !delete <name>")
 
     def _handle_agent(self, task_description: str, cid: str):
-        """Handle AI agent mode — multi-step task planning and execution."""
-        self.tracer.add_event(cid, "agent_start")
-
-        import sys
-        sys.stdout.write("  🤖 Planning")
-        sys.stdout.flush()
-
-        plan = self.agent.plan(task_description)
-        sys.stdout.write("\r" + " " * 40 + "\r")
-        sys.stdout.flush()
-
-        if not plan or not plan.steps:
-            self.ui.print_error("Could not create an execution plan.")
-            return
-
-        # Display the plan
-        print(plan.display())
-        print()
-
-        if not self.ui.confirm("Execute this plan?"):
-            self.ui.print_info("  ⏹️ Plan aborted.")
-            return
-
-        # Execute step by step
-        for step in plan.steps:
-            step.status = "running"
-            print(f"\n  🔄 Step {step.order}/{plan.total_steps}: {step.description}")
-            print(f"     $ {step.command}")
-
-            # Safety check each step
-            safety = self.safety.check(step.command)
-            if safety.risk_level in (self._RiskLevel.DANGER, self._RiskLevel.BLOCKED):
-                step.status = "skipped"
-                policy_tag = self._policy_tag()
-                if policy_tag:
-                    self.ui.print_info(f"  ⛔ Blocked by safety {policy_tag}: {safety.reason}")
-                else:
-                    self.ui.print_info(f"  ⛔ Blocked by safety: {safety.reason}")
-                continue
-
-            if safety.needs_confirmation:
-                if not self.ui.confirm(f"  ⚠️ {safety.reason}. Continue?"):
-                    step.status = "skipped"
-                    continue
-
-            # Execute
-            result = self.executor.execute(step.command)
-            if result.exit_code == 0:
-                step.status = "success"
-                plan.completed_steps += 1
-                output_preview = (result.stdout or "")[:200]
-                if output_preview:
-                    print(f"     {output_preview}")
-                print(f"  ✅ Step {step.order} complete ({result.duration_ms:.0f}ms)")
-            else:
-                step.status = "failed"
-                error_preview = (result.stderr or result.stdout or "")[:200]
-                print(f"  ❌ Step {step.order} failed: {error_preview}")
-                if not self.ui.confirm("Continue with remaining steps?"):
-                    plan.status = "aborted"
-                    break
-
-        plan.status = "completed" if plan.completed_steps == plan.total_steps else "partial"
-        print(f"\n  📊 Agent complete: {plan.completed_steps}/{plan.total_steps} steps succeeded")
-        self.tracer.add_event(cid, "agent_done", steps=plan.total_steps,
-                              completed=plan.completed_steps)
+        self.ui.print_error("Agent and swarm features are retired. Use /help for local commands.")
 
     def _handle_script(self, description: str, cid: str):
         """Handle script generation requests."""
@@ -2806,15 +2482,17 @@ class NeuroShell:
 
         # Offer to save
         if self.ui.confirm("Save this script?"):
-            filepath = self.script_generator.save(script)
+            filepath = self.script_generator.save(script, directory=self.executor.cwd)
             self.ui.print_info(f"  💾 Saved to: {filepath}")
 
             # Offer to execute
             if self.ui.confirm("Execute the script now?"):
+                from core.shell_syntax import quote_argument
+                target = quote_argument(str(filepath), self.config.default_shell)
                 if script.language == "powershell":
-                    self._handle_shell_command(f"powershell -File {filepath}", cid)
+                    self._handle_shell_command(f"powershell -NoProfile -File {target}", cid)
                 else:
-                    self._handle_shell_command(f"bash {filepath}", cid)
+                    self._handle_shell_command(f"bash {target}", cid)
 
         self.tracer.add_event(cid, "script_done")
 
@@ -2838,7 +2516,11 @@ class NeuroShell:
             step.status = "running"
             print(f"\n  [{step.order}/{plan.total_steps}] {step.command}")
 
-            result = self.executor.execute(step.command)
+            result = self._handle_shell_command(step.command, cid, is_destructive=step.is_destructive)
+            if result is None:
+                step.status = "blocked"
+                self.ui.print_info("Chain stopped: a required step was not approved.")
+                break
             if result.exit_code == 0:
                 step.status = "success"
                 if result.stdout:
@@ -2881,26 +2563,32 @@ class NeuroShell:
 
     def _handle_history_export(self, user_input: str):
         """Handle history export commands."""
-        parts = user_input.lower().replace("history export", "").strip().split()
-        fmt = "json"
-        filename = None
-        for p in parts:
-            if p in ("json", "csv", "text", "txt"):
-                fmt = p
+        from core.shell_syntax import split_control_arguments
+        try:
+            parts = split_control_arguments(user_input[len("history export"):].strip())
+            fmt = "json"
+            filenames = []
+            for part in parts:
+                if part.lower() in {"json", "csv", "text", "txt"}:
+                    fmt = part.lower()
+                else:
+                    filenames.append(part)
+            if len(filenames) > 1:
+                self.ui.print_info('Usage: history export [json|csv|text] ["filename"]')
+                return
+            filename = filenames[0] if filenames else f"neuroshell_history.{fmt}"
+            filepath = Path(filename)
+            if not filepath.is_absolute():
+                filepath = Path(self.executor.cwd) / filepath
+            if fmt == "json":
+                self.history.export_json(filepath)
+            elif fmt == "csv":
+                self.history.export_csv(filepath)
             else:
-                filename = p
-
-        if not filename:
-            filename = f"neuroshell_history.{fmt if fmt != 'txt' else 'text'}"
-
-        filepath = Path(filename)
-        if fmt == "json":
-            self.history.export_json(filepath)
-        elif fmt == "csv":
-            self.history.export_csv(filepath)
-        else:
-            self.history.export_text(filepath)
-        self.ui.print_info(f"  💾 History exported to: {filepath.absolute()}")
+                self.history.export_text(filepath)
+            self.ui.print_info(f"  💾 History exported to: {filepath.absolute()}")
+        except (ValueError, OSError) as exc:
+            self.ui.print_error(f"  History export failed: {exc}")
 
     # ═══════════════════════════════════════════════════════
     # Unified Slash Command Router (/)
@@ -2915,176 +2603,84 @@ class NeuroShell:
         if not clean.startswith("/"):
             return False
 
-        if not cid and hasattr(self, "tracer") and self.tracer:
+        owns_trace = not cid
+        if owns_trace and hasattr(self, "tracer") and self.tracer:
             cid = self.tracer.start_trace()
 
         try:
             return self._dispatch_slash_command(clean, cid)
         finally:
-            if cid and hasattr(self, "tracer") and self.tracer:
+            if owns_trace and cid and hasattr(self, "tracer") and self.tracer:
                 try:
                     self.tracer.end_trace(cid)
                 except Exception:
                     pass
 
     def _dispatch_slash_command(self, clean: str, cid: str = "") -> bool:
+        from core.retired_features import is_retired_request, retirement_message
+        if is_retired_request(clean):
+            self.ui.print_error(retirement_message(clean))
+            return True
+        session = None
+        manager = getattr(self, 'session_state', None)
+        if manager is not None:
+            try:
+                session = manager.snapshot()
+            except (OSError, ValueError) as exc:
+                self.ui.print_error(str(exc))
+                return True
         parts = clean[1:].strip().split(None, 1)
         if not parts:
             self._handle_slash_help()
             return True
 
         cmd = parts[0].lower()
+        planner = getattr(self, 'plan_mode', None)
+        if planner is not None and planner.is_active and cmd not in {'plan', 'scope', 'mode', 'edition', 'help', '?', 'status'}:
+            self.ui.print_error('Plan mode is active; command was not executed')
+            return True
         arg_str = parts[1].strip() if len(parts) > 1 else ""
-        args = shlex.split(arg_str, posix=(os.name != "nt")) if arg_str else []
+        from core.shell_syntax import split_control_arguments
+        try:
+            args = split_control_arguments(arg_str)
+        except ValueError as exc:
+            self.ui.print_error(f"Invalid arguments: {exc}")
+            return True
 
         if cmd in ("help", "?"):
             self._handle_slash_help()
             return True
 
         if cmd in ("api-key", "apikey", "key"):
-            self._handle_slash_api_key(args)
+            self.ui.print_error("AI provider credentials are retired. The local model needs no API key.")
             return True
 
-        if cmd in ("mode", "edition"):
-            if not arg_str:
-                cur = getattr(self, "edition", "standard")
-                self.ui.print_info(f"  Current edition: {cur.upper()}")
-                self.ui.print_info("  Usage: /mode [standard|cyber]")
-            elif arg_str.lower() in ("cyber", "redteam", "kali"):
-                self.edition = "cyber"
-                print("\n\033[1m\033[38;2;74;222;128m╭── 🛡️ NeuroShell Cyber Edition Activated ────────────────────────────╮\033[0m")
-                print("\033[38;2;74;222;128m│\033[0m Mode:        Kali Security & Penetration Testing Orchestrator")
-                print("\033[38;2;74;222;128m│\033[0m Engine:      Transparent WSL2 Kali Bridge / Native POSIX PTY")
-                print("\033[38;2;74;222;128m│\033[0m Scope Guard: ACTIVE")
-                print("\033[38;2;74;222;128m│\033[0m Features:    Payload Crafter, Staging Hub, Reverse Listeners")
-                print("\033[38;2;74;222;128m╰─────────────────────────────────────────────────────────────────────╯\033[0m\n")
-            elif arg_str.lower() in ("standard", "dev", "normal"):
-                self.edition = "standard"
-                print("\n\033[1m\033[38;2;56;189;248m╭── ⚡ NeuroShell Standard Developer Edition Activated ───────────────╮\033[0m")
-                print("\033[38;2;56;189;248m│\033[0m Mode:        Full-Stack Polyglot Developer Terminal")
-                print("\033[38;2;56;189;248m│\033[0m Languages:   Python, C++, Java, Rust, Go, TypeScript, C#, Dart")
-                print("\033[38;2;56;189;248m│\033[0m Features:    Zero-Config Code Runner, Git & GitHub Lifecycle")
-                print("\033[38;2;56;189;248m╰─────────────────────────────────────────────────────────────────────╯\033[0m\n")
-            return True
-
-        if cmd == "scope":
-            if not hasattr(self, 'cyber_scope') or not self.cyber_scope:
-                from editions.cyber.scope_guard import ScopeGuard
-                self.cyber_scope = ScopeGuard()
-            if not args or args[0] in ("show", "list", "status"):
-                print(self.cyber_scope.format_scope_status())
-            elif args[0] in ("add", "set") and len(args) > 1:
-                self.cyber_scope.add_target(args[1])
-                self.ui.print_info(f"  ✔ Target added to scope: {args[1]}")
-            elif args[0] == "clear":
-                self.cyber_scope.clear()
-                self.ui.print_info("  ✔ Engagement scope cleared.")
-            else:
-                self.ui.print_info("  Usage: /scope [show|add <target>|clear]")
-            return True
-
-        if cmd == "payload":
-            from editions.cyber.payloads.generator import PayloadGenerator
-            if not args:
-                self.ui.print_info("  Usage: /payload <bash|python|powershell|php|nc|socat> [lhost] [lport]")
-            else:
-                ptype = args[0]
-                lhost = args[1] if len(args) > 1 else "10.10.10.5"
-                lport = int(args[2]) if len(args) > 2 and args[2].isdigit() else 4444
-                res = PayloadGenerator.generate_reverse_shell(ptype, lhost=lhost, lport=lport)
-                if res.success:
-                    print(f"\n\033[1m\033[38;2;74;222;128m╭── 🎯 Generated {res.payload_type.upper()} Reverse Shell ─────────────────╮\033[0m")
-                    print(f"  \033[38;2;241;245;249m{res.raw_payload}\033[0m")
-                    print("\033[1m\033[38;2;74;222;128m╰─────────────────────────────────────────────────────────────────────╯\033[0m\n")
+        if cmd in ('mode', 'edition', 'scope'):
+            from core.session_state import SessionState
+            manager = getattr(self, 'session_state', None)
+            if manager is None:
+                manager = self.session_state = SessionState(self)
+            try:
+                if cmd in ('mode', 'edition'):
+                    if len(args) > 1:
+                        raise ValueError('Usage: /mode [standard]; legacy cyber scope is retained only for compatibility')
+                    if args:
+                        aliases = {'dev': 'standard', 'developer': 'standard', 'normal': 'standard',
+                                   'redteam': 'cyber', 'kali': 'cyber'}
+                        manager.update({'edition': aliases.get(args[0].lower(), args[0].lower())})
+                    self.ui.print_info('Active edition: ' + manager.snapshot()['edition'])
                 else:
-                    self.ui.print_error(f"  ❌ {res.error_message}")
-            return True
-
-        if cmd in ("stage", "staging"):
-            if not hasattr(self, "_staging_mgr"):
-                from editions.cyber.staging.http_server import StagingServerManager
-                self._staging_mgr = StagingServerManager()
-            if args and args[0] == "stop":
-                self._staging_mgr.stop()
-                self.ui.print_info("  ✔ Staging server stopped.")
-            else:
-                port = int(args[1]) if len(args) > 1 and args[1].isdigit() else (int(args[0]) if args and args[0].isdigit() else 8000)
-                directory = args[0] if args and not args[0].isdigit() and args[0] != "start" else os.getcwd()
-                self._staging_mgr.start(directory=directory, port=port)
-                self.ui.print_info(f"  ✔ Staging server active on port {port} (Root: {directory})")
-            return True
-
-        if cmd in ("listen", "listener"):
-            from editions.cyber.listeners.listener_daemon import ListenerManager
-            port = int(args[0]) if args and args[0].isdigit() else 4444
-            tool = args[1] if len(args) > 1 else "nc"
-            cmd_str = ListenerManager.build_listener_command(port, tool=tool)
-            print(f"\n\033[1m\033[38;2;74;222;128m╭── 👂 Listener Command (Port {port}) ─────────────────────────╮\033[0m")
-            print(f"  \033[1m\033[38;2;241;245;249m{cmd_str}\033[0m")
-            print("\033[1m\033[38;2;74;222;128m├─────────────────────────────────────────────────────────────────────┤\033[0m")
-            print("  TTY Upgrade Sequence:")
-            for s in ListenerManager.tty_upgrade_sequence()[:3]:
-                print(f"    • {s}")
-            print("\033[1m\033[38;2;74;222;128m╰─────────────────────────────────────────────────────────────────────╯\033[0m\n")
-            return True
-
-        if cmd in ("toolchain", "tools"):
-            from editions.cyber.wsl_bridge import WSLKaliBridge
-            print("\n" + WSLKaliBridge.format_toolchain_status())
-            return True
-
-        if cmd == "rag":
-            if not hasattr(self, "rag_engine") or not self.rag_engine:
-                from intelligence.rag_engine import DualRAGEngine
-                self.rag_engine = DualRAGEngine()
-            if not arg_str:
-                self.ui.print_info("  Usage: /rag <search query across GTFOBins, LOLBAS, and tools>")
-            else:
-                res = self.rag_engine.search(arg_str, top_k=5)
-                print("\n" + self.rag_engine.format_results(res))
-            return True
-
-        if cmd in ("target", "targets"):
-            if not hasattr(self, 'target_graph') or not self.target_graph:
-                from editions.cyber.target_graph import TargetGraph
-                self.target_graph = TargetGraph()
-            if args and args[0] == "add" and len(args) > 1:
-                ip = args[1]
-                hostname = args[2] if len(args) > 2 else ""
-                self.target_graph.add_host(ip, hostname=hostname)
-                self.ui.print_info(f"  ✔ Added host {ip} to target graph.")
-            elif args and args[0] == "summary":
-                summary = self.target_graph.get_summary()
-                self.ui.print_info(f"  Hosts: {summary['total_hosts']} | Ports: {summary['total_open_ports']} | Credentials: {summary['total_credentials']}")
-            else:
-                print(self.target_graph.format_topology())
-            return True
-
-        if cmd in ("report", "export"):
-            if not hasattr(self, 'target_graph') or not self.target_graph:
-                from editions.cyber.target_graph import TargetGraph
-                self.target_graph = TargetGraph()
-            sub = args[0].lower() if args else ""
-            if sub in ("json", "export-json"):
-                json_path = "engagement_report.json"
-                self.target_graph.export_json(json_path)
-                self.ui.print_info(f"  💾 JSON target export generated: {Path(json_path).absolute()}")
-            else:
-                report_path = "engagement_report.md"
-                self.target_graph.export_markdown_report(report_path)
-                self.ui.print_info(f"  📝 Executive Markdown report generated: {Path(report_path).absolute()}")
-            return True
-
-        if cmd in ("learned", "autodream", "fixes"):
-            if not hasattr(self, "recursive_learner") or not self.recursive_learner:
-                from intelligence.recursive_learner import RecursiveLearner
-                self.recursive_learner = RecursiveLearner()
-            stats = self.recursive_learner.get_learning_stats()
-            print(f"\n\033[1m\033[38;2;74;222;128m╭── 🧠 AutoDream & Recursive Learning Memory ────────────────────────╮\033[0m")
-            print(f"  \033[38;2;74;222;128m│\033[0m Active AutoDream Fixes:  \033[1m\033[32m{stats.get('total_autodream_fixes', 0)}\033[0m")
-            print(f"  \033[38;2;74;222;128m│\033[0m Session Memory Recalls: \033[1m\033[36m{stats.get('session_recalls', 0)}\033[0m")
-            print(f"  \033[38;2;74;222;128m│\033[0m Auto-correction Rate:   \033[1m\033[33m100%\033[0m (<0.1ms instant replay)")
-            print(f"\033[1m\033[38;2;74;222;128m╰─────────────────────────────────────────────────────────────────────╯\033[0m\n")
+                    if not args or args[0] in ('show', 'list', 'status'):
+                        if len(args) > 1:
+                            raise ValueError('Scope display takes no targets')
+                    else:
+                        action = {'rm': 'remove', 'del': 'remove'}.get(args[0], args[0])
+                        manager.update({'action': action, 'targets': args[1:]})
+                    state = manager.snapshot()['scope']
+                    self.ui.print_info("Scope guard " + ('enabled' if state['enabled'] else 'disabled') + ': ' +
+                                       (', '.join(state['targets']) or 'no targets authorized'))
+            except (ValueError, UnicodeError, OSError) as exc:
+                self.ui.print_error(str(exc))
             return True
 
         if cmd in ("native", "gemma", "ondevice"):
@@ -3092,12 +2688,12 @@ class NeuroShell:
             if not hasattr(self, "native_engine") or not self.native_engine:
                 self.native_engine = NativeEngine()
             st = self.native_engine.get_status()
-            print(f"\n\033[1m\033[38;2;56;189;248m╭── ⚡ NeuroShell On-Device Native AI Engine ─────────────────────────╮\033[0m")
-            print(f"  \033[38;2;56;189;248m│\033[0m Model Architecture:     \033[1mgoogle/embeddinggemma-270m (INT8 Quantized)\033[0m")
-            print(f"  \033[38;2;56;189;248m│\033[0m Representation Heads:  \033[36mMatryoshka [128, 256, 768] dims\033[0m")
-            print(f"  \033[38;2;56;189;248m│\033[0m Canonical Vectors:     \033[32m{st.get('canonical_actions_count', 74)} Actions Pre-Indexed\033[0m")
-            print(f"  \033[38;2;56;189;248m│\033[0m Local ONNX Engine:     \033[32m{'ONLINE' if st.get('onnx_available') else 'FALLBACK'}\033[0m (Sub-50ms CPU Parity)")
-            print(f"\033[1m\033[38;2;56;189;248m╰─────────────────────────────────────────────────────────────────────╯\033[0m\n")
+            print("\n\033[1m\033[38;2;56;189;248m╭── ⚡ NeuroShell On-Device Native AI Engine ─────────────────────────╮\033[0m")
+            print("  \033[38;2;56;189;248m│\033[0m Tier-1 Fast Router:   \033[1mBAAI/bge-small-en-v1.5 (INT8 ONNX, 384-d)\033[0m")
+            print("  \033[38;2;56;189;248m│\033[0m Tier-2 Code SLM:      \033[36mQwen2.5-Coder-0.5B (Q4_K_M + Fixer/Explain LoRAs)\033[0m")
+            print(f"  \033[38;2;56;189;248m│\033[0m Canonical Vectors:    \033[32m{st.get('canonical_actions_count', 0)} Actions Pre-Indexed\033[0m")
+            print(f"  \033[38;2;56;189;248m│\033[0m Local ONNX Engine:    \033[32m{'ONLINE' if st.get('onnx_available') else 'FALLBACK'}\033[0m (<15ms CPU Parity)")
+            print("\033[1m\033[38;2;56;189;248m╰─────────────────────────────────────────────────────────────────────╯\033[0m\n")
             return True
 
         if cmd in ("train", "training"):
@@ -3134,31 +2730,21 @@ class NeuroShell:
                         sel = select_menu("Select Active LLM Model", opts, default_index=def_idx)
                         if sel is not None:
                             ok, msg = self.model_manager.switch_model(models[sel]["name"])
-                            self.ui.print_info(f"  {'✅' if ok else '❌'} {msg}")
+                            (self.ui.print_info if ok else self.ui.print_error)(f"  {msg}")
                     else:
                         print(self.model_manager.get_formatted_list())
                 else:
-                    self.ui.print_info("  Model manager unavailable")
+                    self.ui.print_error("  Model manager unavailable")
             else:
                 if hasattr(self, "model_manager") and self.model_manager:
                     ok, msg = self.model_manager.switch_model(arg_str)
-                    self.ui.print_info(f"  {'✅' if ok else '❌'} {msg}")
+                    (self.ui.print_info if ok else self.ui.print_error)(f"  {msg}")
                 else:
-                    self.ui.print_info("  Model manager unavailable")
+                    self.ui.print_error("  Model manager unavailable")
             return True
 
-        if cmd == "swarm":
-            if not arg_str:
-                self.ui.print_info("  Usage: /swarm <complex task or description>")
-            else:
-                self._handle_slash_swarm(arg_str, cid)
-            return True
-
-        if cmd == "agent":
-            if not arg_str:
-                self.ui.print_info("  Usage: /agent <goal or task>")
-            else:
-                self._handle_agent(arg_str, cid)
+        if cmd in {"swarm", "agent", "api-key"}:
+            self.ui.print_info("This feature is retired. Use /help for supported local developer commands.")
             return True
 
         if cmd == "plan":
@@ -3256,15 +2842,36 @@ class NeuroShell:
             elif args[0] == "set" and len(args) >= 3:
                 if hasattr(self, "config_editor") and self.config_editor:
                     ok, msg = self.config_editor.set_value(args[1], args[2])
-                    self.ui.print_info(f"  {msg}")
+                    (self.ui.print_info if ok else self.ui.print_error)(f"  {msg}")
             elif args[0] == "reset":
                 if hasattr(self, "config_editor") and self.config_editor:
                     print(self.config_editor.reset_to_defaults())
             elif args[0] == "save":
                 if hasattr(self, "config_editor") and self.config_editor:
-                    print(self.config_editor.save())
+                    print(self.config_editor.save(raise_errors=True))
             else:
                 self.ui.print_info("  Usage: /config [show|set <key> <val>|reset|save]")
+            return True
+
+        if cmd in ("status", "doctor", "health"):
+            provider = getattr(self.config.llm, "provider", "native")
+            model = getattr(self.config.llm, "model", "neuroshell-coder-0.5b")
+            edition = getattr(self, "edition", "standard").upper()
+            scope_str = 'Scope service unavailable'
+            if session is not None:
+                scope = session['scope']
+                scope_str = ('enabled' if scope['enabled'] else 'disabled') + ': ' + (
+                    ', '.join(scope['targets']) or 'no targets authorized')
+            planning = session['planning'] if session is not None else bool(planner and planner.is_active)
+            safety_status = 'ENABLED' if self.config.safety.enabled else 'DISABLED'
+            print("\n\033[1m\033[38;2;56;189;248m╭── ⌬ NeuroShell System & Intelligence Status ────────────────────────╮\033[0m")
+            print(f"\033[38;2;56;189;248m│\033[0m  • Active Edition:     \033[1m\033[38;2;74;222;128m{edition}\033[0m")
+            print(f"\033[38;2;56;189;248m│\033[0m  • AI Provider:        \033[1m{provider.upper()}\033[0m")
+            print(f"\033[38;2;56;189;248m│\033[0m  • Active Model:       \033[36m{model}\033[0m")
+            print(f"\033[38;2;56;189;248m│\033[0m  • Engagement Scope:   \033[33m{scope_str}\033[0m")
+            print(f"\033[38;2;56;189;248m│\033[0m  • Safety Checks:      {safety_status}")
+            print(f"\033[38;2;56;189;248m│\033[0m  • Plan Mode:          {'ACTIVE' if planning else 'INACTIVE'}")
+            print("\033[1m\033[38;2;56;189;248m╰─────────────────────────────────────────────────────────────────────╯\033[0m\n")
             return True
 
         if cmd in ("stats", "metrics", "perf"):
@@ -3280,7 +2887,7 @@ class NeuroShell:
             self._running = False
             return True
 
-        self.ui.print_info(f"  ❌ Unknown slash command: /{cmd}")
+        self.ui.print_error(f"Unknown slash command: /{cmd}")
         self.ui.print_info("  💡 Type /help to view all available commands.")
         return True
 
@@ -3292,32 +2899,21 @@ class NeuroShell:
   ╚═════════════════════════════════════════════════════════════════════════════╝
 
   🤖 AI & Multi-Agent:
-    /api-key [provider]      Configure & encrypt LLM provider API keys securely
     /model [name]            List available models or switch active LLM backend
-    /swarm <task>            Orchestrate multi-agent planner, verifier & sandbox
-    /agent <task>            Autonomous multi-step agent planner with rollback
     /plan [start|step|status] Safe architectural brainstorm & planning mode
     /dream [status|run]      AutoDream background memory consolidation engine
 
-  🛡️ Cyber Edition & RedTeam Orchestration:
-    /mode [standard|cyber]   Switch persona (Developer vs. Cyber Security Orchestrator)
+    /mode                    Inspect session restrictions (legacy cyber scope preserved)
     /scope [show|add|clear]  Engagement Scope Guard (CIDR range & target IP gate)
-    /target [summary|add]    Persistent Target Engagement Graph & Host Topology
-    /report [md|json]        Generate executive engagement security report
-    /payload <type> <ip> <p> Craft reverse shells & webshells (bash, ps, php, nc...)
-    /stage [port|stop]       Background HTTP payload delivery & staging server
-    /listen [port]           Reverse shell listener daemon with TTY auto-upgrade
-    /tools                   WSL2 Kali Linux bridge & toolchain detection
     /rag <query>             Offline vector RAG search across GTFOBins & tooltips
     /learned                 Inspect AutoDream self-improving memory & delta fixes
-    /native                  On-device EmbeddingGemma 2 (270M) INT8 neural engine
+    /native                  On-device BGE-Small INT8 + Qwen2.5-Coder-0.5B neural engine
 
   ⚡ Productivity & Shell Tools:
     /clip [copy|paste|last]  OS clipboard integration (copy output, paste cmd)
     /record [start|stop|list] Record & replay interactive terminal sessions
     /search <query>          Recursive high-speed file & repository search
     /git <status|log|clone>  Structured git ops and GitHub repo search
-    /voice [listen|toggle]   Whisper voice-to-command speech transcription
     /notebook [show|note]    Session notebook notes & markdown export
     /profile [list|create]   Per-directory workspace profiles (env, aliases)
 
@@ -3325,7 +2921,6 @@ class NeuroShell:
     /backup [run|list|restore] Automated snapshot creation & safe rollback
     /jobs [list|kill <id>]   List, monitor or kill background processes
     /snapshots [list|undo]   View file state snapshots & instant undo
-    /plugins [list|load]     Hot-reloadable plugin architecture manager
     /theme [name|list]       Switch cyberpunk CLI & TUI color themes
     /config [show|set]       Interactive TOML configuration editor
     /stats                   Session telemetry, command latencies & timers
@@ -3338,79 +2933,46 @@ class NeuroShell:
         provider = args[0].lower() if len(args) >= 1 else ""
         key = args[1] if len(args) >= 2 else ""
 
-        providers_data = [
-            {"name": "GROQ", "desc": "Fast Cloud Inference (Default)", "id": "groq"},
-            {"name": "OPENAI", "desc": "GPT-4o, GPT-4 Turbo, GPT-3.5", "id": "openai"},
-            {"name": "ANTHROPIC", "desc": "Claude 3.5 Sonnet, Claude 3 Haiku", "id": "anthropic"},
-            {"name": "GEMINI", "desc": "Google DeepMind 1.5 Pro / Flash", "id": "gemini"},
-            {"name": "OPENROUTER", "desc": "Multi-Provider AI Gateway", "id": "openrouter"},
-            {"name": "OLLAMA", "desc": "Local Private SLM (No Key Required)", "id": "ollama"},
-        ]
-
+        from core.provider_catalog import PROVIDERS
+        providers_data = PROVIDERS
+        manager = getattr(self, 'runtime_settings', None)
+        if manager is None:
+            self.ui.print_error('Settings service unavailable; restart the application')
+            return
         if not provider:
+            if not sys.stdin.isatty():
+                self.ui.print_error('Select a provider in the native settings menu')
+                return
             from ui.interactive_menu import select_menu
-            active_p = getattr(self.config.llm, "provider", "groq").lower()
-            default_idx = next((i for i, p in enumerate(providers_data) if p["id"] == active_p), 0)
-            badge_map = {i: "(Active)" for i, p in enumerate(providers_data) if p["id"] == active_p}
-
-            sel = select_menu(
-                "Select LLM Provider",
-                providers_data,
-                default_index=default_idx,
-                description="Configure, test, and encrypt provider API keys",
-                badge_map=badge_map,
-            )
+            active_p = self.config.llm.provider
+            sel = select_menu('Select LLM Provider',
+                [{'name': p['name'], 'desc': p['desc']} for p in providers_data],
+                default_index=next((i for i, p in enumerate(providers_data) if p['id'] == active_p), 0))
             if sel is None:
                 return
-            provider = providers_data[sel]["id"]
-
-        if provider == "ollama":
-            self.config.llm.provider = "ollama"
-            self.config.save()
-            self.ui.print_info("  ✅ Provider switched to Ollama (local SLM, no key required)")
+            provider = providers_data[sel]['id']
+        entry = next((p for p in providers_data if p['id'] == provider), None)
+        if entry is None:
+            self.ui.print_error('Unknown provider')
             return
-
-        if not key:
-            from ui.interactive_menu import text_prompt
-            key = text_prompt(f"Enter API key for {provider.upper()}", password=True)
-            if not key:
-                self.ui.print_info("  Operation cancelled (empty key)")
+        if entry['needs_key'] and not key:
+            if not sys.stdin.isatty():
+                self.ui.print_error('Enter credentials using the native API key menu')
                 return
-
-        # Encrypt and save
+            from ui.interactive_menu import text_prompt
+            entered_key = text_prompt(f'Enter API key for {provider.upper()}', password=True)
+            if not entered_key:
+                self.ui.print_info('Operation cancelled')
+                return
+            key = entered_key
         try:
-            self.config.save_secret(f"{provider}_api_key", key)
-            self.config.llm.provider = provider
-            self.config.save()
-
-            # Hot reload LLM client
-            if hasattr(self, "llm") and self.llm:
-                self.llm.config = self.config
-            self.ui.print_info(f"  🔐 {provider.upper()} API key securely encrypted with AES-128 & saved!")
-            self.ui.print_info(f"  ✅ Active provider set to: {provider.upper()}")
-        except Exception as e:
-            self.ui.print_error(f"  ❌ Failed to save API key: {e}")
+            state = manager.update({'provider': provider, 'api_key': key})
+            self.ui.print_info(f"Provider configured: {state['provider']} / {state['model']}")
+        except (ValueError, RuntimeError) as exc:
+            self.ui.print_error(str(exc))
 
     def _handle_slash_swarm(self, task: str, cid: str):
-        """Execute multi-agent swarm task with planning, verification, and sandbox."""
-        if not hasattr(self, "swarm_orchestrator") or not self.swarm_orchestrator:
-            self.ui.print_error("  Swarm orchestrator unavailable.")
-            return
-
-        self.ui.print_info(f"  🧠 Swarm Orchestrator activated for task: {task}")
-        try:
-            result = self.swarm_orchestrator.route_task(task)
-            self.ui.print_info(f"  👥 Agents engaged: {', '.join(result.agents_used)}")
-            if result.explanation:
-                self.ui.print_info(f"  📋 Outcome:\n{result.explanation}")
-            if result.final_command and result.is_safe:
-                self.ui.print_info(f"\n  ▶ Proposed Command: {result.final_command}")
-                if self.ui.confirm("Execute swarm command?"):
-                    self._handle_shell_command(result.final_command, cid)
-            elif not result.is_safe:
-                self.ui.print_error("  ⛔ Swarm Verification failed: Command deemed unsafe.")
-        except Exception as e:
-            self.ui.print_error(f"  ❌ Swarm execution error: {e}")
+        self.ui.print_error("Agent and swarm features are retired. Use /help for local commands.")
 
     def _handle_slash_plan(self, args: list[str]):
         """Plan Mode controller."""
@@ -3429,6 +2991,13 @@ class NeuroShell:
             else:
                 self.ui.print_info("  Plan buffer is empty. Use: /plan start <goal> or /plan add <thought>")
         elif sub == "start":
+            manager = getattr(self, 'session_state', None)
+            if manager is not None:
+                try:
+                    manager.update({'planning': True})
+                except (OSError, ValueError) as exc:
+                    self.ui.print_error(str(exc))
+                    return
             self.plan_mode.enter_plan_mode()
             goal = " ".join(args[1:]) if len(args) > 1 else ""
             if goal:
@@ -3439,6 +3008,13 @@ class NeuroShell:
             self.plan_mode.add_to_plan(thought)
             self.ui.print_info(f"  📝 Added to plan: {thought}")
         elif sub in ("exit", "finish", "stop"):
+            manager = getattr(self, 'session_state', None)
+            if manager is not None:
+                try:
+                    manager.update({'planning': False})
+                except (OSError, ValueError) as exc:
+                    self.ui.print_error(str(exc))
+                    return
             self.plan_mode.exit_plan_mode()
             self.ui.print_info("  📐 Exited Plan Mode. Returned to active execution mode.")
         else:
@@ -3463,15 +3039,15 @@ class NeuroShell:
             except Exception as e:
                 self.ui.print_error(f"  ❌ Backup failed: {e}")
         elif sub == "restore" and len(args) >= 2:
-            zip_path = args[1]
-            dest = args[2] if len(args) >= 3 else str(NEUROSHELL_DIR / "restored")
+            zip_path = str(self._working_path(args[1]))
+            dest = str(self._working_path(args[2])) if len(args) >= 3 else str(NEUROSHELL_DIR / "restored")
             try:
                 out = self.data_governance.restore_backup(zip_path, dest)
                 self.ui.print_info(f"  ✅ Backup restored safely to: {out}")
             except Exception as e:
                 self.ui.print_error(f"  ❌ Restore failed: {e}")
         elif sub == "validate" and len(args) >= 3:
-            zip_path = args[1]
+            zip_path = str(self._working_path(args[1]))
             sha = args[2]
             valid = self.data_governance.validate_backup(zip_path, sha)
             if valid:
@@ -3588,7 +3164,7 @@ class NeuroShell:
             profiles = self.workspace_profiles.list_all()
             if not profiles:
                 self.ui.print_info("  No workspace profiles configured.")
-                self.ui.print_info(f"  Current directory: {os.getcwd()}")
+                self.ui.print_info(f"  Current directory: {self._working_directory()}")
             else:
                 self.ui.print_info("  📁 Workspace Profiles:")
                 for p in profiles:
@@ -3596,18 +3172,18 @@ class NeuroShell:
                     self.ui.print_info(f"  • {p['name']}: {p['directory']}{active}")
         elif sub == "create" and len(args) >= 3:
             name = args[1]
-            directory = args[2]
+            directory = str(self._working_path(args[2]))
             p = self.workspace_profiles.create(name, directory)
             self.ui.print_info(f"  ✅ Created workspace profile '{p.name}' for {p.directory}")
         elif sub == "switch":
-            directory = args[1] if len(args) >= 2 else os.getcwd()
+            directory = str(self._working_path(args[1])) if len(args) >= 2 else self._working_directory()
             p = self.workspace_profiles.activate(directory)
             if p:
                 self.ui.print_info(f"  ✅ Activated workspace profile: {p.name}")
             else:
                 self.ui.print_info(f"  No workspace profile found for {directory}")
         elif sub == "delete" and len(args) >= 2:
-            if self.workspace_profiles.delete(args[1]):
+            if self.workspace_profiles.delete(str(self._working_path(args[1]))):
                 self.ui.print_info(f"  ✅ Deleted profile for {args[1]}")
             else:
                 self.ui.print_info(f"  ❌ No profile found for {args[1]}")
@@ -3624,7 +3200,8 @@ class NeuroShell:
             else:
                 self.ui.print_info("  ⚙️ Active Background Jobs:")
                 for j in jobs:
-                    status = "RUNNING" if j["is_running"] else f"EXIT {j['exit_code']}"
+                    is_running = j.get("running", j.get("is_running", False))
+                    status = "RUNNING" if is_running else f"EXIT {j['exit_code']}"
                     self.ui.print_info(f"  [{j['job_id']}] PID {j['pid']} | {status} | {j['elapsed_s']}s | {j['command']}")
         elif sub == "kill" and len(args) >= 2:
             if self.executor.kill_job(args[1]):
@@ -3665,27 +3242,72 @@ class NeuroShell:
 
         self.ui.print_info(f"  🔍 Scanning workspace for '{query}'...")
         start = time.time()
-        results = self.deep_search.search(query)
+        results = self.deep_search.search(query, directory=self._working_directory())
         elapsed = time.time() - start
-        print(self.deep_search.format_results(query, results, os.getcwd(), elapsed))
+        print(self.deep_search.format_results(query, results, self._working_directory(), elapsed))
+
+    def _handle_config_transfer(self, user_input: str):
+        from core.request_context import requested_directory
+        from core.scope_client import require_scope
+        from core.shell_syntax import split_control_arguments
+        from extensions.config_transfer import TransferError
+        service = getattr(self, "ext_sync", None)
+        if service is None:
+            self.ui.print_error("Configuration transfer unavailable.")
+            return
+        try:
+            parts = split_control_arguments(user_input)
+            if len(parts) not in (2, 3) or parts[1].lower() not in {"import", "export"}:
+                raise TransferError('Usage: sync export [new-file] or sync import "file"')
+            action = parts[1].lower()
+            if action == "import" and len(parts) != 3:
+                raise TransferError('Usage: sync import "file"')
+            path = Path(parts[2]).expanduser() if len(parts) == 3 else service.config_dir / "neuroshell_sync.json"
+            if not path.is_absolute():
+                path = Path(requested_directory() or self.executor.cwd) / path
+            require_scope('file', str(path))
+            require_scope('file', str(service.config_dir))
+            if action == "export":
+                self.ui.print_info("Export includes command text/history and may contain secrets; keep it private.")
+                self.ui.print_info(f"Configuration exported to: {service.export_config(path)}")
+                return
+            review = service.preview_import(path)
+            if review.get('error'):
+                raise TransferError(review['error'])
+            if not review['files']:
+                service.cancel_import(review['token'])
+                self.ui.print_info(f"No supported files to import. Skipped: {review['skipped']}")
+                return
+            if len(str(review['files'])) > 20000:
+                service.cancel_import(review['token'])
+                raise TransferError("Import is too large for an interactive review; split it into smaller bundles.")
+            import json
+
+            from intelligence.pii_scrubber import scrub
+            preview = json.dumps({'files': review['files'], 'skipped': review['skipped']}, ensure_ascii=True, indent=2)
+            self.ui.print_info("Configuration import review (secrets masked):\n" + scrub(preview))
+            self.ui.print_info("Imported aliases, snippets and corrections can change later command behavior; nothing executes now.")
+            if not self.ui.confirm("Apply these configuration files? Backups will be retained."):
+                service.cancel_import(review['token'])
+                self.ui.print_info("Configuration import cancelled; no files changed.")
+                return
+            try:
+                require_scope('file', str(path))
+                require_scope('file', str(service.config_dir))
+                result = service.import_config(path, review['token'])
+            finally:
+                service.cancel_import(review['token'])
+            if result.get('error'):
+                self.ui.print_error(f"Transfer failed: {result['error']}. Remaining changes: {result['imported']}. "
+                                    f"Rollback errors: {result.get('rollback_errors', [])}. Backup: {result.get('backup')}")
+                return
+            self.ui.print_info(f"Imported: {result['imported']}. Backup: {result['backup']}. Restart the app to reload settings.")
+        except (OSError, ValueError) as exc:
+            self.ui.print_error(f"Configuration transfer failed: {exc}")
 
     def _handle_slash_voice(self, args: list[str]):
-        """Voice transcription execution."""
-        if not hasattr(self, "ext_voice") or not self.ext_voice:
-            self.ui.print_error("  Voice engine unavailable.")
-            return
-
-        if not self.ext_voice.available:
-            self.ui.print_info("  🎤 Voice requires: pip install SpeechRecognition pyaudio")
-            return
-
-        self.ui.print_info("  🎤 Listening... Speak your command clearly")
-        text = self.ext_voice.listen()
-        if text:
-            self.ui.print_info(f"  🗣️ Transcribed: {text}")
-            self.process_input(text)
-        else:
-            self.ui.print_error("  Could not capture or transcribe speech.")
+        """Compatibility response only; never access an injected legacy engine."""
+        self.ui.print_info("Voice transcription is retired. Type a command; no audio was captured or sent.")
 
     def _handle_slash_git(self, args: list[str]):
         """Execute structured git operations."""
@@ -3693,33 +3315,38 @@ class NeuroShell:
             self.ui.print_error("  Git operations manager unavailable.")
             return
 
+        from core.request_context import requested_directory
+        from operations.git_ops import GitOps
+        git_ops = self.git_ops
+        if requested_directory() is not None and isinstance(git_ops, GitOps):
+            git_ops = GitOps(cwd=self._working_directory())
         sub = args[0].lower() if args else "status"
         try:
             if sub == "status":
-                status = self.git_ops.status()
+                status = git_ops.status()
                 self.ui.print_info(f"  🌿 Git Status: {status.summary()}")
             elif sub == "log":
-                commits = self.git_ops.log(max_count=5)
+                commits = git_ops.log(max_count=5)
                 self.ui.print_info("  📜 Recent Git Commits:")
                 for c in commits:
                     self.ui.print_info(f"  • {c}")
             elif sub == "clone" and len(args) >= 2:
                 dest = args[2] if len(args) >= 3 else ""
-                res = self.git_ops.clone(args[1], dest)
+                res = git_ops.clone(args[1], dest)
                 self.ui.print_info(f"  ✅ {res}")
             elif sub == "commit" and len(args) >= 2:
                 msg = " ".join(args[1:])
-                self.git_ops.add(".")
-                sha = self.git_ops.commit(msg)
+                git_ops.add(".")
+                sha = git_ops.commit(msg)
                 self.ui.print_info(f"  ✅ Committed: {sha}")
             elif sub == "push":
-                out = self.git_ops.push()
+                out = git_ops.push()
                 self.ui.print_info(f"  ✅ {out}")
             elif sub == "pull":
-                out = self.git_ops.pull()
+                out = git_ops.pull()
                 self.ui.print_info(f"  ✅ {out}")
             elif sub == "search" and len(args) >= 2:
-                results = self.git_ops.search_github_repo(args[1])
+                results = git_ops.search_github_repo(args[1])
                 if results:
                     self.ui.print_info(f"  🐙 Top GitHub Matches for '{args[1]}':")
                     for r in results[:5]:
@@ -3732,30 +3359,8 @@ class NeuroShell:
             self.ui.print_error(f"  ❌ Git error: {e}")
 
     def _handle_slash_plugins(self, args: list[str]):
-        """Plugin system management."""
-        if not hasattr(self, "plugin_system") or not self.plugin_system:
-            self.ui.print_error("  Plugin system unavailable.")
-            return
-
-        sub = args[0].lower() if args else "list"
-        if sub == "list":
-            plugins = self.plugin_system.discover()
-            self.ui.print_info(f"  🔌 Discovered Plugins ({len(plugins)}):")
-            for p in plugins:
-                self.ui.print_info(f"  • {p}")
-        elif sub == "load" and len(args) >= 2:
-            if self.plugin_system.load(args[1]):
-                self.ui.print_info(f"  ✅ Loaded plugin: {args[1]}")
-            else:
-                self.ui.print_error(f"  ❌ Failed to load plugin: {args[1]}")
-        elif sub == "reload":
-            reloaded = self.plugin_system.reload_stale()
-            self.ui.print_info(f"  ✅ Reloaded {len(reloaded)} plugins")
-        elif sub == "trust" and len(args) >= 2:
-            self.plugin_system.trust_plugin(args[1])
-            self.ui.print_info(f"  🔐 Trusted plugin: {args[1]}")
-        else:
-            self.ui.print_info("  Usage: /plugins [list|load <name>|reload|trust <id>]")
+        from core.retired_python_plugins import MESSAGE
+        self.ui.print_error(MESSAGE)
 
     def _handle_slash_dream(self, args: list[str]):
         """AutoDream memory consolidation status and manual trigger."""
@@ -3789,9 +3394,13 @@ class NeuroShell:
 
         sub = args[0].lower() if args else "check"
         if sub == "check":
-            self.ui.print_info(f"  🚀 NeuroShell Version: v{__import__('__version__').__version__}")
-            self.ui.print_info("  🔍 Checking update channels (stable, beta, canary)...")
-            self.ui.print_info("  ✅ You are on the latest production build.")
+            from __version__ import __version__
+            self.ui.print_info(f"  🚀 NeuroShell Version: v{__version__}")
+            self.ui.print_info(
+                "  ℹ️ Offline release check: automatic remote update polling is disabled "
+                "(no network request was made). Verify releases via signed manifests or "
+                "the native updater."
+            )
         elif sub == "channel" and len(args) >= 2:
             ch = self.update_manager.select_channel(args[1])
             self.ui.print_info(f"  ✅ Update channel set to: {ch}")  # noqa: S608 — UI text, not SQL
@@ -3812,7 +3421,18 @@ class NeuroShell:
             self.ext_notebook.add_note(note)
             self.ui.print_info(f"  📝 Note saved to notebook: '{note}'")
         elif sub == "save" and len(args) >= 2:
-            path = Path(args[1])
+            planner = getattr(self, 'plan_mode', None)
+            if planner is not None and planner.is_active:
+                planner.add_to_plan(f"/notebook save {args[1]}")
+                self.ui.print_info("  Plan mode: notebook save recorded without writing")
+                return
+            path = self._working_path(args[1])
+            from core.scope_client import require_scope
+            try:
+                require_scope('local_write', str(path))
+            except (PermissionError, OSError, ValueError) as exc:
+                self.ui.print_error(f"  ❌ Cannot save notebook: {exc}")
+                return
             self.ext_notebook.save(path)
             self.ui.print_info(f"  💾 Notebook exported to: {path}")
         else:
@@ -3822,23 +3442,7 @@ class NeuroShell:
         """Security scanner, policy, and audit trail."""
         sub = args[0].lower() if args else "scan"
         if sub == "scan":
-            if hasattr(self, 'ext_scanner') and self.ext_scanner:
-                scans = self.ext_scanner.get_scan_commands(os.getcwd())
-                if not scans:
-                    self.ui.print_info("  No scannable project files found in current directory.")
-                else:
-                    self.ui.print_info(f"  🛡️ Running {len(scans)} security audits...")
-                    for desc, cmd in scans:
-                        self.ui.print_info(f"\n  📋 {desc}")
-                        self.ui.print_info(f"  $ {cmd}")
-                        try:
-                            result = self.executor.execute(cmd)
-                            if result.stdout:
-                                print(result.stdout[:500])
-                        except Exception:
-                            pass
-            else:
-                self.ui.print_info("  Vulnerability scanner unavailable")
+            self.process_input("scan")
         elif sub == "audit":
             if hasattr(self, "safety") and self.safety:
                 rows = self.safety.get_audit_log(limit=10)

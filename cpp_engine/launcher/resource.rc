@@ -1,5 +1,5 @@
 // Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-// Proprietary and Confidential - see LICENSE.txt
+// SPDX-License-Identifier: Apache-2.0
 
 #define IDI_NEUROSHELL 101
 
@@ -8,8 +8,8 @@ IDI_NEUROSHELL ICON "../../assets/icon.ico"
 
 // Windows Version Manifest
 1 VERSIONINFO
-FILEVERSION 5,0,6,0
-PRODUCTVERSION 5,0,6,0
+FILEVERSION 5,18,0,0
+PRODUCTVERSION 5,18,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -20,14 +20,14 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "Abneesh Singh\0"
-            VALUE "FileDescription", "NeuroShell AI-Powered Intelligent Terminal\0"
-            VALUE "FileVersion", "5.0.6.0\0"
+            VALUE "CompanyName", "ASWorks\0"
+            VALUE "FileDescription", "NeuroShell - Powered by ASWorks\0"
+            VALUE "FileVersion", "5.18.0.0\0"
             VALUE "InternalName", "neuroshell\0"
             VALUE "LegalCopyright", "Copyright (C) 2024-2026 Abneesh Singh. All rights reserved.\0"
             VALUE "OriginalFilename", "neuroshell.exe\0"
             VALUE "ProductName", "NeuroShell\0"
-            VALUE "ProductVersion", "5.0.6\0"
+            VALUE "ProductVersion", "5.18.0\0"
         END
     END
     BLOCK "VarFileInfo"

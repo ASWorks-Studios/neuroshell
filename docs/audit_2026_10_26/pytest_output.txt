@@ -1,0 +1,112 @@
+........................................................................ [  8%]
+........................................................................ [ 16%]
+........................................................................ [ 24%]
+........................................................................ [ 32%]
+.F......................................F............................... [ 40%]
+........................................................................ [ 48%]
+....................................................ssssssssssssssssssss [ 56%]
+ssssssssssssssssssssss.............F.................................... [ 65%]
+........................................................................ [ 73%]
+.........s.......................................ssssssssssss.s......... [ 81%]
+...................................................ss.ssssssss.......... [ 89%]
+........................................................................ [ 97%]
+.....................                                                    [100%]
+================================== FAILURES ===================================
+________________ TestTranslator.test_local_pattern_safe_input _________________
+tests\test_intelligence.py:185: in test_local_pattern_safe_input
+    self.assertEqual(result.source, "local")
+E   AssertionError: 'native_ai' != 'local'
+E   - native_ai
+E   + local
+_______ TestTranslatorSmartOpen.test_non_open_still_uses_local_patterns _______
+tests\test_intelligence.py:682: in test_non_open_still_uses_local_patterns
+    self.assertEqual(result.source, "local")
+E   AssertionError: 'native_ai' != 'local'
+E   - native_ai
+E   + local
+_______ TestPlainEnglishTranslationSynthesis.test_translate_git_intents _______
+tests\test_polyglot_and_git_lifecycle.py:174: in test_translate_git_intents
+    assert "git restore" in res4.command
+E   AssertionError: assert 'git restore' in 'git reset --hard HEAD; git clean -fd'
+E    +  where 'git reset --hard HEAD; git clean -fd' = TranslationResult(command='git reset --hard HEAD; git clean -fd', confidence=0.99, explanation='Resets tracked files t...es', latency_ms=1.2), steps=[], is_multi_step=False, disambiguation=[], needs_disambiguation=False, source='native_ai').command
+=========================== short test summary info ===========================
+SKIPPED [1] tests\test_plugin_runtime.py:115: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:124: wasmtime not installed
+SKIPPED [8] tests\test_plugin_runtime.py:128: wasmtime not installed
+SKIPPED [5] tests\test_plugin_runtime.py:136: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:141: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:147: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:152: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:157: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:162: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:166: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:174: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:186: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:192: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:200: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:208: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:216: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:224: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:238: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:247: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:255: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:265: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:273: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:281: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:289: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:300: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:305: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:322: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:330: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:334: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:340: wasmtime not installed
+SKIPPED [1] tests\test_plugin_runtime.py:360: wasmtime not installed
+SKIPPED [1] tests\test_remote_executor.py:238: POSIX directory permissions not enforced on Windows
+SKIPPED [1] tests\test_shm_ipc.py:61: POSIX shm fixture
+SKIPPED [1] tests\test_shm_ipc.py:69: POSIX shm fixture
+SKIPPED [1] tests\test_shm_ipc.py:77: POSIX shm fixture
+SKIPPED [1] tests\test_shm_ipc.py:82: POSIX shm fixture
+SKIPPED [1] tests\test_shm_ipc.py:90: POSIX shm fixture
+SKIPPED [1] tests\test_shm_ipc.py:111: POSIX shm fixture
+SKIPPED [1] tests\test_shm_ipc.py:122: POSIX shm fixture
+SKIPPED [1] tests\test_shm_ipc.py:128: POSIX shm fixture
+SKIPPED [1] tests\test_shm_ipc.py:133: POSIX shm fixture
+SKIPPED [1] tests\test_shm_ipc.py:142: POSIX shm fixture
+SKIPPED [1] tests\test_shm_ipc.py:150: POSIX shm fixture
+SKIPPED [1] tests\test_shm_ipc.py:158: POSIX shm fixture
+SKIPPED [1] tests\test_sign_release.py:53: POSIX file permissions not supported on Windows
+SKIPPED [1] tests\test_token_streaming.py:76: POSIX shm fixture
+SKIPPED [1] tests\test_token_streaming.py:113: POSIX shm fixture
+SKIPPED [5] tests\test_token_streaming.py:156: POSIX shm fixture
+SKIPPED [1] tests\test_token_streaming.py:165: POSIX shm fixture
+SKIPPED [1] tests\test_token_streaming.py:184: POSIX shm fixture
+SKIPPED [1] tests\test_token_streaming.py:204: POSIX shm fixture
+FAILED tests/test_intelligence.py::TestTranslator::test_local_pattern_safe_input
+FAILED tests/test_intelligence.py::TestTranslatorSmartOpen::test_non_open_still_uses_local_patterns
+FAILED tests/test_polyglot_and_git_lifecycle.py::TestPlainEnglishTranslationSynthesis::test_translate_git_intents
+3 failed, 816 passed, 66 skipped, 2 deselected in 282.51s (0:04:42)
+Traceback (most recent call last):
+  File "C:\Users\lenovo\AppData\Local\Programs\Python\Python312\Lib\shutil.py", line 633, in _rmtree_unsafe
+    os.unlink(fullname)
+PermissionError: [WinError 32] The process cannot access the file because it is being used by another process: 'C:\\Users\\lenovo\\AppData\\Local\\Temp\\neuroshell_audit__6t9yxnc\\.neuroshell\\logs\\neuroshell.log'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\lenovo\Desktop\LLM model train\neuroshell\docs\audit_2026_10_26\run_tests.py", line 16, in <module>
+    with tempfile.TemporaryDirectory(prefix="neuroshell_audit_") as audit_state:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\lenovo\AppData\Local\Programs\Python\Python312\Lib\tempfile.py", line 950, in __exit__
+    self.cleanup()
+  File "C:\Users\lenovo\AppData\Local\Programs\Python\Python312\Lib\tempfile.py", line 954, in cleanup
+    self._rmtree(self.name, ignore_errors=self._ignore_cleanup_errors)
+  File "C:\Users\lenovo\AppData\Local\Programs\Python\Python312\Lib\tempfile.py", line 934, in _rmtree
+    _shutil.rmtree(name, onexc=onexc)
+  File "C:\Users\lenovo\AppData\Local\Programs\Python\Python312\Lib\shutil.py", line 781, in rmtree
+    return _rmtree_unsafe(path, onexc)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\lenovo\AppData\Local\Programs\Python\Python312\Lib\shutil.py", line 635, in _rmtree_unsafe
+    onexc(os.unlink, fullname, err)
+  File "C:\Users\lenovo\AppData\Local\Programs\Python\Python312\Lib\tempfile.py", line 909, in onexc
+    _os.unlink(path)
+PermissionError: [WinError 32] The process cannot access the file because it is being used by another process: 'C:\\Users\\lenovo\\AppData\\Local\\Temp\\neuroshell_audit__6t9yxnc\\.neuroshell\\logs\\neuroshell.log'

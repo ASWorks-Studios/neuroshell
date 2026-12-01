@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """Unit tests for NeuroShell Native Autonomous AI Engine."""
 
 from intelligence.native_engine import NativeEngine
@@ -52,3 +52,17 @@ def test_native_engine_public_ip():
     match = engine.translate("show my public ip address")
     assert match is not None
     assert match.action_id == "net_get_public_ip"
+
+
+def test_native_engine_local_ip_typo_and_macos():
+    """Verify casual typo English and macOS Zsh routing for local IP lookup."""
+    engine = NativeEngine()
+    win_match = engine.translate("show mine device ip address", shell="powershell")
+    assert win_match is not None
+    assert win_match.action_id == "net_local_ip_address"
+    assert "Get-NetIPAddress" in win_match.command
+
+    mac_match = engine.translate("show my local ip address", shell="zsh")
+    assert mac_match is not None
+    assert mac_match.action_id == "net_local_ip_address"
+    assert "ifconfig" in mac_match.command

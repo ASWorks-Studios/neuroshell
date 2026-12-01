@@ -1,0 +1,9 @@
+# Reproducible training environment; install before starting a Kaggle run.
+torch==2.11.0
+transformers==5.7.0
+sentence-transformers==5.4.1
+numpy==2.4.3
+onnxruntime==1.31.0
+tokenizers==0.22.2
+onnx==1.20.1
+onnxscript==0.6.2

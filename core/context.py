@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Context Manager — Production Grade
 Deep environment intelligence: Docker, virtual envs, project detection,
@@ -15,6 +15,9 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+
+from core.scope_client import require_scope
 
 try:
     import psutil
@@ -128,7 +131,7 @@ class NetworkStatus:
 
     @property
     def is_stale(self) -> bool:
-        return (time.time() - self.last_check) > 30
+        return self.last_check <= 0 or (time.monotonic() - self.last_check) > 30
 
 
 @dataclass
@@ -223,6 +226,7 @@ class ContextManager:
 
     def __init__(self, config):
         self.config = config
+        self.working_directory: str | None = None
         self._network = NetworkStatus()
         self._tool_cache: list[str] | None = None
         self._tool_cache_time: float = 0
@@ -231,7 +235,7 @@ class ContextManager:
 
     def get_context(self, cwd: str | None = None) -> ContextSnapshot:
         """Get full system context snapshot with caching."""
-        cwd = cwd or os.getcwd()
+        cwd = cwd or self.working_directory or os.getcwd()
 
         # Return cache if fresh
         if (self._context_cache
@@ -260,8 +264,22 @@ class ContextManager:
         ctx.workspace_type = ctx.project.type or None
 
         self._context_cache = ctx
-        self._context_cache_time = time.time()
+        self._context_cache_time = time.monotonic()
         return ctx
+
+    def get_translation_summary(self) -> str:
+        """Prompt context from local metadata, without process or network probes."""
+        cwd = self.working_directory or os.getcwd()
+        project = self._detect_project(cwd)
+        parts = [f'OS: {platform.system()}',
+                 f'Shell: {getattr(self.config, "default_shell", None) or self._detect_shell()}',
+                 f'CWD: {cwd}']
+        if project.type:
+            parts.append(f'Project: {project.type}/{project.manager} ({project.name})')
+        if project.scripts:
+            parts.append('Project tasks: ' + ', '.join(project.scripts[:20]))
+        parts.append('Files: ' + ', '.join(self._get_cwd_files(cwd, max_files=40)))
+        return ' | '.join(parts)
 
     def get_context_summary(self, cwd: str | None = None) -> str:
         """Get a compact, LLM-optimized context string."""
@@ -349,7 +367,7 @@ class ContextManager:
         }
 
     def _is_cache_stale(self) -> bool:
-        return (time.time() - self._context_cache_time) > self.CONTEXT_CACHE_TTL
+        return self._context_cache_time <= 0 or (time.monotonic() - self._context_cache_time) > self.CONTEXT_CACHE_TTL
 
     # ═══════════════════════════════════════════════════════
     # Git Context
@@ -358,11 +376,12 @@ class ContextManager:
     def _get_git_context(self, cwd: str) -> GitContext:
         """Comprehensive git repository context."""
         try:
+            require_scope('unconfined', 'Automatic Git context and configured helpers')
             result = subprocess.run(
                 ["git", "rev-parse", "--is-inside-work-tree"],
                 cwd=cwd, capture_output=True, text=True, timeout=self.GIT_TIMEOUT,
             )
-            if result.returncode != 0:
+            if result.returncode != 0 or result.stdout.strip() != 'true':
                 return GitContext()
 
             Path(cwd)
@@ -375,6 +394,8 @@ class ContextManager:
             status = self._git_cmd(cwd, "status", "--porcelain")
             if status:
                 for line in status.split("\n"):
+                    if len(line) < 3:
+                        continue
                     if line.startswith("??"):
                         ctx.untracked_count += 1
                     elif line[0] != " ":
@@ -397,9 +418,13 @@ class ContextManager:
             stash = self._git_cmd(cwd, "stash", "list")
             ctx.stash_count = len(stash.split("\n")) if stash else 0
 
-            # Last commit
-            ctx.last_commit_msg = self._git_cmd(cwd, "log", "-1", "--format=%s") or ""
-            ctx.last_commit_age = self._git_cmd(cwd, "log", "-1", "--format=%cr") or ""
+            # Last commit (single subprocess for subject + relative age)
+            last_commit = self._git_cmd(cwd, "log", "-1", "--format=%s%x1f%cr")
+            if "\x1f" in last_commit:
+                ctx.last_commit_msg, ctx.last_commit_age = last_commit.split("\x1f", 1)
+            else:
+                ctx.last_commit_msg = last_commit or ""
+                ctx.last_commit_age = ""
 
             # Remotes
             remotes = self._git_cmd(cwd, "remote")
@@ -419,12 +444,13 @@ class ContextManager:
     def _git_cmd(self, cwd: str, *args) -> str:
         """Run a git subcommand and return stdout."""
         try:
+            require_scope('unconfined', 'Automatic Git context and configured helpers')
             result = subprocess.run(
                 ["git"] + list(args),
                 cwd=cwd, capture_output=True, text=True, timeout=self.GIT_TIMEOUT,
             )
-            return result.stdout.strip() if result.returncode == 0 else ""
-        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return result.stdout.rstrip('\r\n') if result.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired):
             return ""
 
     # ═══════════════════════════════════════════════════════
@@ -447,6 +473,7 @@ class ContextManager:
 
         if ctx.docker_available:
             try:
+                require_scope('unconfined', 'Automatic Docker context and configured endpoints')
                 result = subprocess.run(
                     ["docker", "ps", "-q"],
                     capture_output=True, text=True, timeout=5,
@@ -454,7 +481,7 @@ class ContextManager:
                 if result.returncode == 0:
                     containers = result.stdout.strip().split("\n")
                     ctx.running_containers = len([c for c in containers if c])
-            except (FileNotFoundError, subprocess.TimeoutExpired):
+            except (OSError, subprocess.TimeoutExpired):
                 pass
 
         # Compose file detection
@@ -575,7 +602,7 @@ class ContextManager:
             if (p / "requirements.txt").exists():
                 try:
                     lines = (p / "requirements.txt").read_text().strip().split("\n")
-                    ctx.dependencies_count = len([ln for ln in lines if ln.strip() and not ln.startswith("#")])
+                    ctx.dependencies_count = len([ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")])
                 except Exception:
                     pass
             ctx.entry_point = self._find_entry_point(p, ["main.py", "app.py", "__main__.py"])
@@ -610,12 +637,10 @@ class ContextManager:
             ctx.type = "rust"
             ctx.manager = "cargo"
             try:
-                text = (p / "Cargo.toml").read_text()
-                for line in text.split("\n"):
-                    if line.startswith("name"):
-                        ctx.name = line.split("=")[1].strip().strip('"')
-                    if line.startswith("version"):
-                        ctx.version = line.split("=")[1].strip().strip('"')
+                import tomllib
+                package = tomllib.loads((p / 'Cargo.toml').read_text(encoding='utf-8')).get('package', {})
+                ctx.name = package.get('name', '')
+                ctx.version = package.get('version', '')
             except Exception:
                 pass
             ctx.entry_point = self._find_entry_point(p, ["src/main.rs", "src/lib.rs"])
@@ -627,9 +652,11 @@ class ContextManager:
             ctx.manager = "go"
             try:
                 text = (p / "go.mod").read_text()
-                first_line = text.strip().split("\n")[0]
-                if first_line.startswith("module"):
-                    ctx.name = first_line.split()[-1]
+                for line in text.splitlines():
+                    declaration = line.strip().split('//', 1)[0].split()
+                    if len(declaration) == 2 and declaration[0] == 'module':
+                        ctx.name = declaration[1].strip('"')
+                        break
             except Exception:
                 pass
             ctx.entry_point = self._find_entry_point(p, ["main.go", "cmd/main.go"])
@@ -712,10 +739,18 @@ class ContextManager:
         if not self._network.is_stale:
             return self._network
 
+        if os.environ.get("NEUROSHELL_AIRGAP", "").strip().lower() in {"1", "true", "yes", "on"}:
+            self._network = NetworkStatus(
+                is_online=False,
+                last_check=time.monotonic(),
+            )
+            return self._network
+
         try:
-            start = time.time()
+            require_scope('unconfined', 'Automatic connectivity and DNS probes')
+            start = time.monotonic()
             socket.create_connection(("8.8.8.8", 53), timeout=3).close()
-            latency = (time.time() - start) * 1000
+            latency = (time.monotonic() - start) * 1000
 
             # DNS check
             dns_working = False
@@ -727,14 +762,14 @@ class ContextManager:
 
             self._network = NetworkStatus(
                 is_online=True,
-                last_check=time.time(),
+                last_check=time.monotonic(),
                 latency_ms=round(latency, 1),
                 dns_working=dns_working,
             )
-        except (TimeoutError, OSError):
+        except (TimeoutError, OSError, PermissionError):
             self._network = NetworkStatus(
                 is_online=False,
-                last_check=time.time(),
+                last_check=time.monotonic(),
             )
 
         return self._network
@@ -750,7 +785,11 @@ class ContextManager:
 
     def _get_available_tools(self) -> list[str]:
         """Detect available CLI tools with caching."""
-        if self._tool_cache and (time.time() - self._tool_cache_time) < self.TOOL_CACHE_TTL:
+        if (
+            self._tool_cache is not None
+            and self._tool_cache_time > 0
+            and (time.monotonic() - self._tool_cache_time) < self.TOOL_CACHE_TTL
+        ):
             return self._tool_cache
 
         tools = []
@@ -759,7 +798,7 @@ class ContextManager:
                 tools.append(tool)
 
         self._tool_cache = tools
-        self._tool_cache_time = time.time()
+        self._tool_cache_time = time.monotonic()
         return tools
 
     # ═══════════════════════════════════════════════════════
@@ -772,9 +811,9 @@ class ContextManager:
             "PATH", "HOME", "USER", "USERNAME", "SHELL", "TERM", "LANG",
             "VIRTUAL_ENV", "CONDA_DEFAULT_ENV", "CONDA_PREFIX",
             "GOPATH", "GOROOT", "JAVA_HOME", "NODE_ENV",
-            "DOCKER_HOST", "KUBECONFIG",
+            "KUBECONFIG",
             "EDITOR", "VISUAL", "PAGER",
-            "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+            "NO_PROXY",
             "CI", "GITHUB_ACTIONS", "GITLAB_CI",
             "WSL_DISTRO_NAME",
         ]
@@ -792,12 +831,13 @@ class ContextManager:
                 else:
                     result.append(entry)
             return result
-        except PermissionError:
+        except OSError:
             return []
 
     def _cmd_output(self, *args) -> str:
         """Run a command and return stdout, or empty string on failure."""
         try:
+            require_scope('unconfined', 'Automatic runtime version probe')
             result = subprocess.run(
                 list(args), capture_output=True, text=True, timeout=3,
             )

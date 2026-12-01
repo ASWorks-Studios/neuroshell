@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Adaptive Table & Layout Presentation Engine for NeuroShell.
 Dynamically calculates terminal widths, allocates proportional column budgets,
@@ -16,9 +16,9 @@ import os
 import re
 import shutil
 import sys
-from dataclasses import dataclass, field
-from typing import Any, Sequence
-
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
 
 # ANSI Color Codes
 C_RESET = "\033[0m"
@@ -181,12 +181,12 @@ class AdaptiveTableFormatter:
                 val = row[i] if i < len(row) else ""
                 w = allocated_widths[i]
                 align = "center" if (i == 0 and len(val) <= 4) else "left"
-                
+
                 # Check for smart color badge
                 styled_val = self._colorize_cell(val, i)
                 cell_plain = strip_ansi(val)
                 padded_plain = self._align_and_truncate(cell_plain, w, align=align)
-                
+
                 # If colorized, apply color with proper padding
                 if styled_val != cell_plain and visual_len(styled_val) == visual_len(cell_plain):
                     # Replace stripped value in padding
@@ -425,7 +425,7 @@ class AutoArranger:
 
         # 2. Try Markdown Table detection
         lines = [line.strip() for line in text.splitlines() if line.strip()]
-        if len(lines) >= 2 and all(l.startswith("|") and l.endswith("|") for l in lines[:2]):
+        if len(lines) >= 2 and all(line_item.startswith("|") and line_item.endswith("|") for line_item in lines[:2]):
             try:
                 header_line = lines[0]
                 headers = [c.strip() for c in header_line.strip("|").split("|")]
@@ -433,16 +433,16 @@ class AutoArranger:
                 if len(lines) > 1 and re.match(r"^\|(?:\s*:?-+:?\s*\|)+$", lines[1]):
                     start_row = 2
                 rows = []
-                for l in lines[start_row:]:
-                    if l.startswith("|") and l.endswith("|"):
-                        rows.append([c.strip() for c in l.strip("|").split("|")])
+                for line_item in lines[start_row:]:
+                    if line_item.startswith("|") and line_item.endswith("|"):
+                        rows.append([c.strip() for c in line_item.strip("|").split("|")])
                 if headers and rows:
                     return self.formatter.render_table(headers=headers, rows=rows, title=title or "Markdown Table")
             except Exception:
                 pass
 
         # 3. Try TSV detection
-        tsv_lines = [l for l in lines if "\t" in l]
+        tsv_lines = [line_item for line_item in lines if "\t" in line_item]
         if len(tsv_lines) >= 2 and len(tsv_lines) >= len(lines) * 0.7:
             try:
                 return self.formatter.format_tsv(text, title=title)
@@ -478,14 +478,14 @@ class AutoArranger:
 
         # 6. Try multi-column space alignment (e.g., docker ps, ps aux, kubectl)
         if len(lines) >= 2:
-            split_rows = [re.split(r"\s{2,}", l) for l in lines]
+            split_rows = [re.split(r"\s{2,}", line_item) for line_item in lines]
             if len(split_rows[0]) >= 2 and all(len(r) >= 2 for r in split_rows[:8]):
                 headers = split_rows[0]
                 rows = split_rows[1:]
                 return self.formatter.render_table(headers=headers, rows=rows, title=title)
 
         # Fallback: Clean left-padded text
-        return "\n".join("  " + l for l in lines)
+        return "\n".join("  " + line_item for line_item in lines)
 
     def format_json_syntax(self, json_str: str) -> str:
         """Pretty-prints and colorizes JSON with high-contrast keys and values."""
@@ -544,7 +544,7 @@ if __name__ == "__main__":
             if arg == "-":
                 input_text = sys.stdin.read()
             elif os.path.isfile(arg):
-                with open(arg, "r", encoding="utf-8", errors="replace") as f:
+                with open(arg, encoding="utf-8", errors="replace") as f:
                     input_text = f.read()
             else:
                 input_text = arg
@@ -555,7 +555,7 @@ if __name__ == "__main__":
             if arg == "-":
                 input_text = sys.stdin.read()
             elif os.path.isfile(arg):
-                with open(arg, "r", encoding="utf-8", errors="replace") as f:
+                with open(arg, encoding="utf-8", errors="replace") as f:
                     input_text = f.read()
             else:
                 input_text = arg
@@ -566,7 +566,7 @@ if __name__ == "__main__":
             if arg == "-":
                 input_text = sys.stdin.read()
             elif os.path.isfile(arg):
-                with open(arg, "r", encoding="utf-8", errors="replace") as f:
+                with open(arg, encoding="utf-8", errors="replace") as f:
                     input_text = f.read()
             else:
                 input_text = arg
@@ -575,7 +575,7 @@ if __name__ == "__main__":
 
     # Built-in demonstration if run with zero arguments
     sample_tsv = (
-        "abneeshsingh21/neuroshell\tProduction NeuroShell AI Terminal\tpublic\t2026-10-11T18:20:44Z\n"
+        "ASWorks-Studios/neuroshell\tProduction NeuroShell AI Terminal\tpublic\t2026-10-11T18:20:44Z\n"
         "abneeshsingh21/konvert\tDeterministic English-to-Code Compiler — Write English, Ship Code\tpublic\t2026-10-06T00:15:14Z\n"
         "abneeshsingh21/syting\tNext-generation dating application backend\tprivate\t2026-10-01T15:42:36Z\n"
     )

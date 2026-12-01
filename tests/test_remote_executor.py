@@ -140,28 +140,30 @@ class TestExecution:
             cmd = "python -c \"import sys; print('out-line'); sys.stderr.write('err-line\\n'); sys.exit(3)\""
         else:
             cmd = "echo out-line && echo err-line >&2 && exit 3"
-        r = executor.execute(cmd)
+        # This known test script requires the same explicit approval as user code.
+        r = executor.execute(cmd, confirmed=True)
         assert r.executed
         assert r.exit_code == 3
         assert "out-line" in r.stdout
         assert "err-line" in r.stderr
 
     def test_inbound_secrets_scrubbed(self, executor):
-        r = executor.execute("echo AKIA" + "ABCDEFGHIJKLMNOP")
+        # Outbound secret commands require explicit confirmation; confirm so we test inbound scrubbing.
+        r = executor.execute("echo AKIA" + "ABCDEFGHIJKLMNOP", confirmed=True)
         assert r.executed
         assert "AKIA" + "ABCDEFGHIJKLMNOP" not in r.stdout
         assert "REDACTED_AWS_ACCESS_KEY" in r.stdout
 
     def test_github_token_scrubbed_from_stderr(self, executor):
         token = "ghp_" + "a" * 40
-        r = executor.execute(f"echo {token} >&2")
+        r = executor.execute(f"echo {token} >&2", confirmed=True)
         assert token not in r.stderr
         assert "REDACTED_GITHUB_TOKEN" in r.stderr
 
     def test_timeout_kills_remote_command(self, tmp_path):
         ex = RemoteExecutor(
             RemoteTarget.parse("t@h"),
-            transport_argv=["bash", "-c"],
+            transport_argv=[sys.executable, "-c", "import time; time.sleep(5)"],
             audit=MCPAuditLog(tmp_path / "a.jsonl"),
             command_timeout=1,
         )
@@ -169,9 +171,14 @@ class TestExecution:
         assert not r.executed
         assert "timed out" in r.error
 
-    def test_duration_is_measured(self, executor):
-        r = executor.execute("sleep 0.1")
-        assert r.executed
+    def test_duration_is_measured(self, tmp_path):
+        ex = RemoteExecutor(
+            RemoteTarget.parse("t@h"),
+            transport_argv=[sys.executable, "-c", "import time; time.sleep(0.15)"],
+            audit=MCPAuditLog(tmp_path / "a.jsonl"),
+        )
+        r = ex.execute("sleep 0.15")
+        assert r.executed and r.exit_code == 0
         assert r.duration_ms >= 90
 
 

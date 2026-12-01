@@ -1,0 +1,52 @@
+MSBuild version 17.14.40+3e7442088 for .NET Framework
+
+  1>Checking Build System
+  Building Custom Rule C:/Users/lenovo/Desktop/LLM model train/neuroshell/CMakeLists.txt
+  main.cpp
+  Building Custom Rule C:/Users/lenovo/Desktop/LLM model train/neuroshell/CMakeLists.txt
+  native_tests.cpp
+C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(114,5): warning C4127: conditional expression is constant [C:\Users\lenovo\Desktop\LLM model train\neuroshell\build\audit_2026_10_26\neuroshell_native_tests.vcxproj]
+      C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(114,5):
+      consider using 'if constexpr' statement instead
+  
+C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(115,5): warning C4127: conditional expression is constant [C:\Users\lenovo\Desktop\LLM model train\neuroshell\build\audit_2026_10_26\neuroshell_native_tests.vcxproj]
+      C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(115,5):
+      consider using 'if constexpr' statement instead
+  
+C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(116,5): warning C4127: conditional expression is constant [C:\Users\lenovo\Desktop\LLM model train\neuroshell\build\audit_2026_10_26\neuroshell_native_tests.vcxproj]
+      C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(116,5):
+      consider using 'if constexpr' statement instead
+  
+C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(117,5): warning C4127: conditional expression is constant [C:\Users\lenovo\Desktop\LLM model train\neuroshell\build\audit_2026_10_26\neuroshell_native_tests.vcxproj]
+      C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(117,5):
+      consider using 'if constexpr' statement instead
+  
+C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(118,5): warning C4127: conditional expression is constant [C:\Users\lenovo\Desktop\LLM model train\neuroshell\build\audit_2026_10_26\neuroshell_native_tests.vcxproj]
+      C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(118,5):
+      consider using 'if constexpr' statement instead
+  
+C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(119,5): warning C4127: conditional expression is constant [C:\Users\lenovo\Desktop\LLM model train\neuroshell\build\audit_2026_10_26\neuroshell_native_tests.vcxproj]
+      C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\tests\native_tests.cpp(119,5):
+      consider using 'if constexpr' statement instead
+  
+C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\launcher\update_installer.hpp(197,83): warning C4100: 'expected_size': unreferenced parameter [C:\Users\lenovo\Desktop\LLM model train\neuroshell\build\audit_2026_10_26\neuroshell.vcxproj]
+  (compiling source file '../../cpp_engine/launcher/main.cpp')
+  
+C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\launcher\main.cpp(1570,66): warning C4100: 'sandbox': unreferenced parameter [C:\Users\lenovo\Desktop\LLM model train\neuroshell\build\audit_2026_10_26\neuroshell.vcxproj]
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\algorithm(3800,24): warning C4244: '=': conversion from 'int' to 'char', possible loss of data [C:\Users\lenovo\Desktop\LLM model train\neuroshell\build\audit_2026_10_26\neuroshell.vcxproj]
+  (compiling source file '../../cpp_engine/launcher/main.cpp')
+      C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\algorithm(3800,24):
+      the template instantiation context (the oldest one first) is
+          C:\Users\lenovo\Desktop\LLM model train\neuroshell\cpp_engine\launcher\native_phrases.hpp(2671,14):
+          see reference to function template instantiation '_OutIt std::transform<std::_String_iterator<std::_String_val<std::_Simple_types<_Elem>>>,std::_String_iterator<std::_String_val<std::_Simple_types<_Elem>>>,int(__cdecl *)(int)>(const _InIt,const _InIt,_OutIt,_Fn)' being compiled
+          with
+          [
+              _OutIt=std::_String_iterator<std::_String_val<std::_Simple_types<char>>>,
+              _Elem=char,
+              _InIt=std::_String_iterator<std::_String_val<std::_Simple_types<char>>>,
+              _Fn=int (__cdecl *)(int)
+          ]
+  
+  neuroshell_native_tests.vcxproj -> C:\Users\lenovo\Desktop\LLM model train\neuroshell\build\audit_2026_10_26\Release\neuroshell_native_tests.exe
+  neuroshell.vcxproj -> C:\Users\lenovo\Desktop\LLM model train\neuroshell\build\audit_2026_10_26\Release\NeuroShell.exe
+  Building Custom Rule C:/Users/lenovo/Desktop/LLM model train/neuroshell/CMakeLists.txt

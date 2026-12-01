@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Error Fixer — Production Grade
 Multi-strategy auto-fix: offline patterns (25+) → cached fixes → LLM.
@@ -10,6 +10,7 @@ import hashlib
 import os
 import platform
 import re
+import shlex
 import time
 from dataclasses import dataclass, field
 
@@ -17,6 +18,15 @@ from observability.provenance import ProvenanceSource, ProvenanceTag
 
 # Pre-flag for convenience
 _IS_WINDOWS = platform.system() == "Windows"
+_SAFE_NPM_PKG_RE = re.compile(r"^(?:@[a-z0-9-~][a-z0-9-._~]*/)?[a-z0-9-~][a-z0-9-._~]*$")
+_SAFE_TOOL_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_UNSAFE_SHELL_CHARS_RE = re.compile(r'[\x00-\x1f;&|`$<>()"\'%!]')
+_SLM_ERROR_SIGNAL_RE = re.compile(
+    r"\b(?:error|exception|traceback|fatal|failed|denied|refused|timeout|enoent|econnrefused|"
+    r"err!|not recognized|not found|cannot find|syntaxerror|modulenotfounderror|"
+    r"permission denied|command not found|no such file|non-fast-forward)\b",
+    re.I,
+)
 
 
 @dataclass
@@ -31,17 +41,122 @@ class FixResult:
 
 
 def _safe_elevated_cmd(cmd: str) -> str:
+    cleaned = (cmd or "").strip()
+    if not cleaned or any(ord(c) < 32 for c in cleaned):
+        return ""
     if not _IS_WINDOWS:
-        return f"sudo {cmd}"
-    # Escape quotes cleanly for PowerShell RunAs argument list
-    safe_arg = cmd.replace("'", "''").replace('"', '`"')
-    return f'powershell -NoProfile -Command "Start-Process cmd -ArgumentList \'/c {safe_arg}\' -Verb RunAs"'
+        return f"sudo {cleaned}"
+    # Reject shell expansion / breakout metacharacters before generating an elevated wrapper
+    if any(c in cleaned for c in ('$', '`', '"', ';', '|', '&', '%', '!', '<', '>', '\r', '\n')):
+        return ""
+    safe_arg = cleaned.replace("'", "''")
+    return f"powershell -NoProfile -Command \"Start-Process cmd -ArgumentList '/c {safe_arg}' -Verb RunAs\""
+
+
+def _safe_mkdir_fix(raw_path: str) -> str:
+    parent = os.path.dirname(raw_path.strip())
+    if not parent or _UNSAFE_SHELL_CHARS_RE.search(parent):
+        return ""
+    if _IS_WINDOWS:
+        return f'mkdir "{parent}"'
+    return f"mkdir -p {shlex.quote(parent)}"
+
+
+def _safe_npm_install_fix(raw_mod: str) -> tuple[str, list[str]]:
+    mod = raw_mod.strip()
+    if mod.startswith("@"):
+        parts = mod.split("/")
+        pkg = "/".join(parts[:2]) if len(parts) >= 2 else ""
+    else:
+        pkg = mod.split("/", 1)[0]
+    if not pkg or not _SAFE_NPM_PKG_RE.fullmatch(pkg):
+        return "", ["npm install"]
+    return f"npm install {pkg}", ["npm install", f"yarn add {pkg}"]
+
+
+def _npm_missing_module_fix(m: re.Match[str], cmd: str) -> FixResult:
+    pkg_cmd, alts = _safe_npm_install_fix(m.group(1))
+    return FixResult(
+        fix_command=pkg_cmd,
+        explanation=f"Node module '{m.group(1)}' not installed",
+        confidence=0.9,
+        root_cause="missing_node_module",
+        alternative_fixes=alts,
+    )
 
 
 # ═══════════════════════════════════════════════════════
 # Offline Error Pattern Database
 # Key: compiled regex, Value: handler function name or fix dict
 # ═══════════════════════════════════════════════════════
+
+def _cli_missing_dash_fix(error: str, command: str) -> FixResult | None:
+    """Detect missing flag dashes such as 'python version' or 'node help'."""
+    parts = (command or "").strip().split()
+    if len(parts) != 2:
+        return None
+    tool_raw, arg_raw = parts
+    tool = os.path.basename(tool_raw).lower().removesuffix(".exe")
+    arg = arg_raw.lower()
+    if arg not in {"version", "v", "help"}:
+        return None
+    err_lower = (error or "").lower()
+    if not any(
+        sig in err_lower
+        for sig in (
+            "can't open file",
+            "no such file or directory",
+            "cannot find module",
+            "cannot find the path",
+            "no input files",
+            "could not find or load main class",
+            "does not exist",
+        )
+    ):
+        return None
+
+    single_dash_tools = {"java", "javac"}
+    double_dash_tools = {
+        "python", "python3", "py", "node", "nodejs", "g++", "gcc",
+        "clang", "clang++", "rustc", "cargo", "cmake", "pip", "pip3",
+        "docker", "kubectl", "pytest", "git", "ruby", "php", "dotnet",
+    }
+    if tool in single_dash_tools:
+        flag = "-version" if arg in {"version", "v"} else "-help"
+    elif tool in double_dash_tools or tool.startswith("python"):
+        flag = "--version" if arg in {"version", "v"} else "--help"
+    else:
+        return None
+
+    fix_cmd = f"{tool_raw} {flag}"
+    return FixResult(
+        fix_command=fix_cmd,
+        explanation=f"'{tool_raw}' expects flag '{flag}' rather than file argument '{arg_raw}'.",
+        confidence=0.96,
+        root_cause="cli_flag_typo",
+    )
+
+
+def _path_not_found_fix(cmd: str) -> FixResult | None:
+    """Return a workspace listing hint only when not masking an interpreter CLI typo."""
+    parts = (cmd or "").strip().split()
+    if parts:
+        exe = os.path.basename(parts[0]).lower().removesuffix(".exe")
+        interpreters = {
+            "python", "python3", "py", "node", "nodejs", "java", "javac",
+            "gcc", "g++", "clang", "clang++", "rustc", "ruby", "php",
+        }
+        if (exe in interpreters or exe.startswith("python")) and len(parts) >= 2:
+            target = parts[1]
+            if "/" not in target and "\\" not in target:
+                return None
+    return FixResult(
+        fix_command="ls -la" if platform.system() != "Windows" else "dir",
+        explanation="File or directory not found — check the path",
+        confidence=0.75,
+        root_cause="path_not_found",
+    )
+
 
 _PATTERNS = [
     # ── Python Errors ───────────────────────────────
@@ -67,10 +182,10 @@ _PATTERNS = [
         ),
     },
     {
-        "regex": r"SyntaxError: invalid syntax.*?['\"](.+?)['\"],\s*line\s*(\d+)",
+        "regex": r"(?:File\s+['\"](.+?)['\"],\s*line\s*(\d+)[\s\S]{0,200}?SyntaxError:\s*invalid syntax|SyntaxError:\s*invalid syntax[^\n]{0,120}?['\"](.+?)['\"],\s*line\s*(\d+))",
         "fix_fn": lambda m, cmd: FixResult(
             fix_command="",
-            explanation=f"Syntax error in {m.group(1)} at line {m.group(2)} — check for typos, missing colons, or brackets",
+            explanation=f"Syntax error in {m.group(1) or m.group(3)} at line {m.group(2) or m.group(4)} — check for typos, missing colons, or brackets",
             confidence=0.6,
             root_cause="syntax_error",
         ),
@@ -88,10 +203,8 @@ _PATTERNS = [
         "regex": r"FileNotFoundError: \[Errno 2\].*?'(.+?)'",
         "fix_fn": lambda m, cmd: FixResult(
             fix_command=(
-                f'mkdir "{os.path.dirname(m.group(1))}"'
-                if _IS_WINDOWS and ('/' in m.group(1) or '\\' in m.group(1))
-                else f'mkdir -p "{os.path.dirname(m.group(1))}"'
-                if not _IS_WINDOWS and ('/' in m.group(1) or '\\' in m.group(1))
+                _safe_mkdir_fix(m.group(1))
+                if ('/' in m.group(1) or '\\' in m.group(1))
                 else ""
             ),
             explanation=f"File or directory '{m.group(1)}' doesn't exist",
@@ -141,13 +254,7 @@ _PATTERNS = [
     },
     {
         "regex": r"Cannot find module ['\"](.+?)['\"]",
-        "fix_fn": lambda m, cmd: FixResult(
-            fix_command=f"npm install {m.group(1).split('/')[0]}",
-            explanation=f"Node module '{m.group(1)}' not installed",
-            confidence=0.9,
-            root_cause="missing_node_module",
-            alternative_fixes=["npm install", f"yarn add {m.group(1).split('/')[0]}"],
-        ),
+        "fix_fn": _npm_missing_module_fix,
     },
     {
         "regex": r"ENOSPC|no space left on device",
@@ -159,10 +266,16 @@ _PATTERNS = [
         ),
     },
     {
-        "regex": r"EADDRINUSE|address already in use.*?:(\d+)?",
+        "regex": r"(?:EADDRINUSE|address already in use)[^\n]{0,120}?(?::(\d{1,5}))?",
         "fix_fn": lambda m, cmd: FixResult(
-            fix_command=f"lsof -i :{m.group(1)}" if platform.system() != "Windows" and m.group(1) else (
-                f"netstat -ano | findstr :{m.group(1)}" if m.group(1) else "netstat -tulpn"
+            fix_command=(
+                f"lsof -i :{m.group(1)}"
+                if platform.system() != "Windows" and m.group(1)
+                else f"netstat -ano | findstr :{m.group(1)}"
+                if platform.system() == "Windows" and m.group(1)
+                else "netstat -ano"
+                if platform.system() == "Windows"
+                else "netstat -tulpn"
             ),
             explanation=f"Port {m.group(1) or 'unknown'} is already in use",
             confidence=0.9,
@@ -220,7 +333,7 @@ _PATTERNS = [
         ),
     },
     {
-        "regex": r"Error response from daemon.*?image.*?not found|manifest.*?not found",
+        "regex": r"Error response from daemon[^\n]{0,120}?image[^\n]{0,120}?not found|manifest[^\n]{0,120}?not found",
         "fix_fn": lambda m, cmd: FixResult(
             fix_command="docker images",
             explanation="Docker image not found — check the image name and tag",
@@ -246,20 +359,16 @@ _PATTERNS = [
     },
     {
         "regex": r"No such file or directory|cannot find the path|does not exist",
-        "fix_fn": lambda m, cmd: FixResult(
-            fix_command="ls -la" if platform.system() != "Windows" else "dir",
-            explanation="File or directory not found — check the path",
-            confidence=0.75,
-            root_cause="path_not_found",
-        ),
+        "fix_fn": lambda m, cmd: _path_not_found_fix(cmd),
     },
     {
-        "regex": r"SSL.*certificate.*verify|CERTIFICATE_VERIFY_FAILED",
+        "regex": r"SSL[^\n]{0,120}?certificate[^\n]{0,120}?verify|CERTIFICATE_VERIFY_FAILED",
         "fix_fn": lambda m, cmd: FixResult(
-            fix_command="pip install --trusted-host pypi.org --trusted-host pypi.python.org --trusted-host files.pythonhosted.org" if "pip" in cmd else "",
-            explanation="SSL certificate verification failed — possible firewall/proxy issue",
+            fix_command="",
+            explanation="SSL certificate verification failed — check system CA certificates or configure REQUESTS_CA_BUNDLE / PIP_CERT (avoid disabling TLS verification)",
             confidence=0.7,
             root_cause="ssl_error",
+            alternative_fixes=["pip config list"],
         ),
     },
     {
@@ -322,17 +431,17 @@ def _cmd_not_found_fix(cmd: str) -> FixResult:
         "pip": "python -m ensurepip --upgrade",
         "pip3": "python3 -m ensurepip --upgrade",
         "docker": "https://docs.docker.com/get-docker/",
-        "cargo": "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh",
+        "cargo": "https://rustup.rs/",
         "go": "https://go.dev/dl/",
         "java": "https://adoptium.net/",
         "javac": "https://adoptium.net/",
         "gcc": "sudo apt install build-essential" if platform.system() == "Linux" else "https://winlibs.com/",
         "g++": "sudo apt install build-essential" if platform.system() == "Linux" else "https://winlibs.com/",
         "make": "sudo apt install build-essential" if platform.system() == "Linux" else "choco install make",
-        "curl": "sudo apt install curl" if platform.system() == "Linux" else "built-in on modern Windows",
+        "curl": "sudo apt install curl" if platform.system() == "Linux" else "https://curl.se/windows/",
         "wget": "sudo apt install wget" if platform.system() == "Linux" else "choco install wget",
         "ffmpeg": "sudo apt install ffmpeg" if platform.system() == "Linux" else "choco install ffmpeg",
-        "kubectl": "curl -LO https://dl.k8s.io/release/stable.txt",
+        "kubectl": "https://kubernetes.io/docs/tasks/tools/",
         "terraform": "https://developer.hashicorp.com/terraform/downloads",
     }
 
@@ -347,12 +456,16 @@ def _cmd_not_found_fix(cmd: str) -> FixResult:
         explanation = f"'{tool}' is not installed or not on PATH"
         fix_cmd = ""
 
+    alt_fixes = []
+    if _SAFE_TOOL_RE.fullmatch(tool):
+        alt_fixes = [f"which {tool}" if platform.system() != "Windows" else f"where {tool}"]
+
     return FixResult(
         fix_command=fix_cmd,
         explanation=explanation,
         confidence=0.85,
         root_cause="command_not_found",
-        alternative_fixes=[f"which {tool}" if platform.system() != "Windows" else f"where {tool}"],
+        alternative_fixes=alt_fixes,
     )
 
 
@@ -408,13 +521,7 @@ class ErrorFixer:
             self._track_fix("pattern", error_output, pattern_fix)
             return pattern_fix
 
-        # 3. Fall back to Swarm Agentic Diagnoser (Deep Fix)
-        swarm_result = self._swarm_fix(error_output, failed_command)
-        if swarm_result.confidence > 0.5 and swarm_result.fix_command:
-            self._track_fix("swarm", error_output, swarm_result)
-            return swarm_result
-
-        # 4. Fall back to simple LLM prediction
+        # 3. Fall back to LLM prediction (when configured)
         result = self._llm_fix(error_output, failed_command)
         self._track_fix("llm", error_output, result)
         return result
@@ -451,8 +558,13 @@ class ErrorFixer:
         })
 
     def _normalize_error(self, error: str) -> str:
-        """Normalize error to a pattern key (strip paths, numbers)."""
-        normalized = error.strip()[:200]
+        """Normalize error to a pattern key preserving the tail exception line."""
+        stripped = error.strip()
+        # Keep both head and tail so long Python tracebacks never collide on identical headers.
+        if len(stripped) > 300:
+            normalized = stripped[:100] + "\n" + stripped[-200:]
+        else:
+            normalized = stripped
         normalized = re.sub(r'[A-Za-z]:\\[\w\\\-\.]+', '<PATH>', normalized)
         normalized = re.sub(r'/[\w/\-\.]+', '<PATH>', normalized)
         normalized = re.sub(r'line \d+', 'line N', normalized)
@@ -460,16 +572,21 @@ class ErrorFixer:
         return hashlib.sha256(normalized.encode()).hexdigest()[:16]
 
     def _check_offline_patterns(self, error: str, command: str) -> FixResult | None:
-        """Match against 25+ offline error patterns."""
+        """Match against 25+ offline error patterns (bounded slice against ReDoS)."""
+        bounded = error[-4096:] if len(error) > 4096 else error
+        cli_typo = _cli_missing_dash_fix(bounded, command)
+        if cli_typo is not None:
+            return cli_typo
         for pattern in _PATTERNS:
             compiled = pattern.get("_compiled")
             if compiled is None:
                 continue  # Skip patterns that failed to compile
-            match = compiled.search(error)
+            match = compiled.search(bounded)
             if match:
                 try:
                     result = pattern["fix_fn"](match, command)
-                    return result
+                    if result is not None:
+                        return result
                 except Exception:
                     continue
         return None
@@ -526,15 +643,56 @@ class ErrorFixer:
             return FixResult(fix_command="", explanation="", confidence=0.0)
 
     def _llm_fix(self, error_output: str, failed_command: str) -> FixResult:
-        """Use LLM to generate a fix for unknown errors."""
+        """Use LLM or on-device Fixer LoRA (id=0) to repair unknown execution errors."""
+        is_available = getattr(self.llm, "is_available", None)
+        if self.llm is None or (callable(is_available) and is_available() is False):
+            if os.environ.get("NEUROSHELL_DISABLE_SLM", "").strip().lower() not in {"1", "true", "yes"}:
+                try:
+                    from core.shell_syntax import shell_name
+                    from intelligence.local_slm import get_local_slm
+
+                    cfg = getattr(self.context, "config", None)
+                    raw_shell = getattr(cfg, "default_shell", None)
+                    has_concrete_cfg = cfg is None or raw_shell is None or isinstance(raw_shell, str)
+                    if has_concrete_cfg and _SLM_ERROR_SIGNAL_RE.search(error_output or ""):
+                        slm = get_local_slm()
+                        if slm.is_available():
+                            target_shell = shell_name(raw_shell, platform.system())
+                            fix = slm.fix_error(failed_command, error_output, shell=target_shell)
+                            if fix and (fix.fix_command or fix.explanation):
+                                return FixResult(
+                                    fix_command=fix.fix_command,
+                                    explanation=fix.explanation or "Generated locally by NeuroShell Fixer LoRA",
+                                    confidence=0.88 if fix.fix_command else 0.35,
+                                    root_cause=fix.root_cause,
+                                    provenance=ProvenanceTag(
+                                        source=ProvenanceSource.LOCAL,
+                                        confidence=0.88 if fix.fix_command else 0.35,
+                                        detail="local_slm:fixer_lora",
+                                        latency_ms=fix.latency_ms,
+                                    ),
+                                )
+                except Exception:
+                    pass
+            return FixResult(
+                fix_command="",
+                explanation="Could not analyze error — generative LLM unavailable in local-only build",
+                confidence=0.0,
+                provenance=ProvenanceTag(
+                    source=ProvenanceSource.FALLBACK,
+                    confidence=0.0,
+                    latency_ms=0.0,
+                ),
+            )
+
         from llm.prompts import fix_prompt
 
         ctx = self.context.get_context_summary()
         system, user = fix_prompt(error_output[:500], failed_command, ctx)
 
-        start = time.time()
+        start = time.monotonic()
         result = self.llm.generate_json(user, system)
-        latency = (time.time() - start) * 1000
+        latency = (time.monotonic() - start) * 1000
 
         if not result:
             return FixResult(
@@ -568,12 +726,14 @@ class ErrorFixer:
         except (ValueError, TypeError):
             conf = 0.5
 
+        raw_alts = result.get("alternative_fixes", [])
+        safe_alts = [str(a) for a in raw_alts if isinstance(a, str)] if isinstance(raw_alts, list) else []
         return FixResult(
-            fix_command=result.get("fix_command", ""),
-            explanation=result.get("explanation", ""),
+            fix_command=str(result.get("fix_command") or ""),
+            explanation=str(result.get("explanation") or ""),
             confidence=conf,
-            alternative_fixes=result.get("alternative_fixes", []),
-            root_cause=result.get("root_cause", ""),
+            alternative_fixes=safe_alts,
+            root_cause=str(result.get("root_cause") or ""),
             provenance=ProvenanceTag(
                 source=ProvenanceSource.LLM,
                 confidence=conf,

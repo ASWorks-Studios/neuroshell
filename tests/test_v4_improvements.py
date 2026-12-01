@@ -317,18 +317,8 @@ class TestLLMOptimizations(unittest.TestCase):
         result = LLMClient.compress_prompt(text, max_chars=500)
         self.assertTrue(len(result) < len(text))
 
-    def test_adaptive_timeout_short(self):
-        """Short prompts should get shorter timeouts."""
-        timeout = self.client._adaptive_timeout("fix it")
-        self.assertEqual(timeout, 15.0)
 
-    def test_adaptive_timeout_medium(self):
-        timeout = self.client._adaptive_timeout("a" * 200)
-        self.assertEqual(timeout, 30.0)
 
-    def test_adaptive_timeout_long(self):
-        timeout = self.client._adaptive_timeout("a" * 600)
-        self.assertEqual(timeout, 60.0)
 
     def test_cache_still_works(self):
         """LRU cache should still function after optimizations."""

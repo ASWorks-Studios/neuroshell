@@ -35,7 +35,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
-#include <regex>
 #include <string>
 #include <vector>
 
@@ -243,13 +242,12 @@ public:
         const std::string comp = p.filename().string();
         if (HasGlob(comp)) {
             std::error_code ec;
-            std::regex rx = GlobToRegex(comp);
             fs::path parent = p.parent_path();
             if (fs::exists(parent, ec)) {
                 for (fs::directory_iterator it(parent, fs::directory_options::skip_permission_denied, ec), end;
                      !ec && it != end; it.increment(ec)) {
                     std::string name = it->path().filename().string();
-                    if (name != "." && name != ".." && std::regex_match(name, rx)) {
+                    if (name != "." && name != ".." && MatchGlob(comp, name)) {
                         out.push_back(Measure(it->path()));
                     }
                 }
@@ -396,28 +394,81 @@ private:
         return s.find_first_of("*?[") != std::string::npos;
     }
 
-    static std::regex GlobToRegex(const std::string& glob) {
-        std::string rx;
-        for (char c : glob) {
-            switch (c) {
-                case '*': rx += "[^/]*"; break;
-                case '?': rx += '.'; break;
-                case '.': rx += "\\."; break;
-                case '\\': case '+': case '(': case ')': case '^': case '$':
-                case '{': case '}': case ']':
-                    rx += '\\'; rx += c; break;
-                case '[': rx += '['; break;
-                default: rx += c;
+    // Iterative linear-time glob matcher (*, ?, [abc], [a-z], [!a-z]).
+    // Exception-free: malformed or unclosed '[' matches literally instead of throwing.
+    static bool MatchGlob(const std::string& pat, const std::string& text) {
+        size_t pi = 0, ti = 0;
+        size_t star_p = std::string::npos, star_t = 0;
+        while (ti < text.size()) {
+            if (pi < pat.size() && pat[pi] == '*') {
+                star_p = pi++;
+                star_t = ti;
+            } else if (pi < pat.size() && pat[pi] == '?') {
+                ++pi;
+                ++ti;
+            } else if (pi < pat.size() && pat[pi] == '[') {
+                size_t close = pat.find(']', pi + 1);
+                if (close == std::string::npos) {
+                    // Unclosed bracket — match literal '['
+                    if (text[ti] == '[') { ++pi; ++ti; }
+                    else if (star_p != std::string::npos) { pi = star_p + 1; ti = ++star_t; }
+                    else return false;
+                } else {
+                    size_t idx = pi + 1;
+                    bool negate = false;
+                    if (idx < close && (pat[idx] == '!' || pat[idx] == '^')) {
+                        negate = true;
+                        ++idx;
+                    }
+                    bool matched = false;
+                    unsigned char ch = static_cast<unsigned char>(text[ti]);
+                    while (idx < close) {
+                        if (idx + 2 < close && pat[idx + 1] == '-') {
+                            unsigned char lo = static_cast<unsigned char>(pat[idx]);
+                            unsigned char hi = static_cast<unsigned char>(pat[idx + 2]);
+                            if (lo <= ch && ch <= hi) matched = true;
+                            idx += 3;
+                        } else {
+                            if (static_cast<unsigned char>(pat[idx]) == ch) matched = true;
+                            ++idx;
+                        }
+                    }
+                    if (negate) matched = !matched;
+                    if (matched) { pi = close + 1; ++ti; }
+                    else if (star_p != std::string::npos) { pi = star_p + 1; ti = ++star_t; }
+                    else return false;
+                }
+            } else if (pi < pat.size() && pat[pi] == text[ti]) {
+                ++pi;
+                ++ti;
+            } else if (star_p != std::string::npos) {
+                pi = star_p + 1;
+                ti = ++star_t;
+            } else {
+                return false;
             }
         }
-        return std::regex(rx);
+        while (pi < pat.size() && pat[pi] == '*') ++pi;
+        return pi == pat.size();
     }
 
     static bool IsFlag(const std::string& s) { return !s.empty() && s[0] == '-'; }
 
+    static bool IsWinFlag(const std::string& s) {
+        return !s.empty() && (s[0] == '-' || (s[0] == '/' && s.size() >= 2 && s.size() <= 4 &&
+               std::isalpha(static_cast<unsigned char>(s[1]))));
+    }
+
+    static std::string ToLowerAscii(const std::string& s) {
+        std::string out = s;
+        for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return out;
+    }
+
     static bool HasRecursiveFlag(const std::vector<std::string>& a) {
         for (const auto& s : a) {
-            if (s == "--recursive" || s == "-R") return true;
+            std::string low = ToLowerAscii(s);
+            if (low == "--recursive" || low == "-r" || low == "-recurse" || low == "/s") return true;
             if (s.size() >= 2 && s[0] == '-' && s[1] != '-' &&
                 (s.find('r') != std::string::npos || s.find('R') != std::string::npos))
                 return true;
@@ -428,23 +479,29 @@ private:
     void ClassifySegment(const std::string& seg, const std::vector<std::string>& a,
                          const std::string& cwd, BlastReport& report) const {
         const std::string& cmd = a[0];
+        const std::string cmdLower = ToLowerAscii(cmd);
 
-        auto nonFlagArgs = [&](size_t from) {
+        auto nonFlagArgs = [&](size_t from, bool winFlags = false) {
             std::vector<std::string> out;
             for (size_t i = from; i < a.size(); ++i) {
                 if (a[i] == ">" || a[i] == ">>") { ++i; continue; } // skip redirect + target
-                if (!IsFlag(a[i]) && a[i] != "--") out.push_back(a[i]);
+                bool flag = winFlags ? IsWinFlag(a[i]) : IsFlag(a[i]);
+                if (!flag && a[i] != "--") out.push_back(a[i]);
             }
             return out;
         };
 
-        // ── rm / rmdir / shred / unlink ──
-        if (cmd == "rm" || cmd == "rmdir" || cmd == "shred" || cmd == "unlink") {
+        // ── rm / rmdir / shred / unlink / Windows del / erase / rd / Remove-Item ──
+        if (cmdLower == "rm" || cmdLower == "rmdir" || cmdLower == "shred" || cmdLower == "unlink" ||
+            cmdLower == "del" || cmdLower == "erase" || cmdLower == "rd" ||
+            cmdLower == "remove-item" || cmdLower == "ri") {
+            const bool isWinDel = (cmdLower == "del" || cmdLower == "erase" || cmdLower == "rd" ||
+                                   cmdLower == "rmdir" || cmdLower == "remove-item" || cmdLower == "ri");
             BlastOperation op;
             op.verb = "delete";
             op.segment = seg;
-            bool recursive = (cmd == "rm") && HasRecursiveFlag(a);
-            for (const std::string& raw : nonFlagArgs(1)) {
+            bool recursive = HasRecursiveFlag(a);
+            for (const std::string& raw : nonFlagArgs(1, isWinDel)) {
                 if (IsSystemCriticalPath(raw)) {
                     op.severity = BlastSeverity::Critical;
                     op.note = "system-critical path";

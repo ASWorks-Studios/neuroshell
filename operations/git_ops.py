@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Git Operations  (Production Grade)
 =============================================
@@ -113,6 +113,10 @@ class GitOps:
         return git
 
     def _run(self, args: list[str], timeout_s: int = 30) -> subprocess.CompletedProcess:
+        # Hooks, transports and filters in these operations can execute arbitrary
+        # programs. Do not infer network authorization from the repository path.
+        from core.scope_client import require_scope
+        require_scope('unconfined', 'Git transports, hooks and configured helpers')
         return subprocess.run(
             [self._git_path()] + args,
             cwd=str(self.cwd),
@@ -127,6 +131,13 @@ class GitOps:
             err = (cp.stderr or cp.stdout or "No output").strip()
             raise RuntimeError(f"git {op} failed (exit {cp.returncode}): {err}")
         return (cp.stdout or "").strip()
+
+    @staticmethod
+    def _argument(value: str, label: str) -> str:
+        if (not isinstance(value, str) or not value.strip() or value.startswith('-')
+                or any(ord(char) < 32 for char in value)):
+            raise ValueError(f'Invalid Git {label}')
+        return value
 
     # ------------------------------------------------------------------
     # Repository state
@@ -149,8 +160,9 @@ class GitOps:
 
     def status(self) -> GitStatus:
         """Return a structured ``GitStatus`` for the working tree."""
-        # Porcelain v2 for machine-readable output
+        # Keep the command's failure status before parsing porcelain output.
         cp = self._run(["status", "--porcelain=v1", "-b"])
+        self._check(cp, "status")
         lines = (cp.stdout or "").splitlines()
 
         branch = "unknown"
@@ -204,8 +216,12 @@ class GitOps:
         fmt = "%H|%h|%an|%ae|%aI|%s"
         args = ["log", f"--format={fmt}", f"-n{max_count}"]
         if branch:
-            args.append(branch)
+            args.append(self._argument(branch, 'branch'))
         cp = self._run(args)
+        if (cp.returncode == 128 and not branch and self.is_inside_repo()
+                and self._run(['rev-parse', '--verify', 'HEAD']).returncode != 0):
+            return []  # An initialized repository without a first commit.
+        self._check(cp, 'log')
         commits: list[CommitInfo] = []
         for line in (cp.stdout or "").splitlines():
             parts = line.split("|", 5)
@@ -253,6 +269,7 @@ class GitOps:
         Safe for remote/shared branches.
         """
         target = commit_sha.strip() if commit_sha.strip() else "HEAD"
+        self._argument(target, 'commit')
         cp = self._run(["revert", "--no-edit", target])
         return self._check(cp, f"revert {target}")
 
@@ -268,14 +285,14 @@ class GitOps:
         """
         Discard all uncommitted staged and unstaged changes, and remove untracked files.
         """
-        self._run(["restore", "--staged", "."])
-        self._run(["restore", "."])
-        self._run(["clean", "-fd"])
+        for args in (["restore", "--staged", "."], ["restore", "."], ["clean", "-fd"]):
+            self._check(self._run(args), ' '.join(args))
         return "All uncommitted changes discarded and untracked files removed."
 
     def reflog(self, max_count: int = 15) -> list[str]:
         """Return recent reflog history entries."""
         cp = self._run(["reflog", f"-n{max_count}", "--oneline"])
+        self._check(cp, 'reflog')
         return [line.strip() for line in (cp.stdout or "").splitlines() if line.strip()]
 
     def stash(self, message: str = "neuroshell-autostash") -> str:
@@ -298,10 +315,12 @@ class GitOps:
         if include_remote:
             args.append("-a")
         cp = self._run(args)
+        self._check(cp, 'branch listing')
         return [b.strip() for b in (cp.stdout or "").splitlines() if b.strip()]
 
     def switch_branch(self, branch: str, create: bool = False) -> str:
         """Switch to `branch`. Optionally create it if it doesn't exist."""
+        self._argument(branch, 'branch')
         args = ["switch", "--", branch]
         if create:
             args = ["switch", "-c", branch, "--"]
@@ -310,6 +329,7 @@ class GitOps:
 
     def merge(self, branch: str, fast_forward_only: bool = True) -> str:
         """Merge `branch` into the current branch."""
+        self._argument(branch, 'branch')
         args = ["merge"]
         if fast_forward_only:
             args.append("--ff-only")
@@ -341,6 +361,9 @@ class GitOps:
 
     def push(self, remote: str = "origin", branch: str = "", force: bool = False) -> str:
         """Push to remote."""
+        self._argument(remote, 'remote')
+        if branch:
+            self._argument(branch, 'branch')
         if not branch:
             branch = self.current_branch()
         args = ["push", remote, branch]
@@ -351,6 +374,9 @@ class GitOps:
 
     def pull(self, remote: str = "origin", branch: str = "") -> str:
         """Pull from remote."""
+        self._argument(remote, 'remote')
+        if branch:
+            self._argument(branch, 'branch')
         if not branch:
             branch = self.current_branch()
         cp = self._run(["pull", remote, branch], timeout_s=120)
@@ -363,10 +389,13 @@ class GitOps:
     def tags(self) -> list[str]:
         """Return all tags sorted by version descending."""
         cp = self._run(["tag", "--sort=-version:refname"])
+        self._check(cp, 'tag listing')
         return [t.strip() for t in (cp.stdout or "").splitlines() if t.strip()]
 
     def create_tag(self, name: str, message: str = "", commit: str = "HEAD") -> str:
         """Create an annotated tag."""
+        self._argument(name, 'tag')
+        self._argument(commit, 'commit')
         args = ["tag", "-a", name, commit, "-m", message or name]
         cp = self._run(args)
         return self._check(cp, f"tag {name}")
@@ -377,16 +406,19 @@ class GitOps:
 
     def diff(self, ref_a: str = "HEAD~1", ref_b: str = "HEAD", stat_only: bool = False) -> str:
         """Return diff between two refs."""
+        self._argument(ref_a, 'reference')
+        self._argument(ref_b, 'reference')
         args = ["diff", ref_a, ref_b]
         if stat_only:
             args.append("--stat")
         cp = self._run(args, timeout_s=10)
-        return (cp.stdout or "").strip()
+        return self._check(cp, 'diff')
 
     def show(self, ref: str = "HEAD") -> str:
         """Show a commit's patch."""
+        self._argument(ref, 'reference')
         cp = self._run(["show", ref, "--stat"], timeout_s=10)
-        return (cp.stdout or "").strip()
+        return self._check(cp, 'show')
 
     # ------------------------------------------------------------------
     # Clone
@@ -405,13 +437,17 @@ class GitOps:
             CloneResult with clone metadata.
         """
         import re as _re
+        self._argument(url, 'clone source')
+        if url.strip().lower().startswith("ext::"):
+            raise ValueError("Invalid Git clone source: ext:: remote helper is not allowed")
         # Expand owner/repo shorthand to full HTTPS URL
         if _re.match(r"^[\w.-]+/[\w.-]+$", url) and not url.startswith("http"):
             url = f"https://github.com/{url}.git"
 
-        args = ["clone", url]
-        if destination:
-            args.append(str(destination))
+        args = ["clone", "--", url]
+        if destination is not None and str(destination).strip():
+            dest_str = self._argument(str(destination), 'destination')
+            args.append(dest_str)
 
         cp = self._run(args, timeout_s=timeout_s)
         self._check(cp, f"clone {url}")
@@ -447,11 +483,12 @@ class GitOps:
                 api_url,
                 headers={
                     "Accept": "application/vnd.github+json",
-                    "User-Agent": "NeuroShell/4.2",
+                    "User-Agent": "NeuroShell/5.18",
                 },
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = _json.loads(resp.read().decode())
+            from core.scoped_network import urlopen
+            with urlopen(req, timeout=5) as resp:
+                data = _json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
 
             results = []
             for item in data.get("items", [])[:limit]:
@@ -525,6 +562,7 @@ class GitTool(BaseTool):
                 "url": {"type": "string", "description": "Repository URL or name for clone/search."},
                 "destination": {"type": "string", "description": "Local path for clone destination."},
                 "message": {"type": "string", "description": "Commit message."},
+                "confirmed": {"type": "boolean", "description": "Explicit approval for clone, commit, push or pull."},
             },
             "required": ["action"]
         }
@@ -534,7 +572,7 @@ class GitTool(BaseTool):
         # Push, pull, and commit mutate state and might need permission.
         action = kwargs.get("action")
         # Push and commit mutate state — they require explicit approval
-        return action not in ("push", "commit")
+        return action in {'status', 'search', 'log'}
 
     async def call(self, **kwargs) -> AsyncGenerator[dict[str, Any], None]:
         action = kwargs.get("action")
@@ -544,7 +582,10 @@ class GitTool(BaseTool):
 
         yield {"type": "progress", "message": f"Initializing Git {action}..."}
 
-        git = GitOps()
+        if not self.can_use_tool(**kwargs) and kwargs.get('confirmed') is not True:
+            yield {'type': 'error', 'message': 'Explicit confirmation is required for this Git operation'}
+            return
+        git = self.git_ops
         loop = asyncio.get_running_loop()
 
         def _run_action():

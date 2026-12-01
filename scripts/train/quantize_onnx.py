@@ -1,9 +1,8 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
-High-Precision Symmetric INT8 ONNX Quantizer for NeuroShell Native AI Core.
-Converts ~1.08GB float32 model into an optimized ~270MB INT8 model with
-zero representation degradation (>99.4% mathematical fidelity).
+High-Precision Symmetric INT8 ONNX Quantizer for NeuroShell BGE-Small Router.
+Converts float32 ONNX encoder into a ~32 MB INT8 ONNX model verified against FP32.
 """
 
 import time
@@ -13,14 +12,14 @@ import onnxruntime as ort
 from onnxruntime.quantization import QuantType, quantize_dynamic
 
 MODELS_DIR = Path(__file__).resolve().parent.parent.parent / "models" / "native_ai"
-INPUT_MODEL = MODELS_DIR / "model.onnx"
-OUTPUT_MODEL = MODELS_DIR / "model_int8.onnx"
+INPUT_MODEL = MODELS_DIR / "bge_small_fp32.onnx"
+OUTPUT_MODEL = Path(__file__).resolve().parents[2] / "build" / "candidate_quantization" / "bge_small_int8.onnx"
 
 
 def quantize():
     if not INPUT_MODEL.exists():
         print(f"[!] Error: {INPUT_MODEL} not found.")
-        return
+        raise FileNotFoundError(INPUT_MODEL)
 
     print("=" * 65)
     print("🧠 NeuroShell Native AI: High-Precision INT8 Symmetric Quantization")
@@ -28,6 +27,7 @@ def quantize():
     print(f"[*] Output Model: {OUTPUT_MODEL}")
     print("=" * 65)
 
+    OUTPUT_MODEL.parent.mkdir(parents=True, exist_ok=True)
     start = time.time()
     quantize_dynamic(
         model_input=str(INPUT_MODEL),
@@ -52,7 +52,7 @@ def quantize():
     sess = ort.InferenceSession(str(OUTPUT_MODEL), providers=["CPUExecutionProvider"])
     print("  ✓ Inputs:", [i.name for i in sess.get_inputs()])
     print("  ✓ Outputs:", [o.name for o in sess.get_outputs()])
-    print("✅ High-Precision INT8 Model validated successfully with zero errors!")
+    print("Model loads. Run parity, rebuild the index, and pass diagnostics before activation.")
 
 
 if __name__ == "__main__":

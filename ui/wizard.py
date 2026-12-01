@@ -1,16 +1,17 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell First-Run Wizard & Settings GUI
 Streamlined onboarding for new users to configure LLM providers and API keys.
 Also provides a Settings panel accessible from the desktop app.
 """
 
-import contextlib
 import logging
+import math
 import os
 import sys
 import webbrowser
+from copy import copy
 
 try:
     import customtkinter as ctk
@@ -44,7 +45,7 @@ except ImportError:
     ctk = _MockCTK()
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import CONFIG_FILE, Config
+from config import CONFIG_FILE, Config, LLMConfig
 
 _log = logging.getLogger("neuroshell.wizard")
 
@@ -52,68 +53,7 @@ _log = logging.getLogger("neuroshell.wizard")
 # LLM Provider Registry
 # ═══════════════════════════════════════════════════════════
 
-PROVIDERS = [
-    {
-        "id": "ollama",
-        "name": "Ollama (Local, Free)",
-        "desc": "Run LLMs locally on your machine. No API key needed.",
-        "url": "https://ollama.ai",
-        "needs_key": False,
-        "default_model": "qwen3.6:30b",
-        "default_url": "http://localhost:11434",
-        "env_key": None,
-    },
-    {
-        "id": "groq",
-        "name": "Groq Cloud",
-        "desc": "Ultra-fast cloud inference. Free tier available.",
-        "url": "https://console.groq.com/keys",
-        "needs_key": True,
-        "default_model": "qwen/qwen3-32b",
-        "default_url": "https://api.groq.com/openai/v1",
-        "env_key": "GROQ_API_KEY",
-    },
-    {
-        "id": "openai",
-        "name": "OpenAI",
-        "desc": "GPT-5.5 and GPT-5.4 flagship models.",
-        "url": "https://platform.openai.com/api-keys",
-        "needs_key": True,
-        "default_model": "gpt-5.5",
-        "default_url": "https://api.openai.com/v1",
-        "env_key": "OPENAI_API_KEY",
-    },
-    {
-        "id": "anthropic",
-        "name": "Anthropic Claude",
-        "desc": "Claude Opus 4.7, Sonnet 4.6 & Haiku 4.5 models.",
-        "url": "https://console.anthropic.com/settings/keys",
-        "needs_key": True,
-        "default_model": "claude-opus-4.7-20260416",
-        "default_url": "https://api.anthropic.com/v1",
-        "env_key": "ANTHROPIC_API_KEY",
-    },
-    {
-        "id": "gemini",
-        "name": "Google Gemini",
-        "desc": "Gemini 3.1 Pro and Flash-Lite models.",
-        "url": "https://aistudio.google.com/apikey",
-        "needs_key": True,
-        "default_model": "gemini-3.1-pro",
-        "default_url": "https://generativelanguage.googleapis.com/v1beta",
-        "env_key": "GEMINI_API_KEY",
-    },
-    {
-        "id": "openrouter",
-        "name": "OpenRouter",
-        "desc": "Access 300+ models through one API.",
-        "url": "https://openrouter.ai/keys",
-        "needs_key": True,
-        "default_model": "openai/gpt-5.5",
-        "default_url": "https://openrouter.ai/api/v1",
-        "env_key": "OPENROUTER_API_KEY",
-    },
-]
+from core.provider_catalog import PROVIDERS
 
 # ═══════════════════════════════════════════════════════════
 # Design Tokens
@@ -249,6 +189,8 @@ class FirstRunWizard(ctk.CTkToplevel):
             self._provider_buttons.append((btn, prov))
 
     def _select_provider(self, prov):
+        if not self._selected_provider or self._selected_provider['id'] != prov['id']:
+            self._api_key_var.set('')
         self._selected_provider = prov
         if prov["needs_key"]:
             self._show_step_api_key()
@@ -309,6 +251,12 @@ class FirstRunWizard(ctk.CTkToplevel):
 
     # ── Finish ──
     def _finish(self, raw_mode=False, provider=None, api_key=None):
+        api_key = (api_key or '').strip()
+        if provider and provider['needs_key'] and not api_key:
+            self._show_step_api_key()
+            ctk.CTkLabel(self._container, text='Enter an API key to finish setup.',
+                         text_color=WIZ_COLORS['warning']).pack(pady=4)
+            return
         config = Config()
         config.raw_shell_mode = raw_mode
 
@@ -317,10 +265,15 @@ class FirstRunWizard(ctk.CTkToplevel):
             config.llm.model = provider["default_model"]
             config.llm.base_url = provider["default_url"]
 
-        if api_key and provider and provider.get("env_key"):
-            config.set_secret(provider["env_key"], api_key)
-
-        config.save()
+        try:
+            if api_key and provider and provider.get("env_key"):
+                config.set_secret(provider["env_key"], api_key)
+            config.save()
+        except Exception:
+            _log.exception('First-run configuration could not be saved')
+            ctk.CTkLabel(self._container, text='Setup not saved. Check storage access and try again.',
+                         text_color=WIZ_COLORS['warning']).pack(pady=4)
+            return
         _log.info("First-run wizard completed: provider=%s raw=%s",
                    provider["id"] if provider else "none", raw_mode)
 
@@ -338,6 +291,7 @@ class SettingsPanel(ctk.CTkToplevel):
 
     # Model suggestions per provider
     _MODEL_SUGGESTIONS = {
+        "native":     [LLMConfig().model],
         "ollama":     ["qwen3.6:30b", "llama4-scout:17b", "deepseek-r1:14b", "phi-4:14b", "gemma4:26b", "devstral-small:24b", "qwen3:4b", "mistral:7b"],
         "groq":       ["qwen/qwen3-32b", "meta-llama/llama-4-scout-17b-16e-instruct", "deepseek-r1-distill-llama-70b", "llama-3.3-70b-versatile", "gemma2-9b-it"],
         "openai":     ["gpt-5.5", "gpt-5.5-instant", "gpt-5.4", "gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano", "o3", "o3-pro"],
@@ -348,19 +302,9 @@ class SettingsPanel(ctk.CTkToplevel):
                         "meta-llama/llama-3.3-70b-instruct", "qwen/qwen3-235b", "google/gemma-4-27b", "nvidia/nemotron-3-super-120b"],
     }
 
-    _BASE_URLS = {
-        "ollama":     "http://localhost:11434",
-        "groq":       "https://api.groq.com/openai/v1",
-        "openai":     "https://api.openai.com/v1",
-        "anthropic":  "https://api.anthropic.com/v1",
-        "gemini":     "https://generativelanguage.googleapis.com/v1beta",
-        "openrouter": "https://openrouter.ai/api/v1",
-    }
+    _BASE_URLS = {provider['id']: provider['default_url'] for provider in PROVIDERS}
 
-    _ENV_KEYS = {
-        "ollama": None, "groq": "GROQ_API_KEY", "openai": "OPENAI_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY", "openrouter": "OPENROUTER_API_KEY",
-    }
+    _ENV_KEYS = {provider['id']: provider['env_key'] for provider in PROVIDERS}
 
     def __init__(self, master, config: Config, on_save=None):
         super().__init__(master)
@@ -402,46 +346,11 @@ class SettingsPanel(ctk.CTkToplevel):
         self._model_menu.pack(fill="x", pady=4)
 
         # Custom model entry
-        self._label(container, "Custom Model (override)")
-        self._model_entry = ctk.CTkEntry(
-            container, textvariable=self._model_var, placeholder_text="Enter custom model name",
-            fg_color=WIZ_COLORS["bg_input"], text_color=WIZ_COLORS["text"],
-            border_color=WIZ_COLORS["border"],
-        )
-        self._model_entry.pack(fill="x", pady=4)
+        # Retired credential/endpoint state is never offered or persisted.
+        self._api_key_var = ctk.StringVar(value="")
+        self._url_var = ctk.StringVar(value="")
+        self._label(container, "Installed local model only — no API key required")
 
-        # API Key
-        self._label(container, "API Key")
-        env_key = self._ENV_KEYS.get(config.llm.provider)
-        existing_key = config.get_secret(env_key) if env_key else ""
-        self._api_key_var = ctk.StringVar(value=existing_key)
-        key_frame = ctk.CTkFrame(container, fg_color="transparent")
-        key_frame.pack(fill="x", pady=4)
-        self._key_entry = ctk.CTkEntry(
-            key_frame, textvariable=self._api_key_var, show="•",
-            placeholder_text="sk-... or gsk_... (leave blank to keep current)",
-            fg_color=WIZ_COLORS["bg_input"], text_color=WIZ_COLORS["text"],
-            border_color=WIZ_COLORS["border"],
-        )
-        self._key_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
-        self._show_key = False
-        ctk.CTkButton(
-            key_frame, text="👁", width=32, height=28,
-            fg_color=WIZ_COLORS["bg_card"], hover_color=WIZ_COLORS["selected"],
-            text_color=WIZ_COLORS["text"], corner_radius=6,
-            command=self._toggle_key_visibility,
-        ).pack(side="right")
-
-        # Base URL
-        self._label(container, "Base URL")
-        self._url_var = ctk.StringVar(value=config.llm.base_url)
-        ctk.CTkEntry(
-            container, textvariable=self._url_var,
-            fg_color=WIZ_COLORS["bg_input"], text_color=WIZ_COLORS["text"],
-            border_color=WIZ_COLORS["border"],
-        ).pack(fill="x", pady=4)
-
-        # Max Tokens + Temperature row
         row1 = ctk.CTkFrame(container, fg_color="transparent")
         row1.pack(fill="x", pady=4)
 
@@ -617,67 +526,106 @@ class SettingsPanel(ctk.CTkToplevel):
         self._key_entry.configure(show="" if self._show_key else "•")
 
     def _reset_defaults(self):
-        self._provider_var.set("ollama")
-        self._on_provider_change("ollama")
-        self._tokens_var.set("512")
-        self._timeout_var.set("30")
-        self._temp_slider.set(0.3)
-        self._temp_label_var.set("Temperature: 0.30")
-        self._streaming_var.set(True)
-        self._cache_var.set(True)
-        self._theme_var.set("cyberpunk")
-        self._ghost_var.set(True)
-        self._syntax_var.set(True)
-        self._confidence_var.set(True)
-        self._safety_var.set(True)
-        self._confirm_var.set(True)
-        self._audit_var.set(True)
-        self._raw_var.set(False)
-        self._hints_var.set(True)
-        self._recording_var.set(True)
-        self._log_var.set("INFO")
+        defaults = Config()
+        self._provider_var.set(defaults.llm.provider)
+        self._on_provider_change(defaults.llm.provider)
+        self._model_var.set(defaults.llm.model)
+        self._url_var.set(defaults.llm.base_url)
+        self._tokens_var.set(str(defaults.llm.max_tokens))
+        self._timeout_var.set(str(defaults.llm.timeout))
+        self._temp_slider.set(defaults.llm.temperature)
+        self._temp_label_var.set(f"Temperature: {defaults.llm.temperature:.2f}")
+        self._streaming_var.set(defaults.llm.streaming)
+        self._cache_var.set(defaults.llm.cache_enabled)
+        self._theme_var.set(defaults.ui.theme)
+        self._ghost_var.set(defaults.ui.ghost_text)
+        self._syntax_var.set(defaults.ui.syntax_highlighting)
+        self._confidence_var.set(defaults.ui.show_confidence)
+        self._safety_var.set(defaults.safety.enabled)
+        self._confirm_var.set(defaults.safety.confirm_destructive)
+        self._audit_var.set(defaults.safety.audit_log_enabled)
+        self._raw_var.set(defaults.raw_shell_mode)
+        self._hints_var.set(defaults.hints_enabled)
+        self._recording_var.set(defaults.session_recording)
+        self._log_var.set(defaults.log_level)
         if self._status_label:
             self._status_label.configure(text="✓ Reset to defaults (click Save to apply)",
                                          text_color=WIZ_COLORS["warning"])
 
     def _save(self):
-        # LLM
-        self._config.llm.provider = self._provider_var.get()
-        self._config.llm.model = self._model_var.get()
-        self._config.llm.base_url = self._url_var.get()
-        with contextlib.suppress(ValueError):
-            self._config.llm.max_tokens = int(self._tokens_var.get())
-        with contextlib.suppress(ValueError):
-            self._config.llm.timeout = int(self._timeout_var.get())
-        self._config.llm.temperature = round(self._temp_slider.get(), 2)
-        self._config.llm.streaming = self._streaming_var.get()
-        self._config.llm.cache_enabled = self._cache_var.get()
+        if self._provider_var.get() != 'native' or self._api_key_var.get().strip():
+            self._status_label.configure(text="Settings not saved: hosted providers and API keys are retired.")
+            return
+        try:
+            tokens = int(self._tokens_var.get())
+            timeout = int(self._timeout_var.get())
+            temperature = float(self._temp_slider.get())
+            if not 64 <= tokens <= 32768:
+                raise ValueError('Max tokens must be between 64 and 32768.')
+            if not 5 <= timeout <= 300:
+                raise ValueError('Timeout must be between 5 and 300 seconds.')
+            if not math.isfinite(temperature) or not 0 <= temperature <= 2:
+                raise ValueError('Temperature must be between 0 and 2.')
+        except (ValueError, TypeError) as exc:
+            if self._status_label:
+                self._status_label.configure(text=f'Settings not saved: {exc}',
+                                             text_color=WIZ_COLORS['warning'])
+            return
+
+        # Prepare values without changing the configuration used by the shell.
+        candidate = copy(self._config)
+        candidate.llm = copy(self._config.llm)
+        candidate.ui = copy(self._config.ui)
+        candidate.safety = copy(self._config.safety)
+        candidate._secrets = dict(self._config._secrets)
+        candidate.llm.provider = self._provider_var.get()
+        candidate.llm.allow_cloud_fallback = False
+        candidate.llm.model = self._model_var.get()
+        candidate.llm.base_url = ''
+        candidate.llm.max_tokens = tokens
+        candidate.llm.timeout = timeout
+        candidate.llm.temperature = round(temperature, 2)
+        candidate.llm.streaming = self._streaming_var.get()
+        candidate.llm.cache_enabled = self._cache_var.get()
 
         # API Key
         provider = self._provider_var.get()
         env_key = self._ENV_KEYS.get(provider)
         api_key = self._api_key_var.get().strip()
-        if env_key and api_key:
-            self._config.set_secret(env_key, api_key)
-
         # UI
-        self._config.ui.theme = self._theme_var.get()
-        self._config.ui.ghost_text = self._ghost_var.get()
-        self._config.ui.syntax_highlighting = self._syntax_var.get()
-        self._config.ui.show_confidence = self._confidence_var.get()
+        candidate.ui.theme = self._theme_var.get()
+        candidate.ui.ghost_text = self._ghost_var.get()
+        candidate.ui.syntax_highlighting = self._syntax_var.get()
+        candidate.ui.show_confidence = self._confidence_var.get()
 
         # Safety
-        self._config.safety.enabled = self._safety_var.get()
-        self._config.safety.confirm_destructive = self._confirm_var.get()
-        self._config.safety.audit_log_enabled = self._audit_var.get()
+        candidate.safety.enabled = self._safety_var.get()
+        candidate.safety.confirm_destructive = self._confirm_var.get()
+        candidate.safety.audit_log_enabled = self._audit_var.get()
 
         # General
-        self._config.raw_shell_mode = self._raw_var.get()
-        self._config.hints_enabled = self._hints_var.get()
-        self._config.session_recording = self._recording_var.get()
-        self._config.log_level = self._log_var.get()
+        candidate.raw_shell_mode = self._raw_var.get()
+        candidate.hints_enabled = self._hints_var.get()
+        candidate.session_recording = self._recording_var.get()
+        candidate.log_level = self._log_var.get()
 
-        self._config.save()
+        try:
+            if env_key and api_key:
+                candidate.set_secret(env_key, api_key)
+            candidate.save()
+        except Exception:
+            _log.exception('Settings could not be saved')
+            if self._status_label:
+                self._status_label.configure(text='Settings not saved. Check storage access and try again.',
+                                             text_color=WIZ_COLORS['warning'])
+            return
+
+        # Preserve section identities for services retaining these objects.
+        for section in ('llm', 'ui', 'safety'):
+            vars(getattr(self._config, section)).update(vars(getattr(candidate, section)))
+        for name in ('raw_shell_mode', 'hints_enabled', 'session_recording', 'log_level', '_secrets'):
+            setattr(self._config, name, getattr(candidate, name))
+
         if self._on_save:
             self._on_save(self._config)
         self.destroy()

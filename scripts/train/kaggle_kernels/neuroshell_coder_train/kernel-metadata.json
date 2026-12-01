@@ -1,0 +1,21 @@
+{
+  "id": "abneeshsingh/neuroshell-coder-05b-train",
+  "title": "neuroshell-coder-05b-train",
+  "code_file": "train_neuroshell_coder.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [
+    "gpu",
+    "nlp"
+  ],
+  "dataset_sources": [
+    "abneeshsingh/neuroshell-coder-english-v1"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": []
+}

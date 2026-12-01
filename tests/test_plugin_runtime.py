@@ -235,6 +235,61 @@ class TestInstall:
 # ─────────────────────────────────────────────────────────────
 
 class TestRun:
+    def test_output_is_bounded_during_execution(self, rt, tmp_path, monkeypatch):
+        import core.plugin_runtime as pr
+        monkeypatch.setattr(pr, 'MAX_OUTPUT_BYTES', 5)
+        wasm, mf = write_plugin(tmp_path)
+        rt.install(wasm, mf, approved=True)
+        result = rt.run('testplug')
+        assert not result.success and result.trap == 'output_limit'
+        assert result.stdout == 'hello'
+
+    @pytest.mark.parametrize('code', [0, 7])
+    def test_wasi_process_exit(self, rt, tmp_path, code):
+        wat = f'''(module
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (func (export "_start") (call $exit (i32.const {code}))))'''
+        wasm, mf = write_plugin(tmp_path, wat=wat)
+        rt.install(wasm, mf, approved=True)
+        result = rt.run('testplug')
+        assert result.success == (code == 0)
+        if code:
+            assert 'status 7' in result.error
+
+    def test_corrupt_manifest_returns_error(self, rt, tmp_path):
+        wasm, mf = write_plugin(tmp_path)
+        rt.install(wasm, mf, approved=True)
+        (rt.root / 'testplug' / 'plugin.json').write_text('{broken')
+        result = rt.run('testplug')
+        assert not result.success and 'manifest' in result.error
+
+    @pytest.mark.parametrize('grant', ['none', 'fs_read', 'fs_write'])
+    def test_filesystem_write_requires_explicit_grant(self, rt, tmp_path, monkeypatch, grant):
+        # fd 3 is the first preopen. Return its path_open errno via proc_exit.
+        wat = '''(module
+            (import "wasi_snapshot_preview1" "path_open"
+                (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "created.txt")
+            (func (export "_start")
+                (call $exit (call $open (i32.const 3) (i32.const 0)
+                    (i32.const 0) (i32.const 11) (i32.const 1)
+                    (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 100)))))'''
+        data_dir = tmp_path / 'data'
+        data_dir.mkdir()
+        permissions = {} if grant == 'none' else {grant: ['./data']}
+        wasm, mf = write_plugin(tmp_path, wat=wat, manifest=make_manifest(permissions=permissions))
+        rt.install(wasm, mf, approved=True)
+        other = tmp_path / 'elsewhere'
+        other.mkdir()
+        monkeypatch.chdir(other)
+        result = rt.run('testplug')
+        assert result.success == (grant == 'fs_write')
+        assert (data_dir / 'created.txt').exists() == (grant == 'fs_write')
+        assert not (other / 'created.txt').exists()
+
     def test_hello_writes_stdout(self, rt, tmp_path):
         wasm, mf = write_plugin(tmp_path)
         rt.install(wasm, mf, approved=True)

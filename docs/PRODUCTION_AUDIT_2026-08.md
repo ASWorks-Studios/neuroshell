@@ -1,3 +1,10 @@
+> **Historical/design reference — not current release certification.**
+> Consult [the current documentation index](README.md),
+> [product scope](PRODUCT_DIRECTION.md), and
+> [launch assessment](GLOBAL_LAUNCH_READINESS_2026_11_11.md) first. Earlier
+> capability, performance, installation and availability claims below may be
+> superseded. Do not use retired browser, cloud or agent setup instructions.
+
 # NeuroShell Production-Hardening Audit — August 2026
 
 **Scope:** Full codebase (~41k LOC Python, C++ launcher headers, CI/CD, packaging)

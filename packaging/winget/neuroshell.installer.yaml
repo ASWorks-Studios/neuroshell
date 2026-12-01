@@ -1,3 +1,5 @@
+# REVIEW-ONLY CANDIDATE: manual Python 3.12 install_runtime.py bootstrap required.
+# Portable manifest is not certification of package-manager installation.
 # winget manifest — installer (portable archive)
 # Submission: https://github.com/microsoft/winget-pkgs (manifests/e/pl-lang/NeuroShell/)
 #
@@ -14,7 +16,7 @@ NestedInstallerFiles:
     PortableCommandAlias: neuroshell
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/abneeshsingh21/neuroshell/releases/download/v5.18.0/NeuroShell-windows-x64.zip
+    InstallerUrl: https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.18.0/NeuroShell-windows-x86_64.zip
     InstallerSha256: REPLACE_AT_RELEASE
     UpgradeBehavior: uninstallPrevious
 ManifestType: installer

@@ -25,7 +25,7 @@ import provenance  # noqa: E402
 import sign_release  # noqa: E402
 import verify_provenance  # noqa: E402
 
-BUILDER = ("https://github.com/abneeshsingh21/neuroshell/.github/workflows/"
+BUILDER = ("https://github.com/ASWorks-Studios/neuroshell/.github/workflows/"
            "release.yml@refs/heads/main")
 OTHER_BUILDER = "https://example.com/legacy-builder@v0"
 COMMIT = "a" * 40
@@ -54,7 +54,7 @@ def signed(tmp_path, keypair, artifact):
     assert provenance.main([
         "generate", "--subject", f"{artifact.name}:{artifact}",
         "--builder-id", BUILDER, "--source-uri",
-        "git+https://github.com/abneeshsingh21/neuroshell",
+        "git+https://github.com/ASWorks-Studios/neuroshell",
         "--commit", COMMIT, "--invocation-id", "run-1",
         "--started-on", "2026-08-30T10:00:00Z",
         "--finished-on", "2026-08-30T10:05:00Z",

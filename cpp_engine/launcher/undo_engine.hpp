@@ -201,6 +201,11 @@ public:
             res.reason = "cannot create " + txnDir.string();
             return res;
         }
+        // Mark active snapshot creation so concurrent GarbageCollect() never deletes it.
+        {
+            std::ofstream writing(txnDir / ".writing", std::ios::binary);
+            writing << id << "\n";
+        }
 
         uint64_t copied = 0;    // physically copied bytes (reflinks don't count)
         uint64_t inodes = 0;
@@ -276,6 +281,7 @@ public:
             res.reason = "manifest rename failed";
             return res;
         }
+        ufs::remove(txnDir / ".writing", ec);
 
         res.status = SnapshotStatus::Saved;
         res.txn_id = id;
@@ -297,8 +303,20 @@ public:
         r.txn_id = t.id;
         r.command = t.command;
 
+        ufs::path dataRoot = (t.dir / "data").lexically_normal();
         for (const auto& e : t.entries) {
-            ufs::path snap = t.dir / "data" / e.snapshot_rel;
+            ufs::path relPath(e.snapshot_rel);
+            if (relPath.empty() || relPath.is_absolute()) {
+                r.error = "invalid snapshot entry path";
+                return r;
+            }
+            for (const auto& part : relPath) {
+                if (part == "..") {
+                    r.error = "path traversal blocked in snapshot manifest";
+                    return r;
+                }
+            }
+            ufs::path snap = (dataRoot / relPath).lexically_normal();
             ufs::path orig = e.original;
             std::error_code ec;
 
@@ -320,8 +338,9 @@ public:
                     bak = orig.parent_path() / (orig.filename().string() + ".undo_bak_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
                     ufs::rename(orig, bak, ec);
                     if (ec) {
-                        ec.clear();
-                        ufs::remove_all(orig, ec);
+                        // Never destroy existing user data when backup rename fails.
+                        r.error = "cannot safely back up existing directory before restore: " + orig.string();
+                        return r;
                     }
                 }
                 ufs::create_directories(orig, ec);
@@ -386,10 +405,22 @@ public:
                          (now - t.ts) > (double)gc_max_age_seconds;
             if (evict) ufs::remove_all(t.dir, ec);
         }
-        // Sweep incomplete/corrupt txn dirs (crashed mid-snapshot).
+        // Sweep incomplete/corrupt txn dirs (crashed mid-snapshot), while preserving
+        // active snapshots that carry a fresh .writing sentinel (< 10 minutes old).
+        auto nowFile = ufs::file_time_type::clock::now();
         for (const auto& d : ufs::directory_iterator(root_, ec)) {
             if (!d.is_directory()) continue;
-            if (!ufs::exists(d.path() / "manifest")) ufs::remove_all(d.path(), ec);
+            if (!ufs::exists(d.path() / "manifest")) {
+                ufs::path writingMarker = d.path() / ".writing";
+                if (ufs::exists(writingMarker, ec)) {
+                    std::error_code tec;
+                    auto mtime = ufs::last_write_time(writingMarker, tec);
+                    if (!tec && (nowFile - mtime) < std::chrono::minutes(10)) {
+                        continue; // Active snapshot in another terminal
+                    }
+                }
+                ufs::remove_all(d.path(), ec);
+            }
         }
     }
 

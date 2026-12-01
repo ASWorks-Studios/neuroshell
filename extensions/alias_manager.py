@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Command Alias Manager
 Persistent alias system for custom command shortcuts.
@@ -8,6 +8,7 @@ Supports alias/unalias/list with JSON persistence.
 
 import json
 import os
+import tempfile
 from dataclasses import dataclass
 
 from config import NEUROSHELL_DIR
@@ -161,8 +162,10 @@ class AliasManager:
     # ── Persistence ──
 
     def _save(self):
-        """Save aliases to disk."""
-        NEUROSHELL_DIR.mkdir(parents=True, exist_ok=True)
+        """Save aliases atomically to disk (no symlinks)."""
+        ALIASES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        if ALIASES_FILE.is_symlink():
+            return
         data = {}
         for name, entry in self._aliases.items():
             data[name] = {
@@ -170,10 +173,27 @@ class AliasManager:
                 "description": entry.description,
                 "usage_count": entry.usage_count,
             }
+        tmp_path = None
         try:
-            ALIASES_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            fd, tmp_path = tempfile.mkstemp(dir=str(ALIASES_FILE.parent), prefix=".aliases_", suffix=".tmp")
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, str(ALIASES_FILE))
+            tmp_path = None
         except Exception:
             pass
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def _load(self):
         """Load aliases from disk."""

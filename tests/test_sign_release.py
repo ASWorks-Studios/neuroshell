@@ -36,7 +36,7 @@ def artifact(tmp_path):
     return p
 
 
-GOOD_URL = ("https://github.com/abneeshsingh21/neuroshell/releases/"
+GOOD_URL = ("https://github.com/ASWorks-Studios/neuroshell/releases/"
             "download/v9.9.9/neuroshell")
 
 

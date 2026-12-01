@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell MCP Server Mode (Phase 6, v5.14).
 
@@ -22,7 +22,7 @@ Design notes:
     JSON-RPC 2.0, which this module implements directly (the repo already
     ships a JSON-RPC 2.0 dispatcher for the native host IPC).
   • Two-phase confirmation: DANGER-level commands are refused with a
-    structured hint; the client must re-call with confirm=true. BLOCKED
+    structured ticket; the client must re-call with confirm=true and that ticket. BLOCKED
     commands can never be confirmed — there is no override parameter.
   • Per-client policy scope via environment (set in the MCP client's
     server config): NEUROSHELL_MCP_ROLE=guest|contractor|developer|
@@ -38,8 +38,12 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
+
+from core.command_policy import ApprovalStore, CommandPlan, assess_execution
+from core.mcp_transport import MAX_FRAME_BYTES, InvalidFrame, decode_frame
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "neuroshell"
@@ -69,6 +73,18 @@ class _Engine:
         self._translator = None
         self._explainer = None
         self._policy = None
+
+    def close(self):
+        """Release only initialized resources, never warm models during teardown."""
+        for name, method in (("_executor", "cancel"), ("_history", "close"), ("_llm", "close")):
+            resource = getattr(self, name)
+            setattr(self, name, None)
+            if resource is not None:
+                try:
+                    getattr(resource, method)()
+                except Exception:
+                    print("MCP resource cleanup failed", file=sys.stderr)
+        self._translator = self._explainer = None
 
     @property
     def config(self):
@@ -151,6 +167,7 @@ class MCPAuditLog:
 
     def __init__(self, path: Path):
         self.path = path
+        self._lock = threading.Lock()
         self._prev_hash = self._load_tail_hash()
 
     def _load_tail_hash(self) -> str:
@@ -166,22 +183,77 @@ class MCPAuditLog:
             pass
         return ""
 
-    def record(self, event: dict) -> str:
-        entry = dict(event)
-        entry["ts"] = round(time.time(), 3)
-        entry["prev_hash"] = self._prev_hash
-        digest = hashlib.sha256(
-            (self._prev_hash + json.dumps(entry, sort_keys=True)).encode("utf-8")
-        ).hexdigest()
-        entry["entry_hash"] = digest
+    @staticmethod
+    def _lock_file(fh) -> None:
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, sort_keys=True) + "\n")
+            if sys.platform == "win32":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         except OSError:
-            pass  # audit failure must not break tool calls
-        self._prev_hash = digest
-        return digest
+            pass
+
+    @staticmethod
+    def _unlock_file(fh) -> None:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+    def record(self, event: dict) -> str:
+        try:
+            from intelligence.pii_scrubber import scrub_dict
+            entry = scrub_dict(dict(event))
+        except Exception:
+            entry = dict(event)
+        entry["ts"] = round(time.time(), 3)
+
+        with self._lock:
+            lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+            lock_fh = None
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    lock_fh = open(lock_path, "a+b")
+                    self._lock_file(lock_fh)
+                except OSError:
+                    lock_fh = None
+
+                # Refresh tail hash under cross-process lock so multi-process writers never fork the chain.
+                tail_hash = self._load_tail_hash()
+                if tail_hash:
+                    self._prev_hash = tail_hash
+
+                entry["prev_hash"] = self._prev_hash
+                digest = hashlib.sha256(
+                    (self._prev_hash + json.dumps(entry, sort_keys=True)).encode("utf-8")
+                ).hexdigest()
+                entry["entry_hash"] = digest
+
+                with open(self.path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry, sort_keys=True) + "\n")
+                    f.flush()
+                # Advance chain state ONLY after the record is durably written.
+                self._prev_hash = digest
+                return digest
+            except OSError:
+                return self._prev_hash
+            finally:
+                if lock_fh is not None:
+                    self._unlock_file(lock_fh)
+                    try:
+                        lock_fh.close()
+                    except OSError:
+                        pass
 
     def verify(self) -> tuple[bool, int]:
         """Return (chain_intact, entries_checked)."""
@@ -235,7 +307,11 @@ TOOL_DEFINITIONS: list[dict] = [
                 },
                 "confirm": {
                     "type": "boolean",
-                    "description": "Set true to approve a command previously refused as DANGER.",
+                    "description": "Set true with approval_ticket to approve the exact previewed command and cwd.",
+                },
+                "approval_ticket": {
+                    "type": "string",
+                    "description": "One-use ticket returned by the confirmation preview; expires after 120 seconds.",
                 },
             },
             "required": ["command"],
@@ -299,7 +375,8 @@ class MCPServer:
     def __init__(self, engine: _Engine | None = None,
                  audit_path: Path | None = None,
                  read_only: bool | None = None):
-        self.engine = engine or _Engine()
+        self._owns_engine = engine is None
+        self.engine = engine if engine is not None else _Engine()
         self.audit = MCPAuditLog(
             audit_path or Path.home() / ".neuroshell" / "mcp_audit.jsonl"
         )
@@ -307,39 +384,54 @@ class MCPServer:
             read_only = os.environ.get("NEUROSHELL_MCP_READONLY", "") not in ("", "0")
         self.read_only = read_only
         self._initialized = False
+        self.approvals = ApprovalStore()
 
     # ── transport ──────────────────────────────────────────
 
     def serve_stdio(self) -> None:
-        """Blocking loop: one JSON-RPC message per line on stdin/stdout.
-
-        stdout is the protocol channel. NeuroShell subsystems occasionally
-        print banners/warnings on import, which would corrupt MCP framing —
-        so we keep a private handle to the real stdout and point sys.stdout
-        at stderr for the lifetime of the server.
-        """
-        self._proto_out = sys.stdout
+        """Bound memory per frame; oversized input ends this transport session."""
+        original_stdout = sys.stdout
+        self._proto_out = original_stdout
         sys.stdout = sys.stderr
-        stdin = sys.stdin.buffer
+        self.approvals = ApprovalStore()
+        self._initialized = False
         try:
+            stdin = sys.stdin.buffer
             while True:
-                line = stdin.readline()
+                line = stdin.readline(MAX_FRAME_BYTES + 1)
                 if not line:
                     break
-                line = line.strip()
-                if not line:
+                if len(line) > MAX_FRAME_BYTES:
+                    self._send(self._rpc_error(-32600, "Request frame exceeds limit"))
+                    break  # Do not drain attacker-controlled input indefinitely.
+                if not line.endswith(b"\n"):
+                    self._send(self._rpc_error(-32700, "Incomplete request frame"))
+                    break
+                if not line.strip():
                     continue
                 try:
-                    msg = json.loads(line)
-                except ValueError:
-                    self._send({"jsonrpc": "2.0", "id": None,
-                                "error": {"code": -32700, "message": "Parse error"}})
+                    msg = decode_frame(line)
+                except InvalidFrame:
+                    self._send(self._rpc_error(-32700, "Invalid JSON request frame"))
                     continue
                 reply = self.handle_message(msg)
                 if reply is not None:
                     self._send(reply)
+        except (OSError, KeyboardInterrupt):
+            pass  # EOF, disconnect and Ctrl+C revoke this session's authority.
         finally:
-            sys.stdout = self._proto_out
+            self.approvals = ApprovalStore()
+            self._initialized = False
+            try:
+                if self._owns_engine:
+                    self.engine.close()
+            finally:
+                sys.stdout = original_stdout
+                self._proto_out = None
+
+    @staticmethod
+    def _rpc_error(code: int, message: str) -> dict:
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}}
 
     _proto_out = None
 
@@ -356,13 +448,20 @@ class MCPServer:
 
     # ── JSON-RPC dispatch ──────────────────────────────────
 
-    def handle_message(self, msg: dict) -> dict | None:
+    def handle_message(self, msg: object) -> dict | None:
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
             return {"jsonrpc": "2.0", "id": None,
                     "error": {"code": -32600, "message": "Invalid Request"}}
 
         method = msg.get("method")
         msg_id = msg.get("id")
+        if msg_id is not None and type(msg_id) not in (str, int):
+            return self._rpc_error(-32600, "Invalid request ID")
+        # Notifications never invoke tools or create approval tickets.
+        if "id" not in msg:
+            if method == "notifications/initialized":
+                self._initialized = True
+            return None
         raw_params = msg.get("params")
         if raw_params is not None and not isinstance(raw_params, dict):
             return {"jsonrpc": "2.0", "id": msg_id,
@@ -419,7 +518,7 @@ class MCPServer:
                 "NeuroShell executes commands through a 4-layer safety shield. "
                 "Use neuroshell_translate for natural language, "
                 "neuroshell_safety_check to pre-grade risk, and "
-                "neuroshell_execute to run. DANGER commands need confirm=true; "
+                "neuroshell_execute to run. DANGER commands need confirm=true and the preview's approval_ticket; "
                 "BLOCKED commands cannot be run at all."
             ),
         }
@@ -428,7 +527,7 @@ class MCPServer:
 
     def _on_tools_call(self, params: dict) -> dict:
         name = params.get("name", "")
-        args = params.get("arguments") or {}
+        args = params.get("arguments", {})
         if not isinstance(args, dict):
             return self._tool_error("Tool arguments must be an object.")
 
@@ -463,10 +562,23 @@ class MCPServer:
         if not isinstance(command, str) or not command.strip():
             return self._tool_error("'command' must be a non-empty string.")
         command = command.strip()
-        confirm = bool(args.get("confirm", False))
+        if type(args.get("confirm", False)) is not bool:
+            return self._tool_error("'confirm' must be a JSON boolean.")
+        confirm = args.get("confirm", False)
         cwd = args.get("cwd")
+        if cwd is not None:
+            if not isinstance(cwd, str) or not cwd or not os.path.isdir(cwd):
+                return self._tool_error("'cwd' must name an existing directory.")
+            from intelligence.mcp.policy_limits import PolicyLimits
+            if PolicyLimits._contains_protected_segment(Path(cwd).resolve()):
+                return self._tool_error("'cwd' targets a protected directory (.git/.env/.ssh/.aws).")
+            ws_env = os.environ.get("NEUROSHELL_MCP_WORKSPACE", "").strip()
+            if ws_env:
+                ok_cwd, cwd_reason = PolicyLimits(ws_env).validate_path(cwd, require_write_access=False)
+                if not ok_cwd:
+                    return self._tool_error(f"'cwd' rejected by MCP workspace policy: {cwd_reason}")
         timeout = args.get("timeout", DEFAULT_TIMEOUT_S)
-        if not isinstance(timeout, int) or timeout <= 0:
+        if type(timeout) is not int or timeout <= 0:
             timeout = DEFAULT_TIMEOUT_S
         timeout = min(timeout, MAX_TIMEOUT_S)
 
@@ -490,7 +602,7 @@ class MCPServer:
                 matched_rule=decision.matched_rule,
             )
 
-        # Layer B: 4-layer safety shield
+        # Layer B: 4-layer safety shield (evaluate once and reuse in assess_execution to prevent duplicate audit rows)
         safety = self.engine.safety.check(command)
         risk = safety.risk_level.value
         if safety.should_block:
@@ -507,6 +619,31 @@ class MCPServer:
         needs_confirm = (safety.needs_confirmation
                          or risk in ("DANGER",)
                          or decision.requires_confirmation)
+        plan = CommandPlan(command, os.path.abspath(cwd) if cwd else self.engine.executor.cwd,
+                           self.engine.config.default_shell, source='mcp')
+
+        class _CachedSafety:
+            @staticmethod
+            def check(_cmd: str):
+                return safety
+
+        class _CachedPolicy:
+            @staticmethod
+            def evaluate(_cmd: str):
+                return decision
+
+        execution = assess_execution(plan, _CachedSafety(), _CachedPolicy())
+        if not execution.allowed:
+            self.audit.record({'tool': 'execute', 'command': command, 'decision': 'refused_scope_or_safety',
+                               'reason': execution.reason})
+            return self._tool_error(execution.reason, risk_level=execution.risk_level)
+        needs_confirm = needs_confirm or execution.needs_confirmation
+        if confirm:
+            ticket = args.get('approval_ticket')
+            approved = self.approvals.consume(ticket, plan.cwd, plan.shell) if isinstance(ticket, str) else None
+            if approved != plan:
+                self.audit.record({'tool': 'execute', 'command': command, 'decision': 'refused_approval'})
+                return self._tool_error('Missing, expired, reused, or mismatched approval_ticket; request a new preview.')
         if needs_confirm and not confirm:
             self.audit.record({"tool": "execute", "command": command,
                                "decision": "confirmation_required", "risk": risk,
@@ -514,7 +651,9 @@ class MCPServer:
             return self._tool_error(
                 "Confirmation required before executing this command. "
                 "Review the risk details, then re-call neuroshell_execute "
-                "with the same command and confirm=true if the user approves.",
+                "with the same command, cwd, confirm=true and approval_ticket if the user approves.",
+                approval_ticket=self.approvals.issue(plan),
+                expires_in=self.approvals.ttl,
                 risk_level=risk,
                 reason=safety.reason,
                 affected_scope=safety.affected.summary,
@@ -524,18 +663,26 @@ class MCPServer:
         # Execute through the shared executor (injection guard, timeout,
         # background detection all live there).
         executor = self.engine.executor
+        if cwd is not None and (not isinstance(cwd, str) or not cwd):
+            return self._tool_error("'cwd' must be a non-empty directory path.")
         if isinstance(cwd, str) and cwd:
             if os.path.isdir(cwd):
+                from core.executor import ShellExecutor
+                executor = ShellExecutor(self.engine.config)
                 executor._cwd = os.path.abspath(cwd)
             else:
                 return self._tool_error(f"cwd does not exist: {cwd}")
 
-        result = executor.execute(command, timeout=timeout)
+        try:
+            result = executor.execute(command, timeout=timeout, allow_background=False, stdin_data="")
+        finally:
+            if executor is not self.engine.executor:
+                executor.shutdown()
 
-        # Layer C: DLP — scrub secrets before output leaves the machine.
+        # Layer C: DLP — bound output before regex scanning, then scrub secrets.
         from intelligence.pii_scrubber import scrub
-        stdout = scrub(result.stdout or "")[:MAX_OUTPUT_CHARS]
-        stderr = scrub(result.stderr or "")[:MAX_OUTPUT_CHARS]
+        stdout = scrub((result.stdout or "")[:MAX_OUTPUT_CHARS])[:MAX_OUTPUT_CHARS]
+        stderr = scrub((result.stderr or "")[:MAX_OUTPUT_CHARS])[:MAX_OUTPUT_CHARS]
 
         # History (best-effort) + audit
         try:
@@ -574,10 +721,16 @@ class MCPServer:
         if not isinstance(query, str) or not query.strip():
             return self._tool_error("'query' must be a non-empty string.")
         try:
-            translation = self.engine.translator.translate(query.strip())
+            translator = self.engine.translator
+            cwd = args.get("cwd")
+            if cwd is not None:
+                if not isinstance(cwd, str) or not os.path.isdir(cwd):
+                    return self._tool_error("'cwd' must name an existing directory.")
+                translator = translator.for_directory(os.path.abspath(cwd))
+            translation = translator.translate(query.strip())
         except Exception as exc:  # noqa: BLE001 — LLM/provider failures
             return self._tool_error(f"Translation failed: {exc}")
-        if not translation or not translation.command:
+        if not translation or not translation.command or translation.needs_disambiguation:
             return self._tool_error(
                 "Could not translate this request into a shell command.")
 

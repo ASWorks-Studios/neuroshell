@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from core.ipc_server import NamedPipeServer
+from llm.client import LLMResponse
 from core.shm_bridge import (
     FRAME_END,
     FRAME_ERROR,
@@ -79,9 +80,7 @@ class TestAiPipeStream:
         def fake_streaming(prompt, system_prompt="", callback=None, **kw):
             for tok in ["Hello", " ", "world"]:
                 callback(tok)
-            r = MagicMock()
-            r.text = "Hello world"
-            return r
+            return LLMResponse(text="Hello world", model="test", latency_ms=0)
 
         shell.llm.generate_streaming.side_effect = fake_streaming
 
@@ -153,7 +152,7 @@ class TestAiPipeStream:
         assert result["response"] == "blocking answer"
         shell.llm.generate_streaming.assert_not_called()
 
-    @pytest.mark.parametrize("bad_id", [0, -1, "abc", None, 2**32])
+    @pytest.mark.parametrize("bad_id", [0, -1, True, "abc", None, 2**32])
     def test_invalid_stream_id_rejected(self, fake_ring, bad_id):
         server, _ = _make_server(fake_ring)
         resp = server._handle_request({
@@ -189,7 +188,7 @@ class TestAiPipeStream:
         def fake_streaming(prompt, system_prompt="", callback=None, **kw):
             callback("a")
             callback("b")
-            return MagicMock(text="ab")
+            return LLMResponse(text="ab", model="test", latency_ms=0)
 
         shell.llm.generate_streaming.side_effect = fake_streaming
 

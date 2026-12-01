@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Universal Asset, File & Directory Deleter Subsystem for NeuroShell.
 Safely and dynamically deletes:
@@ -13,16 +13,15 @@ and blocks catastrophic root filesystem deletions with the 4-layer Safety Shield
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import glob
 import os
 import platform
 import shutil
 import sys
-import time
+import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
 
 # Ensure neuroshell root is on sys.path regardless of execution CWD
 _NEUROSHELL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,9 +31,7 @@ if _NEUROSHELL_ROOT not in sys.path:
 from ui.table_formatter import (
     C_BOLD,
     C_CYAN,
-    C_DIM,
     C_GREEN,
-    C_MAGENTA,
     C_RED,
     C_RESET,
     C_WHITE,
@@ -72,6 +69,15 @@ PROTECTED_PATHS = {
     "C:\\", "C:/", "C:\\Windows", "C:/Windows", "C:\\Windows\\System32",
     "C:\\Program Files", "C:\\Program Files (x86)", "C:\\Users",
     os.path.expanduser("~"),  # Never delete user home directly
+}
+
+
+# Critical OS subtrees where descendants are ALSO protected from deletion.
+PROTECTED_SUBTREES = {
+    "/root", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64",
+    "/proc", "/sbin", "/sys", "/usr", "/var",
+    "C:\\Windows", "C:/Windows",
+    "C:\\Program Files", "C:\\Program Files (x86)",
 }
 
 
@@ -116,16 +122,38 @@ class AssetDeleter:
         self.cwd = cwd or Path.cwd()
         self.trash_dir = Path.home() / ".neuroshell" / "trash"
 
-    def is_protected(self, target: Path) -> bool:
-        """Check if target resolves to a protected operating system path."""
+    def is_protected(self, target: str | Path) -> bool:
+        """Check if target resolves to a protected OS root, critical subtree, home dir, or cwd."""
         try:
-            resolved = target.resolve()
+            raw_str = str(target).strip()
+            if raw_str in {".", "..", "./", "../", ".\\", "..\\"}:
+                return True
+            resolved = Path(target).resolve()
             resolved_str = str(resolved).rstrip("\\/")
+            resolved_norm = resolved_str.lower() if _IS_WINDOWS else resolved_str
+
+            # Never delete the active working directory or an ancestor of it
+            try:
+                cwd_resolved = self.cwd.resolve()
+                if resolved == cwd_resolved or cwd_resolved.is_relative_to(resolved):
+                    return True
+            except Exception:
+                pass
 
             for prot in PROTECTED_PATHS:
                 try:
                     prot_resolved = Path(prot).resolve()
-                    if resolved == prot_resolved or resolved_str.lower() == str(prot_resolved).lower().rstrip("\\/"):
+                    prot_str = str(prot_resolved).rstrip("\\/")
+                    prot_norm = prot_str.lower() if _IS_WINDOWS else prot_str
+                    if resolved == prot_resolved or resolved_norm == prot_norm:
+                        return True
+                except Exception:
+                    continue
+
+            for subtree in PROTECTED_SUBTREES:
+                try:
+                    sub_resolved = Path(subtree).resolve()
+                    if resolved == sub_resolved or resolved.is_relative_to(sub_resolved):
                         return True
                 except Exception:
                     continue
@@ -158,13 +186,37 @@ class AssetDeleter:
         items: list[DeleteItem] = []
 
         if matched_exts:
-            # Collect matching files by extension
+            # Collect matching files (by extension, exact filename, or glob pattern)
+            # and matching cache directories (e.g., __pycache__, .pytest_cache).
+            import fnmatch
             scan_dir = self.cwd
             iterator = scan_dir.rglob("*") if recursive else scan_dir.glob("*")
+            dir_names = {entry.lower() for entry in matched_exts if not entry.startswith("*") and (entry in {"__pycache__", ".cache", ".pytest_cache", ".ruff_cache", ".mypy_cache"})}
             for p in iterator:
-                if p.is_file():
+                if p.is_symlink():
+                    continue
+                if p.is_dir():
+                    if p.name.lower() in dir_names:
+                        total_sz = 0
+                        try:
+                            for sub in p.rglob("*"):
+                                if sub.is_file() and not sub.is_symlink():
+                                    total_sz += sub.stat().st_size
+                        except Exception:
+                            pass
+                        items.append(DeleteItem(path=p, is_dir=True, size_bytes=total_sz))
+                elif p.is_file():
                     ext = p.suffix.lower()
-                    if ext in matched_exts:
+                    fname = p.name.lower()
+                    matched = (
+                        ext in matched_exts
+                        or fname in matched_exts
+                        or any(
+                            ("*" in pat or "?" in pat) and fnmatch.fnmatch(fname, pat.lower())
+                            for pat in matched_exts
+                        )
+                    )
+                    if matched:
                         try:
                             size = p.stat().st_size
                             items.append(DeleteItem(path=p, is_dir=False, size_bytes=size))
@@ -173,12 +225,13 @@ class AssetDeleter:
             return items
 
         # Check direct path (relative or absolute)
-        candidate = (self.cwd / raw).resolve() if not os.path.isabs(raw) else Path(raw).resolve()
-        if candidate.exists():
+        # Preserve the directory entry: deleting a symlink must not delete its target.
+        candidate = (self.cwd / raw).absolute()
+        if candidate.exists() or candidate.is_symlink():
             if self.is_protected(candidate):
                 items.append(DeleteItem(path=candidate, is_dir=candidate.is_dir(), size_bytes=0))
                 return items
-            if candidate.is_dir():
+            if candidate.is_dir() and not candidate.is_symlink():
                 total_sz = 0
                 try:
                     for root, _, files in os.walk(candidate):
@@ -204,7 +257,7 @@ class AssetDeleter:
         matched_paths = glob.glob(glob_pattern, recursive=recursive)
         for mp in matched_paths:
             p = Path(mp)
-            is_d = p.is_dir()
+            is_d = p.is_dir() and not p.is_symlink()
             if self.is_protected(p):
                 items.append(DeleteItem(path=p, is_dir=is_d, size_bytes=0))
                 continue
@@ -234,6 +287,8 @@ class AssetDeleter:
         By default moves to Trash/Recycle Bin with undo snapshot.
         If force=True, deletes permanently.
         """
+        if self.is_protected(self.cwd / target_spec.strip()):
+            return DeleteSummary(success=False, error_message="Deletion of protected operating system path was BLOCKED.")
         items = self.resolve_targets(target_spec, recursive=recursive)
 
         if not items:
@@ -268,13 +323,18 @@ class AssetDeleter:
                 mode="dry_run",
             )
 
+        from core.scope_client import require_scope
+        try:
+            require_scope('local_write', 'file deletion')
+        except PermissionError as exc:
+            return DeleteSummary(success=False, error_message=str(exc))
         mode = "permanent" if force else "trash"
         deleted_paths: list[str] = []
 
         if not force:
             # 1. Trash / Recycle Bin mode
             self.trash_dir.mkdir(parents=True, exist_ok=True)
-            batch_id = str(int(time.time() * 1000))
+            batch_id = uuid.uuid4().hex
             batch_trash_dir = self.trash_dir / batch_id
             batch_trash_dir.mkdir(parents=True, exist_ok=True)
 
@@ -282,19 +342,12 @@ class AssetDeleter:
                 try:
                     dest = batch_trash_dir / item.path.name
                     if dest.exists():
-                        dest = batch_trash_dir / f"{item.path.stem}_{int(time.time())}{item.path.suffix}"
+                        dest = batch_trash_dir / f"{item.path.stem}_{uuid.uuid4().hex}{item.path.suffix}"
                     shutil.move(str(item.path), str(dest))
                     deleted_paths.append(str(item.path))
                 except Exception as exc:
-                    # Fallback to os.remove if move fails across drives
-                    try:
-                        if item.is_dir:
-                            shutil.rmtree(item.path)
-                        else:
-                            item.path.unlink()
-                        deleted_paths.append(str(item.path))
-                    except Exception as inner_exc:
-                        print(f"  {C_RED}Failed to remove {item.path}: {inner_exc}{C_RESET}")
+                    # Trash failure must never escalate to permanent deletion.
+                    print(f"  {C_RED}Failed to move {item.path} to trash: {exc}{C_RESET}")
         else:
             # 2. Permanent hard delete
             for item in items:
@@ -307,14 +360,16 @@ class AssetDeleter:
                 except Exception as exc:
                     print(f"  {C_RED}Failed to remove {item.path}: {exc}{C_RESET}")
 
-        success = len(deleted_paths) > 0
+        completed = [item for item in items if str(item.path) in deleted_paths]
+        success = len(completed) == len(items)
         summary = DeleteSummary(
             success=success,
-            items_deleted=sum(1 for p in deleted_paths if not os.path.isdir(p)),
-            dirs_deleted=sum(1 for p in deleted_paths if os.path.isdir(p)),
-            total_bytes_recovered=total_bytes,
+            items_deleted=sum(not item.is_dir for item in completed),
+            dirs_deleted=sum(item.is_dir for item in completed),
+            total_bytes_recovered=sum(item.size_bytes for item in completed),
             mode=mode,
             deleted_paths=deleted_paths,
+            error_message="" if success else "Some targets could not be removed; inspect the reported failures.",
         )
 
         self._render_deletion_card(target_spec, summary)
@@ -324,7 +379,7 @@ class AssetDeleter:
         """Render executive rounded card summarizing deleted items."""
         total_items = len(summary.deleted_paths)
         recovered_str = format_bytes(summary.total_bytes_recovered)
-        mode_str = f"{C_GREEN}Trash / Recycle Bin (Recoverable via 'undo'){C_RESET}" if summary.mode == "trash" else f"{C_RED}Permanent (Hard Delete){C_RESET}"
+        mode_str = f"{C_GREEN}Trash / Recycle Bin (Recoverable from {self.trash_dir}){C_RESET}" if summary.mode == "trash" else f"{C_RED}Permanent (Hard Delete){C_RESET}"
 
         print(f"\n  {C_CYAN}╭── 🗑️ Universal Asset Deleter ─────────────────────────────────╮{C_RESET}")
         print(f"  {C_CYAN}│{C_RESET}  {C_BOLD}{C_WHITE}Target Specification:{C_RESET} {C_YELLOW}{target_spec}{C_RESET}")
@@ -332,7 +387,7 @@ class AssetDeleter:
         print(f"  {C_CYAN}│{C_RESET}  {C_BOLD}{C_WHITE}Space Recovered:{C_RESET}      {C_BOLD}{C_GREEN}{recovered_str}{C_RESET}")
         print(f"  {C_CYAN}│{C_RESET}  {C_BOLD}{C_WHITE}Deletion Mode:{C_RESET}        {mode_str}")
         if summary.mode == "trash":
-            print(f"  {C_CYAN}│{C_RESET}  {C_BOLD}{C_WHITE}Undo Command:{C_RESET}         {C_CYAN}❯ undo{C_RESET} (or /undo)")
+            print(f"  {C_CYAN}│{C_RESET}  {C_BOLD}{C_WHITE}Trash Location:{C_RESET}       {C_CYAN}{self.trash_dir}{C_RESET}")
         print(f"  {C_CYAN}╰───────────────────────────────────────────────────────────────╯{C_RESET}\n")
 
 
@@ -354,6 +409,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=args.dry_run,
         )
         if not summary.success:
+            if summary.error_message:
+                print(summary.error_message, file=sys.stderr)
             overall_success = False
     return 0 if overall_success else 1
 

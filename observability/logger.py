@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Structured Logger — Production Grade
 Performance tracing, structured errors, log sampling, console handler.
@@ -12,14 +12,38 @@ import logging
 import os
 import random
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from config import LOG_DIR
 
 _CORRELATION_VAR: contextvars.ContextVar[str | None] = contextvars.ContextVar("neuroshell_correlation_id", default=None)
+_HANDLER_LOCK = threading.Lock()
+_SHARED_FILE_HANDLERS: dict[str, "SafeRotatingFileHandler"] = {}
+
+
+def _get_shared_file_handler(log_path: Path) -> "SafeRotatingFileHandler":
+    """Share one RotatingFileHandler per resolved log file across components.
+
+    Prevents multiple file handles from deadlocking rotation (WinError 32) on Windows.
+    """
+    key = str(log_path.resolve())
+    with _HANDLER_LOCK:
+        handler = _SHARED_FILE_HANDLERS.get(key)
+        if handler is None:
+            handler = SafeRotatingFileHandler(
+                log_path,
+                maxBytes=10 * 1024 * 1024,
+                backupCount=5,
+                encoding="utf-8",
+            )
+            handler.setFormatter(JsonFormatter("shared"))
+            _SHARED_FILE_HANDLERS[key] = handler
+        return handler
 
 
 class SafeRotatingFileHandler(RotatingFileHandler):
@@ -60,14 +84,8 @@ class StructuredLogger:
         self._logger.propagate = False
 
         if not self._logger.handlers:
-            # File handler with safe rotation (10MB, keep 5)
-            fh = SafeRotatingFileHandler(
-                LOG_DIR / "neuroshell.log",
-                maxBytes=10 * 1024 * 1024,
-                backupCount=5,
-                encoding="utf-8",
-            )
-            fh.setFormatter(JsonFormatter(component))
+            # Shared file handler with safe rotation (10MB, keep 5)
+            fh = _get_shared_file_handler(LOG_DIR / "neuroshell.log")
             self._logger.addHandler(fh)
 
             # Console handler for debug mode
@@ -110,19 +128,11 @@ class StructuredLogger:
         self._log("CRITICAL", event, data)
 
     def exception(self, event: str, exc: Exception | None = None, **data):
-        """Log error with full structured exception context."""
+        """Log error with structured exception context (never capturing frame locals)."""
         if exc:
             data["exception_type"] = type(exc).__name__
             data["exception_msg"] = str(exc)
             data["traceback"] = traceback.format_exception(type(exc), exc, exc.__traceback__)
-            # Capture local variables from the innermost frame
-            tb = exc.__traceback__
-            if tb:
-                while tb.tb_next:
-                    tb = tb.tb_next
-                frame_locals = {k: repr(v)[:200] for k, v in tb.tb_frame.f_locals.items()
-                                if not k.startswith("_")}
-                data["frame_locals"] = frame_locals
         self._log("ERROR", event, data)
 
     def trace(self, func: Callable | None = None, *, name: str = ""):
@@ -176,17 +186,25 @@ class StructuredLogger:
     # ── Internal ──
 
     def _log(self, level: str, event: str, data: dict):
-        record = {
+        try:
+            from intelligence.pii_scrubber import scrub, scrub_dict
+            safe_event = scrub(event) if isinstance(event, str) else event
+            safe_data = scrub_dict(data) if data else data
+        except Exception:
+            safe_event = event
+            safe_data = data
+
+        record: dict[str, object] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "level": level,
             "component": self.component,
-            "event": event,
+            "event": safe_event,
         }
         cid = self.correlation_id
         if cid:
             record["cid"] = cid
-        if data:
-            record["data"] = data
+        if safe_data:
+            record["data"] = safe_data
 
         log_method = getattr(self._logger, level.lower(), self._logger.info)
         log_method(json.dumps(record, default=str))

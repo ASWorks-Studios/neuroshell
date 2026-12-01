@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "record_type": "vendor-license-resource-and-local-binary-observation-not-rights-attestation",
+  "observed_at_utc": "2026-11-10T20:18:29.591280+00:00",
+  "source_path_suffix": "Microsoft Visual Studio/2022/BuildTools/VC/Redist/MSVC/14.44.35112/vc_redist.x64.exe",
+  "source_directory_label": "14.44.35112",
+  "observed_binary_file_version": "14.44.35211.0",
+  "version_note": "Directory label is not the binary version; local source EXE and all ten app-local CRT DLLs report 14.44.35211.0.",
+  "source_executable": {
+    "filename": "vc_redist.x64.exe",
+    "file_version": "14.44.35211.0",
+    "product_version": "14.44.35211.0",
+    "size_bytes": 25635768,
+    "sha256": "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b",
+    "authenticode_status": "Valid",
+    "signer_thumbprint": "8F985BE8FD256085C90A95D3C74580511A1DB975",
+    "signer_subject": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+  },
+  "extraction": {
+    "tool": "WiX Toolset 6.0.2+b3f340393117094a75ea8ced77f2357e4aa095e7",
+    "operation": "burn extract",
+    "resource_path": "bootstrapper application/license.rtf (default en-US)",
+    "installer_executed": false,
+    "license_modified": false
+  },
+  "license": {
+    "repository_path": "licenses/visual-cpp-2015-2022-runtime-LICENSE.rtf",
+    "size_bytes": 9235,
+    "sha256": "8099dc3cf9502c335da829e5c755948a12e3e6de490eb492a99deb673d883d8b",
+    "heading": "MICROSOFT SOFTWARE LICENSE TERMS / MICROSOFT VISUAL C++ 2015 - 2022 RUNTIME"
+  },
+  "crt_source_path_suffix": "Microsoft Visual Studio/2022/BuildTools/VC/Redist/MSVC/14.44.35112/x64/Microsoft.VC143.CRT",
+  "crt_files": [
+    {
+      "filename": "concrt140.dll",
+      "file_version": "14.44.35211.0",
+      "product_version": "14.44.35211.0",
+      "size_bytes": 324208,
+      "sha256": "2405355f0a58067b258f8df33c327e3a3d716eaac5a3a5aebb757842d85bd376",
+      "authenticode_status": "Valid",
+      "signer_thumbprint": "81915C173D7FFCBF49EAA8CF7594696B29A035E1",
+      "signer_subject": "CN=Microsoft Windows Software Compatibility Publisher, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    },
+    {
+      "filename": "msvcp140_1.dll",
+      "file_version": "14.44.35211.0",
+      "product_version": "14.44.35211.0",
+      "size_bytes": 35952,
+      "sha256": "bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d",
+      "authenticode_status": "Valid",
+      "signer_thumbprint": "81915C173D7FFCBF49EAA8CF7594696B29A035E1",
+      "signer_subject": "CN=Microsoft Windows Software Compatibility Publisher, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    },
+    {
+      "filename": "msvcp140_2.dll",
+      "file_version": "14.44.35211.0",
+      "product_version": "14.44.35211.0",
+      "size_bytes": 280200,
+      "sha256": "3ea06f0ee098b4823cb79599df3780e7f23cce52c19aac31d2a0d47efe33a5e9",
+      "authenticode_status": "Valid",
+      "signer_thumbprint": "EC5F0D7EE2327688384B4FDF5D7633553A0D055F",
+      "signer_subject": "CN=Microsoft Windows Software Compatibility Publisher, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    },
+    {
+      "filename": "msvcp140_atomic_wait.dll",
+      "file_version": "14.44.35211.0",
+      "product_version": "14.44.35211.0",
+      "size_bytes": 50304,
+      "sha256": "640b2aefced484d0368eea5bdd06addd0658a3a70a49256e560d6923b404a479",
+      "authenticode_status": "Valid",
+      "signer_thumbprint": "EC5F0D7EE2327688384B4FDF5D7633553A0D055F",
+      "signer_subject": "CN=Microsoft Windows Software Compatibility Publisher, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    },
+    {
+      "filename": "msvcp140_codecvt_ids.dll",
+      "file_version": "14.44.35211.0",
+      "product_version": "14.44.35211.0",
+      "size_bytes": 31872,
+      "sha256": "f2069a52880ec885ee7f0511186100eb7fada0411a2b4948fafea7735b878a18",
+      "authenticode_status": "Valid",
+      "signer_thumbprint": "EC5F0D7EE2327688384B4FDF5D7633553A0D055F",
+      "signer_subject": "CN=Microsoft Windows Software Compatibility Publisher, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    },
+    {
+      "filename": "msvcp140.dll",
+      "file_version": "14.44.35211.0",
+      "product_version": "14.44.35211.0",
+      "size_bytes": 557728,
+      "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+      "authenticode_status": "Valid",
+      "signer_thumbprint": "667BBA1E1F478221AA65DE4F75187A751B03A453",
+      "signer_subject": "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    },
+    {
+      "filename": "vccorlib140.dll",
+      "file_version": "14.44.35211.0",
+      "product_version": "14.44.35211.0",
+      "size_bytes": 352384,
+      "sha256": "19839407c3fdbc824e5bce189bf68ddf8097f12ec28b757797ffa0415c144ddd",
+      "authenticode_status": "Valid",
+      "signer_thumbprint": "BA3C7053CDAD447B4C9E15ABAECB26F0291EFB92",
+      "signer_subject": "CN=Microsoft Windows Hardware Compatibility Publisher, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    },
+    {
+      "filename": "vcruntime140_1.dll",
+      "file_version": "14.44.35211.0",
+      "product_version": "14.44.35211.0",
+      "size_bytes": 49792,
+      "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f",
+      "authenticode_status": "Valid",
+      "signer_thumbprint": "667BBA1E1F478221AA65DE4F75187A751B03A453",
+      "signer_subject": "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    },
+    {
+      "filename": "vcruntime140_threads.dll",
+      "file_version": "14.44.35211.0",
+      "product_version": "14.44.35211.0",
+      "size_bytes": 38528,
+      "sha256": "219915cf20822f34d5e7c1fdd4e21ae7f3396881096c51036225fb8f84b47afa",
+      "authenticode_status": "Valid",
+      "signer_thumbprint": "EC5F0D7EE2327688384B4FDF5D7633553A0D055F",
+      "signer_subject": "CN=Microsoft Windows Software Compatibility Publisher, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    },
+    {
+      "filename": "vcruntime140.dll",
+      "file_version": "14.44.35211.0",
+      "product_version": "14.44.35211.0",
+      "size_bytes": 124544,
+      "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+      "authenticode_status": "Valid",
+      "signer_thumbprint": "667BBA1E1F478221AA65DE4F75187A751B03A453",
+      "signer_subject": "CN=Microsoft Windows, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
+    }
+  ],
+  "official_reference_links_from_installed_vs_metadata": {
+    "build_tools_agreement": "https://go.microsoft.com/fwlink/?LinkId=2179911",
+    "redistributable_list": "https://aka.ms/vs/17/redist.txt"
+  },
+  "limitations": [
+    "Authenticode status and version are local observations, not independent legal certification.",
+    "The copied RTF is a runtime end-user agreement, not a standalone developer redistribution grant.",
+    "Public distribution remains NO-GO pending verification of the applicable licensed Build Tools/Visual Studio redistribution agreement, official redistributable list and compliance with their conditions."
+  ]
+}

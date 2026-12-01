@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Startup Banner
 Styled ASCII art banner with system info, health summary, and tips.
@@ -76,36 +76,7 @@ def get_health_summary(config) -> str:
     """Get a quick health check summary."""
     lines = []
 
-    # Check LLM provider (provider-aware, not always Ollama)
-    provider = getattr(config.llm, 'provider', 'ollama')
-    model = getattr(config.llm, 'model', 'unknown')
-
-    if provider == "ollama":
-        try:
-            import ollama
-            models = ollama.list()
-            model_names = [m.get("name", "") for m in models.get("models", [])]
-            has_model = any(config.llm.model in n for n in model_names)
-            if has_model:
-                lines.append("  ✅ Ollama: ready")
-            else:
-                lines.append(f"  ⚠️  Ollama: running but '{config.llm.model}' not found")
-        except ImportError:
-            lines.append("  ❌ Ollama: package not installed")
-        except Exception:
-            lines.append("  ❌ Ollama: not running")
-    elif provider == "groq":
-        lines.append(f"  ✅ Groq Cloud: {model}")
-    elif provider == "openai":
-        lines.append(f"  ✅ OpenAI: {model}")
-    elif provider == "anthropic":
-        lines.append(f"  ✅ Anthropic: {model}")
-    elif provider == "gemini":
-        lines.append(f"  ✅ Google Gemini: {model}")
-    elif provider == "openrouter":
-        lines.append(f"  ✅ OpenRouter: {model}")
-    else:
-        lines.append(f"  🤖 LLM: {provider} / {model}")
+    lines.append(f"  Local action model: {config.llm.model} (see /status for readiness)")
 
     if getattr(config, 'raw_shell_mode', False):
         lines.append("  🔒 Raw Shell Mode (no LLM)")

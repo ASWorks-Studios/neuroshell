@@ -51,8 +51,8 @@ Example
 -------
   python3 scripts/provenance.py generate \\
       --subject NeuroShell-linux-x86_64.tar.gz:dist/NeuroShell-linux-x86_64.tar.gz \\
-      --builder-id https://github.com/abneeshsingh21/neuroshell/.github/workflows/release.yml@refs/heads/main \\
-      --source-uri git+https://github.com/abneeshsingh21/neuroshell \\
+      --builder-id https://github.com/ASWorks-Studios/neuroshell/.github/workflows/release.yml@refs/heads/main \\
+      --source-uri git+https://github.com/ASWorks-Studios/neuroshell \\
       --commit "$GITHUB_SHA" --out provenance.intoto.json
   python3 scripts/provenance.py sign --key /secure/keys/update_signing.key \\
       --statement provenance.intoto.json --out provenance.intoto.json.sig
@@ -77,7 +77,7 @@ except ImportError:  # pragma: no cover - direct `python3 scripts/provenance.py`
 
 STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
 PREDICATE_TYPE = "https://slsa.dev/provenance/v1"
-DEFAULT_BUILD_TYPE = "https://github.com/abneeshsingh21/neuroshell/buildtypes/cmake-native-v1"
+DEFAULT_BUILD_TYPE = "https://github.com/ASWorks-Studios/neuroshell/buildtypes/cmake-native-v1"
 DSSE_PAYLOAD_TYPE = "application/vnd.in-toto+json"
 
 
@@ -281,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--subject", action="append", required=True, metavar="NAME:PATH")
     g.add_argument("--builder-id", required=True)
     g.add_argument("--source-uri",
-                   default="git+https://github.com/abneeshsingh21/neuroshell")
+                   default="git+https://github.com/ASWorks-Studios/neuroshell")
     g.add_argument("--commit", default="")
     g.add_argument("--build-type", default=DEFAULT_BUILD_TYPE)
     g.add_argument("--param", action="append", default=[], metavar="KEY=VALUE",

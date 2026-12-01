@@ -1,10 +1,11 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Live Config Editor
 View and modify configuration from within the REPL.
 """
 
+import math
 from dataclasses import fields
 
 
@@ -43,8 +44,9 @@ class ConfigEditor:
         "session_recording": ("bool", "Enable session recording"),
     }
 
-    def __init__(self, config):
+    def __init__(self, config, runtime_settings=None):
         self.config = config
+        self.settings = runtime_settings
 
     def show(self, section: str = "") -> str:
         """Show current configuration."""
@@ -91,11 +93,15 @@ class ConfigEditor:
         # Convert value
         try:
             if type_name == "bool":
+                if value_str.lower() not in ('true', '1', 'yes', 'on', 'false', '0', 'no', 'off'):
+                    raise ValueError('Expected an explicit boolean')
                 converted = value_str.lower() in ("true", "1", "yes", "on")
             elif type_name == "int":
                 converted = int(value_str)
             elif type_name == "float":
                 converted = float(value_str)
+                if not math.isfinite(converted):
+                    raise ValueError("Expected a finite number")
             else:
                 converted = value_str
         except (ValueError, TypeError):
@@ -110,6 +116,12 @@ class ConfigEditor:
                 return False, f"Config section not found: {'.'.join(parts[:-1])}"
 
         old_value = getattr(obj, parts[-1], None)
+        if key.startswith('llm.') and self.settings is not None:
+            try:
+                self.settings.update({parts[-1]: converted})
+            except (ValueError, RuntimeError) as exc:
+                return False, str(exc)
+            return True, f'✅ {key}: {old_value} → {converted} (saved)'
         setattr(obj, parts[-1], converted)
 
         # Re-validate
@@ -123,20 +135,32 @@ class ConfigEditor:
         from config import Config
         default = Config()
 
+        if self.settings is not None:
+            self.settings.reset_llm()
+
         # Copy default values
         for f in fields(default):
             if f.name.startswith("_"):
                 continue
+            if self.settings is not None and f.name == 'llm':
+                continue
             setattr(self.config, f.name, getattr(default, f.name))
 
+        if self.settings is not None:
+            return "✅ Editable LLM defaults saved. Other defaults applied; use 'config save' to persist them."
         return "✅ Configuration reset to defaults (not saved to disk). Use 'config save' to persist."
 
-    def save(self) -> str:
+    def save(self, *, raise_errors=False) -> str:
         """Save current config to disk."""
         try:
-            self.config.save()
+            if self.settings is not None:
+                self.settings.save_config()
+            else:
+                self.config.save()
             return "💾 Configuration saved to disk."
         except Exception as e:
+            if raise_errors:
+                raise
             return f"❌ Failed to save: {e}"
 
     def list_editable(self) -> str:

@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell WASM Plugin Runtime (Phase 9, v5.17).
 
@@ -50,6 +50,7 @@ import re
 import shutil
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -106,6 +107,7 @@ class PluginManifest:
     fuel: int = DEFAULT_FUEL
     memory_bytes: int = DEFAULT_MEMORY_BYTES
     sha256: str = ""          # filled at install time
+    fs_base: str = ""         # manifest directory, bound at install time
 
     @classmethod
     def parse(cls, raw: dict) -> PluginManifest:
@@ -157,9 +159,9 @@ class PluginManifest:
             raise PluginError("limits must be an object")
         fuel = limits.get("fuel", DEFAULT_FUEL)
         memory = limits.get("memory_bytes", DEFAULT_MEMORY_BYTES)
-        if not isinstance(fuel, int) or fuel <= 0:
+        if type(fuel) is not int or fuel <= 0:
             raise PluginError("limits.fuel must be a positive integer")
-        if not isinstance(memory, int) or memory <= 0:
+        if type(memory) is not int or memory <= 0:
             raise PluginError("limits.memory_bytes must be a positive integer")
         # Host ceilings win — a manifest may ask for less, never more.
         fuel = min(fuel, MAX_FUEL)
@@ -176,6 +178,7 @@ class PluginManifest:
             fuel=fuel,
             memory_bytes=memory,
             sha256=str(raw.get("sha256", "")),
+            fs_base=str(raw.get("fs_base", "")),
         )
 
     def permission_summary(self) -> str:
@@ -207,6 +210,7 @@ class PluginManifest:
             },
             "limits": {"fuel": self.fuel, "memory_bytes": self.memory_bytes},
             "sha256": self.sha256,
+            "fs_base": self.fs_base,
         }
 
 
@@ -289,7 +293,7 @@ class PluginRuntime:
 
         wasm_bytes = wasm_path.read_bytes()
         if not (wasm_bytes[:4] == b"\x00asm" or
-                wasm_bytes[:8].lstrip().startswith(b"(module")):
+                wasm_bytes.lstrip().startswith((b"(module", b";;", b"(;"))):
             raise PluginError("file is neither a wasm binary nor a wat module")
 
         # Validate the module actually compiles before accepting it.
@@ -304,9 +308,27 @@ class PluginRuntime:
                 "installation requires explicit approval of this "
                 "permission surface:\n" + manifest.permission_summary())
 
+        # Relative grants belong to the supplied manifest, not a future shell cwd.
+        base_dir = manifest_path.resolve().parent
+        manifest.fs_base = str(base_dir)
+        for spec_path in manifest.fs_read + manifest.fs_write:
+            raw_grant = Path(spec_path).expanduser()
+            candidate = raw_grant if raw_grant.is_absolute() else (base_dir / raw_grant)
+            if candidate.is_symlink():
+                raise PluginError(f"granted path must not be a symbolic link: {spec_path}")
+            if not raw_grant.is_absolute():
+                resolved_grant = candidate.resolve()
+                if not resolved_grant.is_relative_to(base_dir):
+                    raise PluginError(f"relative filesystem grant escapes manifest directory: {spec_path}")
+
         manifest.sha256 = hashlib.sha256(wasm_bytes).hexdigest()
 
         dest = self.root / manifest.name
+        if dest.is_symlink() or dest.resolve().parent != self.root.resolve():
+            raise PluginError('plugin directory must remain inside the plugin store')
+        for filename in ('plugin.wasm', 'plugin.json', '.plugin.wasm.tmp', '.plugin.json.tmp'):
+            if (dest / filename).is_symlink():
+                raise PluginError('plugin store files must not be symbolic links')
         dest.mkdir(parents=True, exist_ok=True)
         # tmp-write + rename: a crashed install never leaves a runnable
         # half-plugin behind (run() requires both files + matching hash).
@@ -354,7 +376,10 @@ class PluginRuntime:
         mf = self.root / name / "plugin.json"
         if not mf.is_file():
             raise PluginError(f"plugin '{name}' is not installed")
-        return PluginManifest.parse(json.loads(mf.read_text(encoding="utf-8")))
+        try:
+            return PluginManifest.parse(json.loads(mf.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            raise PluginError(f"cannot read plugin manifest: {exc}") from exc
 
     # ── run ────────────────────────────────────────────────
 
@@ -375,8 +400,15 @@ class PluginRuntime:
             return result
 
         wasm_file = self.root / name / "plugin.wasm"
+        manifest_file = self.root / name / "plugin.json"
+        if wasm_file.is_symlink() or manifest_file.is_symlink():
+            result.error = f"plugin '{name}' files must not be symbolic links"
+            return result
         if not wasm_file.is_file():
             result.error = f"plugin '{name}' has no module file"
+            return result
+        if wasm_file.stat().st_size > MAX_WASM_SIZE:
+            result.error = "wasm module exceeds 64 MiB limit"
             return result
 
         wasm_bytes = wasm_file.read_bytes()
@@ -390,97 +422,122 @@ class PluginRuntime:
                           "expected": manifest.sha256, "actual": actual})
             return result
 
-        from wasmtime import Config, Engine, Linker, Module, Store, WasiConfig
+        from wasmtime import Config, Engine, ExitTrap, Linker, Module, Store, WasiConfig
 
-        cfg = Config()
-        cfg.consume_fuel = True
-        engine = Engine(cfg)
+        stdout = bytearray()
+        stderr = bytearray()
+        output_exceeded = False
+
+        def capture(target):
+            def write(data):
+                nonlocal output_exceeded
+                remaining = max(0, MAX_OUTPUT_BYTES - len(target))
+                target.extend(data[:remaining])
+                if len(data) > remaining:
+                    output_exceeded = True
+                # Discard excess while keeping capture bounded. Fuel still limits
+                # modules which ignore output errors and continue writing.
+                return len(data)
+            return write
+
+        store = None
         try:
-            module = Module(engine, wasm_bytes)
-        except Exception as exc:
-            result.error = f"module failed to compile: {exc}"
-            return result
+            with ExitStack() as resources:
+                cfg = resources.enter_context(Config())
+                cfg.consume_fuel = True
+                engine = resources.enter_context(Engine(cfg))
+                module = resources.enter_context(Module(engine, wasm_bytes))
+                store = resources.enter_context(Store(engine))
+                store.set_fuel(manifest.fuel)
+                store.set_limits(
+                    memory_size=manifest.memory_bytes,
+                    table_elements=10_000,
+                    instances=8,
+                    tables=8,
+                    memories=2,
+                )
 
-        store = Store(engine)
-        store.set_fuel(manifest.fuel)
-        store.set_limits(memory_size=manifest.memory_bytes)
+                # Store closes before the temporary directory (Windows keeps
+                # the WASI stdin file open until the store releases it).
+                tmpdir = tempfile.TemporaryDirectory(prefix="nsplugin_")
+                try:
+                    wasi = resources.enter_context(WasiConfig())
+                    wasi.argv = [name] + [str(arg) for arg in (argv or [])]
+                    wasi.env = [(key, os.environ[key]) for key in manifest.env if key in os.environ]
+                    stdin_path = Path(tmpdir.name) / "stdin"
+                    stdin_path.write_text(stdin_data or "", encoding="utf-8")
+                    wasi.stdin_file = str(stdin_path)
+                    wasi.stdout_custom = capture(stdout)
+                    wasi.stderr_custom = capture(stderr)
 
-        # WASI capability wiring — nothing is inherited by default.
-        wasi = WasiConfig()
-        wasi.argv = [name] + [str(a) for a in (argv or [])]
+                    for spec_path, mutable in (
+                            [(p, False) for p in manifest.fs_read] +
+                            [(p, True) for p in manifest.fs_write]):
+                        raw_grant = Path(spec_path).expanduser()
+                        if not raw_grant.is_absolute():
+                            if not manifest.fs_base:
+                                raise PluginError('relative filesystem grants need reinstall to bind their base directory')
+                            base_resolved = Path(manifest.fs_base).resolve()
+                            candidate = base_resolved / raw_grant
+                            if candidate.is_symlink():
+                                raise PluginError(f"granted path must not be a symbolic link: {spec_path}")
+                            host = candidate.resolve()
+                            if not host.is_relative_to(base_resolved):
+                                raise PluginError(f"relative filesystem grant escapes bound directory: {spec_path}")
+                        else:
+                            if raw_grant.is_symlink():
+                                raise PluginError(f"granted path must not be a symbolic link: {spec_path}")
+                            host = raw_grant.resolve()
+                        if not host.is_dir():
+                            raise PluginError(f"granted path does not exist or is not a directory: {spec_path}")
+                        wasi.preopen_dir(str(host), spec_path, fs_mutable=mutable)
 
-        allowed_env = [(k, os.environ.get(k, "")) for k in manifest.env
-                       if k in os.environ]
-        if allowed_env:
-            wasi.env = allowed_env
-
-        tmpdir = tempfile.mkdtemp(prefix="nsplugin_")
-        stdout_path = Path(tmpdir) / "stdout"
-        stderr_path = Path(tmpdir) / "stderr"
-        stdin_path = Path(tmpdir) / "stdin"
-        stdin_path.write_text(stdin_data or "", encoding="utf-8")
-        wasi.stdout_file = str(stdout_path)
-        wasi.stderr_file = str(stderr_path)
-        wasi.stdin_file = str(stdin_path)
-
-        # Preopens: the ONLY filesystem a plugin can see. Guest paths
-        # mirror the manifest strings; host paths are resolved and must
-        # exist — a missing grant is an error, not a silent hole.
-        try:
-            for spec_path, mutable in (
-                    [(p, False) for p in manifest.fs_read] +
-                    [(p, True) for p in manifest.fs_write]):
-                host = Path(spec_path).expanduser().resolve()
-                if not host.is_dir():
-                    raise PluginError(
-                        f"granted path does not exist or is not a directory: "
-                        f"{spec_path}")
-                wasi.preopen_dir(str(host), spec_path, fs_mutable=mutable)
-        except PluginError as exc:
-            result.error = str(exc)
-            shutil.rmtree(tmpdir, ignore_errors=True)
-            return result
-
-        store.set_wasi(wasi)
-        linker = Linker(engine)
-        linker.define_wasi()
-
-        try:
-            instance = linker.instantiate(store, module)
-            exports = instance.exports(store)
-            entry = exports.get(manifest.entry)
-            if entry is None:
-                result.error = (f"module does not export "
-                                f"'{manifest.entry}'")
-                return result
-            entry(store)
-            result.success = True
+                    store.set_wasi(wasi)
+                    linker = resources.enter_context(Linker(engine))
+                    linker.define_wasi()
+                    instance = linker.instantiate(store, module)
+                    entry = instance.exports(store).get(manifest.entry)
+                    if entry is None:
+                        raise PluginError(f"module does not export '{manifest.entry}'")
+                    try:
+                        entry(store)
+                        result.success = True
+                    except ExitTrap as exc:
+                        if exc.code != 0:
+                            raise PluginError(f"plugin exited with status {exc.code}") from exc
+                        result.success = True
+                finally:
+                    try:
+                        result.fuel_used = max(0, manifest.fuel - store.get_fuel())
+                    finally:
+                        # Closing the stack also closes the consumed WASI config.
+                        resources.close()
+                        tmpdir.cleanup()
         except Exception as exc:
             msg = str(exc)
             if "fuel" in msg.lower():
                 result.trap = "fuel_exhausted"
-                result.error = (
-                    f"plugin exceeded its CPU budget "
-                    f"({manifest.fuel:,} fuel) and was stopped")
+                result.fuel_used = manifest.fuel
+                result.error = f"plugin exceeded its CPU budget ({manifest.fuel:,} fuel) and was stopped"
+            elif isinstance(exc, PluginError):
+                result.error = msg
             else:
                 result.trap = "trap"
                 result.error = f"plugin trapped: {msg.splitlines()[0][:200]}"
-        finally:
-            try:
-                remaining = store.get_fuel()
-                result.fuel_used = max(0, manifest.fuel - remaining)
-            except Exception:
-                result.fuel_used = manifest.fuel if result.trap == "fuel_exhausted" else 0
-            result.duration_ms = (time.time() - start) * 1000.0
-            try:
-                result.stdout = stdout_path.read_text(
-                    encoding="utf-8", errors="replace")[:MAX_OUTPUT_BYTES]
-                result.stderr = stderr_path.read_text(
-                    encoding="utf-8", errors="replace")[:MAX_OUTPUT_BYTES]
-            except OSError:
-                pass
-            shutil.rmtree(tmpdir, ignore_errors=True)
-
+        if output_exceeded:
+            result.success = False
+            result.trap = "output_limit"
+            result.error = f"plugin exceeded its output limit ({MAX_OUTPUT_BYTES:,} bytes per stream)"
+        result.duration_ms = (time.time() - start) * 1000.0
+        raw_out = stdout.decode("utf-8", errors="replace")
+        raw_err = stderr.decode("utf-8", errors="replace")
+        try:
+            from intelligence.pii_scrubber import scrub
+            result.stdout = scrub(raw_out)
+            result.stderr = scrub(raw_err)
+        except Exception:
+            result.stdout = raw_out
+            result.stderr = raw_err
         self._record({"event": "plugin_run", "name": name,
                       "success": result.success, "trap": result.trap,
                       "fuel_used": result.fuel_used,

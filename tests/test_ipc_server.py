@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Unit tests for NeuroShell Named Pipe IPC Server and JSON-RPC Protocol.
 """
@@ -12,6 +12,8 @@ from core.ipc_server import NamedPipeServer
 
 
 class DummyAssessment:
+    reason = "Safe test command"
+    needs_confirmation = False
     class DummyLevel:
         value = "SAFE"
     level = DummyLevel()
@@ -99,23 +101,27 @@ def test_ipc_server_diagnose_error():
     assert "auto_fix" in resp["result"]
 
 
-def test_ipc_server_agent_plan():
+def test_ipc_server_agent_plan(tmp_path):
     mock_shell = MagicMock()
     mock_shell.translator.translate.return_value = DummyTranslation()
+    mock_shell.agent.plan.return_value = None
+    mock_shell.safety.check.return_value = DummyAssessment()
     server = NamedPipeServer(mock_shell)
     req = {
         "jsonrpc": "2.0",
         "method": "agent_plan",
         "params": {
             "task": "Create a docker container",
-            "cwd": "C:\\test"
+            "cwd": str(tmp_path)
         },
         "id": 103
     }
     resp = server._handle_request(req)
     assert resp["jsonrpc"] == "2.0"
     assert "steps" in resp["result"]
-    assert len(resp["result"]["steps"]) > 0
+    assert resp["result"]["steps"] == []
+    assert "retired" in resp["result"]["error"]
+    mock_shell.agent.plan.assert_not_called()
 
 
 def test_ipc_server_ai_pipe():
@@ -139,11 +145,22 @@ def test_ipc_server_ai_pipe():
     assert resp["result"]["directive"] == "@ai"
 
 
-def test_ipc_server_real_native_ai_docker_prune():
-    """Verifies real NamedPipeServer dispatches to live NativeEngine with EmbeddingGemma 2."""
-    from main import NeuroShell
-
-    app = NeuroShell()
+def test_ipc_server_native_docker_prune_contract(tmp_path):
+    """Deterministic IPC/translator contract; real ONNX inference has its own benchmark."""
+    from types import SimpleNamespace
+    from config import Config
+    from core.context import ContextManager
+    from intelligence.native_engine import NativeEngine
+    from intelligence.safety import SafetyChecker
+    from intelligence.translator import Translator
+    config = Config()
+    llm = MagicMock()
+    llm.generate_json.return_value = None
+    history = MagicMock()
+    history.search_commands.return_value = []
+    translator = Translator(llm, ContextManager(config), history)
+    translator._native_engine = NativeEngine(tmp_path)
+    app = SimpleNamespace(config=config, translator=translator, safety=SafetyChecker(config))
     server = NamedPipeServer(app)
     req = {
         "jsonrpc": "2.0",
@@ -161,6 +178,7 @@ def test_ipc_server_real_native_ai_docker_prune():
     assert "docker container prune -f" in res["command"]
     assert "docker image prune -a -f" in res["command"]
     assert res["confidence"] >= 0.90
-    assert res["risk_level"] in ("HIGH", "DANGEROUS", "CRITICAL", "DESTRUCTIVE")
+    assert res["risk_level"] == "DANGER"
+    assert res["needs_confirmation"] is True
 
 

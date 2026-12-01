@@ -62,9 +62,9 @@ public:
     // Repository release endpoints (raw manifest + detached signature are
     // uploaded as release assets by scripts/sign_release.py workflow).
     static constexpr const char* kManifestUrl =
-        "https://github.com/abneeshsingh21/neuroshell/releases/latest/download/manifest.json";
+        "https://github.com/ASWorks-Studios/neuroshell/releases/latest/download/manifest.json";
     static constexpr const char* kManifestSigUrl =
-        "https://github.com/abneeshsingh21/neuroshell/releases/latest/download/manifest.json.sig";
+        "https://github.com/ASWorks-Studios/neuroshell/releases/latest/download/manifest.json.sig";
 
     // Resolve the absolute path of the running executable (no argv[0] guessing).
     static fs::path GetExecutablePath() {
@@ -174,18 +174,22 @@ public:
         return out;
     }
 
-    // ── network helpers (no shell; bounded output) ──
+    // ── network helpers (no shell; bounded output, HTTPS-only + TLS 1.2+) ──
     static bool FetchSmall(const std::string& url, size_t max_bytes, std::string& out) {
 #if defined(_WIN32)
         auto res = safe_exec::RunCapture(
             {"powershell", "-NoProfile", "-NonInteractive", "-Command",
              "$ProgressPreference='SilentlyContinue';"
-             "(Invoke-WebRequest -Uri ([uri]'" + EscapePs(url) + "') -UseBasicParsing -TimeoutSec 20).Content"},
+             "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+             "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;"
+             "$r=Invoke-WebRequest -Uri ([uri]'" + EscapePs(url) + "') -UseBasicParsing -TimeoutSec 20;"
+             "if($r.BaseResponse.ResponseUri.Scheme -ne 'https'){exit 2};"
+             "[Console]::Out.Write($r.Content)"},
             "", false, max_bytes + 1);
 #else
         auto res = safe_exec::RunCapture(
-            {"curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "--max-time", "30",
-             "--max-filesize", std::to_string(max_bytes), url},
+            {"curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+             "--max-time", "30", "--max-filesize", std::to_string(max_bytes), url},
             "", false, max_bytes + 1);
 #endif
         if (!res.spawned || res.exit_code != 0) return false;
@@ -195,19 +199,28 @@ public:
     }
 
     static bool FetchToFile(const std::string& url, const fs::path& dest, int64_t expected_size) {
+        if (expected_size <= 0) return false;
 #if defined(_WIN32)
         auto res = safe_exec::RunCapture(
             {"powershell", "-NoProfile", "-NonInteractive", "-Command",
              "$ProgressPreference='SilentlyContinue';"
-             "Invoke-WebRequest -Uri ([uri]'" + EscapePs(url) + "') -UseBasicParsing -TimeoutSec 300 "
-             "-OutFile '" + EscapePs(dest.string()) + "'"});
-        return res.spawned && res.exit_code == 0;
+             "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;"
+             "$r=Invoke-WebRequest -Uri ([uri]'" + EscapePs(url) + "') -UseBasicParsing -TimeoutSec 300 "
+             "-OutFile '" + EscapePs(dest.string()) + "' -PassThru;"
+             "if($r.BaseResponse.ResponseUri.Scheme -ne 'https'){exit 2}"});
+        if (!res.spawned || res.exit_code != 0) return false;
+        std::error_code ec;
+        auto actual = fs::file_size(dest, ec);
+        return !ec && static_cast<int64_t>(actual) == expected_size;
 #else
         auto res = safe_exec::RunCapture(
-            {"curl", "-fSL", "--proto", "=https", "--tlsv1.2", "--max-time", "600",
-             "--max-filesize", std::to_string(expected_size),
+            {"curl", "-fSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+             "--max-time", "600", "--max-filesize", std::to_string(expected_size),
              "-o", dest.string(), url});
-        return res.spawned && res.exit_code == 0;
+        if (!res.spawned || res.exit_code != 0) return false;
+        std::error_code ec;
+        auto actual = fs::file_size(dest, ec);
+        return !ec && static_cast<int64_t>(actual) == expected_size;
 #endif
     }
 

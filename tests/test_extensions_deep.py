@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Deep test suite covering all NeuroShell extension modules:
 - Enterprise audit trail, workflows, and vulnerability scanner
@@ -39,24 +39,13 @@ from operations.data_governance import DataGovernanceManager
 
 # ── Enterprise Tests ──────────────────────────────────────────
 
-def test_enterprise_workflow_parser_time():
-    wp = WorkflowEngine()
-    # 12-hour AM/PM formats
-    h, m = wp._parse_time("2pm")
-    assert h == 14 and m == 0
-
-    h, m = wp._parse_time("11:30pm")
-    assert h == 23 and m == 30
-
-    h, m = wp._parse_time("12am")
-    assert h == 0 and m == 0
-
-    h, m = wp._parse_time("9:15am")
-    assert h == 9 and m == 15
-
-    # 24-hour format
-    h, m = wp._parse_time("18:45")
-    assert h == 18 and m == 45
+def test_enterprise_scheduler_is_retired_without_time_or_command_generation():
+    from core.retired_scheduler import RetiredSchedulerError
+    with pytest.raises(RetiredSchedulerError, match='retired'):
+        WorkflowEngine()
+    legacy = object.__new__(WorkflowEngine)
+    with pytest.raises(RetiredSchedulerError, match='retired'):
+        legacy._parse_time("25:99")
 
 
 def test_enterprise_audit_trail_rbac(tmp_path):
@@ -166,7 +155,8 @@ def test_machine_sync_path_traversal_protection(tmp_path):
     sync_file = tmp_path / "sync.json"
     sync_file.write_text(json.dumps(malicious_data), encoding="utf-8")
 
-    result = ms.import_config(sync_file)
+    review = ms.preview_import(sync_file)
+    result = ms.import_config(sync_file, review['token'])
     assert "../../etc/passwd" not in result["imported"]
     assert "unauthorized_file.txt" not in result["imported"]
     assert "aliases.json" in result["imported"]

@@ -95,7 +95,7 @@ class TestCoverage:
     def test_extras_selection_scopes_correctly(self, tmp_path):
         doc = _build(tmp_path, extras=["llm"])
         names = {c["name"] for c in doc["components"]}
-        assert "ollama" in names          # llm extra
+        assert not {"ollama", "groq"} & names  # hosted/generative backends retired
         assert "pytest" not in names      # dev extra not requested
         assert "rich" in names            # base deps always included
 

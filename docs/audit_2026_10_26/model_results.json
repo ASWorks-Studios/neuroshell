@@ -1,0 +1,2023 @@
+{
+  "platform": "Windows-11-10.0.26300-SP0",
+  "python": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+  "onnxruntime": "1.31.0",
+  "initialization_seconds": 3.108920099999523,
+  "status": {
+    "is_initialized": true,
+    "onnx_available": true,
+    "onnx_model_path": "C:\\Users\\lenovo\\Desktop\\LLM model train\\neuroshell\\models\\native_ai\\model_int8.onnx",
+    "canonical_actions_count": 80,
+    "cached_vectors_count": 80,
+    "tokenizer_available": true,
+    "models_dir": "C:\\Users\\lenovo\\Desktop\\LLM model train\\neuroshell\\models\\native_ai",
+    "os_name": "Windows"
+  },
+  "execution": "translation only; no generated command executed",
+  "sha256": {
+    "model_int8.onnx": "72977851fe7b4c0a880a8c4ff966bc364ea33a2c0a284a74ed940db17eb99fca",
+    "tokenizer.json": "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
+    "action_vectors.db": "9e60e97290853b8a1b7feea8914a3c655bea7a60cbad8a255412fdfbb26b33b3"
+  },
+  "db_integrity": "ok",
+  "vector_stats": {
+    "shape": [
+      80,
+      256
+    ],
+    "finite": true,
+    "min_norm": 0.9999999403953552,
+    "max_norm": 1.0000001192092896,
+    "negative_fraction": 0.502392578125
+  },
+  "canonical": [
+    {
+      "query": "clean up all stopped docker containers and unused images",
+      "expected": "docker_cleanup_stopped_and_unused_images",
+      "vector_top1": "docker_cleanup_stopped_and_unused_images",
+      "self_cosine": 0.9862939119338989,
+      "top1_cosine": 0.9862939119338989,
+      "rank": 1,
+      "embedding_ms": 55.29789999127388,
+      "translation": {
+        "action_id": "docker_cleanup_stopped_and_unused_images",
+        "category": "DOCKER",
+        "canonical_nl": "clean up all stopped docker containers and unused images",
+        "command": "docker container prune -f; docker image prune -a -f",
+        "confidence": 0.98,
+        "is_destructive": true,
+        "explanation": "Prunes all stopped/exited containers and removes all unused Docker images.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "remove all stopped docker containers",
+      "expected": "docker_prune_containers_only",
+      "vector_top1": "docker_prune_containers_only",
+      "self_cosine": 0.9924684762954712,
+      "top1_cosine": 0.9924684762954712,
+      "rank": 1,
+      "embedding_ms": 21.820299996761605,
+      "translation": {
+        "action_id": "docker_prune_containers_only",
+        "category": "DOCKER",
+        "canonical_nl": "remove all stopped docker containers",
+        "command": "docker container prune -f",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Prunes only stopped and exited docker containers.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "remove all unused and dangling docker images",
+      "expected": "docker_prune_images_only",
+      "vector_top1": "docker_prune_images_only",
+      "self_cosine": 0.991291880607605,
+      "top1_cosine": 0.991291880607605,
+      "rank": 1,
+      "embedding_ms": 24.765900016063824,
+      "translation": {
+        "action_id": "docker_prune_images_only",
+        "category": "DOCKER",
+        "canonical_nl": "remove all unused and dangling docker images",
+        "command": "docker image prune -a -f",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Removes all docker images not referenced by any container.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "deep clean all unused docker containers images networks and volumes",
+      "expected": "docker_prune_system_all",
+      "vector_top1": "docker_prune_system_all",
+      "self_cosine": 0.9896728992462158,
+      "top1_cosine": 0.9896728992462158,
+      "rank": 1,
+      "embedding_ms": 29.37850001035258,
+      "translation": {
+        "action_id": "docker_cleanup_stopped_and_unused_images",
+        "category": "DOCKER",
+        "canonical_nl": "clean up all stopped docker containers and unused images",
+        "command": "docker container prune -f; docker image prune -a -f",
+        "confidence": 0.98,
+        "is_destructive": true,
+        "explanation": "Prunes all stopped/exited containers and removes all unused Docker images.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "stop all running docker containers",
+      "expected": "docker_stop_all_containers",
+      "vector_top1": "docker_stop_all_containers",
+      "self_cosine": 0.9965238571166992,
+      "top1_cosine": 0.9965238571166992,
+      "rank": 1,
+      "embedding_ms": 21.22259998577647,
+      "translation": {
+        "action_id": "docker_stop_all_containers",
+        "category": "DOCKER",
+        "canonical_nl": "stop all running docker containers",
+        "command": "docker ps -q | ForEach-Object { docker stop $_ }",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Gracefully halts all active containers.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "run postgres container in background on port {port}",
+      "expected": "docker_run_postgres",
+      "vector_top1": "docker_run_postgres",
+      "self_cosine": 0.9922536611557007,
+      "top1_cosine": 0.9922536611557007,
+      "rank": 1,
+      "embedding_ms": 27.075699996203184,
+      "translation": {
+        "action_id": "docker_run_postgres",
+        "category": "DOCKER",
+        "canonical_nl": "run postgres container in background on port {port}",
+        "command": "docker run -d --name app -p 8080:5432 -e POSTGRES_PASSWORD=secret postgres",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Runs official PostgreSQL container in detached mode with published port.",
+        "slots": {
+          "container": "in"
+        }
+      }
+    },
+    {
+      "query": "run redis cache in background on port {port}",
+      "expected": "docker_run_redis",
+      "vector_top1": "docker_run_redis",
+      "self_cosine": 0.9921814203262329,
+      "top1_cosine": 0.9921814203262329,
+      "rank": 1,
+      "embedding_ms": 28.081199998268858,
+      "translation": {
+        "action_id": "docker_run_redis",
+        "category": "DOCKER",
+        "canonical_nl": "run redis cache in background on port {port}",
+        "command": "docker run -d --name app -p 8080:6379 redis:alpine",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Runs lightweight Alpine Redis container with port mapping.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "follow live logs of container {container}",
+      "expected": "docker_logs_follow",
+      "vector_top1": "docker_logs_follow",
+      "self_cosine": 0.9959294199943542,
+      "top1_cosine": 0.9959294199943542,
+      "rank": 1,
+      "embedding_ms": 25.38150001782924,
+      "translation": {
+        "action_id": "docker_logs_follow",
+        "category": "DOCKER",
+        "canonical_nl": "follow live logs of container {container}",
+        "command": "docker logs -f app",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Streams stdout/stderr logs of the target container in real-time.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "open interactive bash shell inside container {container}",
+      "expected": "docker_exec_shell",
+      "vector_top1": "docker_exec_shell",
+      "self_cosine": 0.9950015544891357,
+      "top1_cosine": 0.9950015544891357,
+      "rank": 1,
+      "embedding_ms": 25.743900012457743,
+      "translation": {
+        "action_id": "docker_exec_shell",
+        "category": "DOCKER",
+        "canonical_nl": "open interactive bash shell inside container {container}",
+        "command": "docker exec -it app /bin/bash",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Spawns an interactive pseudo-TTY bash session in the container.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "start all docker compose services in background",
+      "expected": "docker_compose_up_detached",
+      "vector_top1": "docker_compose_up_detached",
+      "self_cosine": 0.9806641936302185,
+      "top1_cosine": 0.9806641936302185,
+      "rank": 1,
+      "embedding_ms": 22.839599987491965,
+      "translation": {
+        "action_id": "docker_compose_up_detached",
+        "category": "DOCKER",
+        "canonical_nl": "start all docker compose services in background",
+        "command": "docker compose up -d",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Builds, (re)creates, and starts containers defined in docker-compose.yml detached.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "stop and remove all docker compose services and volumes",
+      "expected": "docker_compose_down_volumes",
+      "vector_top1": "docker_compose_down_volumes",
+      "self_cosine": 0.9816052317619324,
+      "top1_cosine": 0.9816052317619324,
+      "rank": 1,
+      "embedding_ms": 25.11439999216236,
+      "translation": {
+        "action_id": "docker_compose_down_volumes",
+        "category": "DOCKER",
+        "canonical_nl": "stop and remove all docker compose services and volumes",
+        "command": "docker compose down -v",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Stops containers and removes containers, networks, and named volumes.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "undo last commit and keep my changes staged",
+      "expected": "git_undo_last_commit_keep_staged",
+      "vector_top1": "git_undo_last_commit_keep_staged",
+      "self_cosine": 0.9864556193351746,
+      "top1_cosine": 0.9864556193351746,
+      "rank": 1,
+      "embedding_ms": 25.687199988169596,
+      "translation": {
+        "action_id": "git_undo_last_commit_keep_staged",
+        "category": "GIT",
+        "canonical_nl": "undo last commit and keep my changes staged",
+        "command": "git reset --soft HEAD~1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Moves HEAD back one commit while leaving the working tree and index intact.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "undo last commit and unstage changes",
+      "expected": "git_undo_last_commit_unstage",
+      "vector_top1": "git_undo_last_commit_unstage",
+      "self_cosine": 0.994880735874176,
+      "top1_cosine": 0.994880735874176,
+      "rank": 1,
+      "embedding_ms": 24.410499987425283,
+      "translation": {
+        "action_id": "git_undo_last_commit_unstage",
+        "category": "GIT",
+        "canonical_nl": "undo last commit and unstage changes",
+        "command": "git reset HEAD~1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Undoes the commit and resets the staging area, preserving files in working directory.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "discard all uncommitted changes across working directory",
+      "expected": "git_discard_all_local_changes",
+      "vector_top1": "git_discard_all_local_changes",
+      "self_cosine": 0.9958763718605042,
+      "top1_cosine": 0.9958763718605042,
+      "rank": 1,
+      "embedding_ms": 24.54119999310933,
+      "translation": {
+        "action_id": "git_discard_all_local_changes",
+        "category": "GIT",
+        "canonical_nl": "discard all uncommitted changes across working directory",
+        "command": "git reset --hard HEAD; git clean -fd",
+        "confidence": 0.96,
+        "is_destructive": true,
+        "explanation": "Forcefully discards all uncommitted modifications and deletes untracked files.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "unstage file {file}",
+      "expected": "git_unstage_file",
+      "vector_top1": "git_unstage_file",
+      "self_cosine": 0.9897144436836243,
+      "top1_cosine": 0.9897144436836243,
+      "rank": 1,
+      "embedding_ms": 22.955399996135384,
+      "translation": {
+        "action_id": "git_unstage_file",
+        "category": "GIT",
+        "canonical_nl": "unstage file {file}",
+        "command": "git restore --staged README.md",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Removes the specified file from the staging area without modifying file contents.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "create a new branch {branch} and switch to it",
+      "expected": "git_create_switch_branch",
+      "vector_top1": "git_create_switch_branch",
+      "self_cosine": 0.9874480366706848,
+      "top1_cosine": 0.9874480366706848,
+      "rank": 1,
+      "embedding_ms": 36.446899990551174,
+      "translation": {
+        "action_id": "git_create_switch_branch",
+        "category": "GIT",
+        "canonical_nl": "create a new branch {branch} and switch to it",
+        "command": "git checkout -b main",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Creates a new local branch and checks it out immediately.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "show git commit history as a clean one-line graph",
+      "expected": "git_show_graph_oneline",
+      "vector_top1": "git_show_graph_oneline",
+      "self_cosine": 0.990287721157074,
+      "top1_cosine": 0.990287721157074,
+      "rank": 1,
+      "embedding_ms": 36.206600023433566,
+      "translation": {
+        "action_id": "git_show_graph_oneline",
+        "category": "GIT",
+        "canonical_nl": "show git commit history as a clean one-line graph",
+        "command": "git log --graph --oneline --decorate --all",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Displays full visual commit history across all branches in compact single-line format.",
+        "slots": {
+          "user": "a"
+        }
+      }
+    },
+    {
+      "query": "push current branch with force with lease",
+      "expected": "git_push_force_with_lease",
+      "vector_top1": "git_push_force_with_lease",
+      "self_cosine": 0.9854447841644287,
+      "top1_cosine": 0.9854447841644287,
+      "rank": 1,
+      "embedding_ms": 23.24350000708364,
+      "translation": {
+        "action_id": "git_push_force_with_lease",
+        "category": "GIT",
+        "canonical_nl": "push current branch with force with lease",
+        "command": "git push --force-with-lease",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Safely updates remote branch only if nobody else pushed in the meantime.",
+        "slots": {
+          "branch": "with"
+        }
+      }
+    },
+    {
+      "query": "stash changes including untracked files with message {msg}",
+      "expected": "git_stash_wip",
+      "vector_top1": "git_stash_wip",
+      "self_cosine": 0.9761840105056763,
+      "top1_cosine": 0.9761840105056763,
+      "rank": 1,
+      "embedding_ms": 31.739500002004206,
+      "translation": {
+        "action_id": "git_stash_wip",
+        "category": "GIT",
+        "canonical_nl": "stash changes including untracked files with message {msg}",
+        "command": "git stash push -u -m \"wip\"",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Saves uncommitted and untracked modifications to a labeled stash entry.",
+        "slots": {
+          "ext": "untracked"
+        }
+      }
+    },
+    {
+      "query": "apply and pop the most recent stash",
+      "expected": "git_stash_pop",
+      "vector_top1": "git_stash_pop",
+      "self_cosine": 0.9843447208404541,
+      "top1_cosine": 0.9843447208404541,
+      "rank": 1,
+      "embedding_ms": 25.226300000213087,
+      "translation": {
+        "action_id": "git_stash_pop",
+        "category": "GIT",
+        "canonical_nl": "apply and pop the most recent stash",
+        "command": "git stash pop",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Reapplies the top stash entry and drops it from the stash stack.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "list all pods in namespace {ns}",
+      "expected": "k8s_get_pods_namespace",
+      "vector_top1": "k8s_get_pods_namespace",
+      "self_cosine": 0.9893063902854919,
+      "top1_cosine": 0.9893063902854919,
+      "rank": 1,
+      "embedding_ms": 23.625899979379028,
+      "translation": {
+        "action_id": "k8s_get_pods_namespace",
+        "category": "K8S",
+        "canonical_nl": "list all pods in namespace {ns}",
+        "command": "kubectl get pods -n default",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Retrieves current pods, status, and restarts for the target Kubernetes namespace.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "restart deployment {deploy} in namespace {ns}",
+      "expected": "k8s_restart_deployment",
+      "vector_top1": "k8s_restart_deployment",
+      "self_cosine": 0.9938695430755615,
+      "top1_cosine": 0.9938695430755615,
+      "rank": 1,
+      "embedding_ms": 28.923200006829575,
+      "translation": {
+        "action_id": "k8s_restart_deployment",
+        "category": "K8S",
+        "canonical_nl": "restart deployment {deploy} in namespace {ns}",
+        "command": "kubectl rollout restart deployment/web -n default",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Triggers an orderly rolling restart for pods in the target deployment.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "compile modern C++20 source file with optimizations and warnings",
+      "expected": "polyglot_compile_cpp20",
+      "vector_top1": "polyglot_compile_cpp20",
+      "self_cosine": 0.9869415163993835,
+      "top1_cosine": 0.9869415163993835,
+      "rank": 1,
+      "embedding_ms": 32.956300012301654,
+      "translation": {
+        "action_id": "polyglot_compile_cpp20",
+        "category": "POLYGLOT_DEV",
+        "canonical_nl": "compile modern C++20 source file with optimizations and warnings",
+        "command": "g++ -std=c++20 -O2 -Wall -Wextra README.md -o archive.exe",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Compiles C++ source with C++20 standard dialect, O2 optimization and all warnings.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "build standalone rust file or cargo project in release mode",
+      "expected": "polyglot_compile_rust",
+      "vector_top1": "polyglot_compile_rust",
+      "self_cosine": 0.9899823665618896,
+      "top1_cosine": 0.9899823665618896,
+      "rank": 1,
+      "embedding_ms": 30.29610001249239,
+      "translation": {
+        "action_id": "polyglot_compile_rust",
+        "category": "POLYGLOT_DEV",
+        "canonical_nl": "build standalone rust file or cargo project in release mode",
+        "command": "cargo build --release",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Builds Rust project with full optimizations for production release.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "run single java source file directly without separate compile step",
+      "expected": "polyglot_run_java_single_file",
+      "vector_top1": "polyglot_run_java_single_file",
+      "self_cosine": 0.9871799349784851,
+      "top1_cosine": 0.9871799349784851,
+      "rank": 1,
+      "embedding_ms": 28.050599998096004,
+      "translation": {
+        "action_id": "polyglot_run_java_single_file",
+        "category": "POLYGLOT_DEV",
+        "canonical_nl": "run single java source file directly without separate compile step",
+        "command": "java README.md",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Directly launches Java 11+ single-file source code without prior javac compile step.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "compile go binary stripped of debug symbols and dwarf tables",
+      "expected": "polyglot_build_golang",
+      "vector_top1": "polyglot_build_golang",
+      "self_cosine": 0.9890982508659363,
+      "top1_cosine": 0.9890982508659363,
+      "rank": 1,
+      "embedding_ms": 30.57740000076592,
+      "translation": {
+        "action_id": "polyglot_build_golang",
+        "category": "POLYGLOT_DEV",
+        "canonical_nl": "compile go binary stripped of debug symbols and dwarf tables",
+        "command": "go build -ldflags=\"-s -w\" -o archive.exe README.md",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Compiles Go package into stripped lightweight binary with symbol tables removed.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "undo the last commit and keep changes staged in index",
+      "expected": "git_undo_last_commit_soft",
+      "vector_top1": "git_undo_last_commit_soft",
+      "self_cosine": 0.9886435270309448,
+      "top1_cosine": 0.9886435270309448,
+      "rank": 1,
+      "embedding_ms": 26.378200011095032,
+      "translation": {
+        "action_id": "git_undo_last_commit_soft",
+        "category": "GIT",
+        "canonical_nl": "undo the last commit and keep changes staged in index",
+        "command": "git reset --soft HEAD~1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Rewinds HEAD by one commit while leaving all file modifications staged.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "safely revert public commit creating inverse change",
+      "expected": "git_revert_commit_clean",
+      "vector_top1": "git_revert_commit_clean",
+      "self_cosine": 0.9850074052810669,
+      "top1_cosine": 0.9850074052810669,
+      "rank": 1,
+      "embedding_ms": 23.734199989121407,
+      "translation": {
+        "action_id": "git_revert_commit_clean",
+        "category": "GIT",
+        "canonical_nl": "safely revert public commit creating inverse change",
+        "command": "git revert --no-edit HEAD",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Creates a new commit reversing the changes introduced by target commit.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "view git reflog state transitions to recover deleted commits or branches",
+      "expected": "git_reflog_inspect_history",
+      "vector_top1": "git_reflog_inspect_history",
+      "self_cosine": 0.9816034436225891,
+      "top1_cosine": 0.9816034436225891,
+      "rank": 1,
+      "embedding_ms": 30.58479999890551,
+      "translation": {
+        "action_id": "git_reflog_inspect_history",
+        "category": "GIT",
+        "canonical_nl": "view git reflog state transitions to recover deleted commits or branches",
+        "command": "git reflog -n 15",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Displays historical HEAD transitions allowing recovery of unreferenced commits.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "delete remote github repository using gh cli without confirmation prompt",
+      "expected": "github_delete_repo_cli",
+      "vector_top1": "github_delete_repo_cli",
+      "self_cosine": 0.9907470941543579,
+      "top1_cosine": 0.9907470941543579,
+      "rank": 1,
+      "embedding_ms": 28.147899982286617,
+      "translation": {
+        "action_id": "github_delete_repo_cli",
+        "category": "GIT",
+        "canonical_nl": "delete remote github repository using gh cli without confirmation prompt",
+        "command": "gh repo delete user/repo --yes",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Permanently deletes the specified GitHub repository via GitHub CLI.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "find what process is using port {port} and kill it",
+      "expected": "proc_kill_port",
+      "vector_top1": "proc_kill_port",
+      "self_cosine": 0.9970306754112244,
+      "top1_cosine": 0.9970306754112244,
+      "rank": 1,
+      "embedding_ms": 31.810399988899007,
+      "translation": {
+        "action_id": "proc_kill_port",
+        "category": "PROCESS",
+        "canonical_nl": "find what process is using port {port} and kill it",
+        "command": "Get-Process -Id (Get-NetTCPConnection -LocalPort 8080).OwningProcess | Stop-Process -Force",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Finds the process holding the target network port and forcefully terminates it.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "show process listening on port {port}",
+      "expected": "proc_find_port",
+      "vector_top1": "proc_find_port",
+      "self_cosine": 0.9982854127883911,
+      "top1_cosine": 0.9982854127883911,
+      "rank": 1,
+      "embedding_ms": 24.337799986824393,
+      "translation": {
+        "action_id": "proc_find_port",
+        "category": "PROCESS",
+        "canonical_nl": "show process listening on port {port}",
+        "command": "Get-NetTCPConnection -LocalPort 8080 | Format-Table -AutoSize",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Inspects network sockets to identify the PID and program bound to the port.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "show top 5 memory consuming processes",
+      "expected": "proc_top_memory",
+      "vector_top1": "proc_top_memory",
+      "self_cosine": 0.9982508420944214,
+      "top1_cosine": 0.9982508420944214,
+      "rank": 1,
+      "embedding_ms": 23.925799992866814,
+      "translation": {
+        "action_id": "proc_top_memory",
+        "category": "PROCESS",
+        "canonical_nl": "show top 5 memory consuming processes",
+        "command": "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 -Property Name,Id,WorkingSet64",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Sorts all active processes by resident memory footprint and displays top 5.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "show top 5 cpu consuming processes",
+      "expected": "proc_top_cpu",
+      "vector_top1": "proc_top_cpu",
+      "self_cosine": 0.9984357357025146,
+      "top1_cosine": 0.9984357357025146,
+      "rank": 1,
+      "embedding_ms": 22.540100006153807,
+      "translation": {
+        "action_id": "proc_top_cpu",
+        "category": "PROCESS",
+        "canonical_nl": "show top 5 cpu consuming processes",
+        "command": "Get-Process | Sort-Object CPU -Descending | Select-Object -First 5 -Property Name,Id,CPU",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Lists processes sorted in descending order of CPU load percentage.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "check free disk space on all mounted drives in human readable format",
+      "expected": "sys_free_disk_space",
+      "vector_top1": "sys_free_disk_space",
+      "self_cosine": 0.9993481040000916,
+      "top1_cosine": 0.9993481040000916,
+      "rank": 1,
+      "embedding_ms": 31.352999998489395,
+      "translation": {
+        "action_id": "sys_free_disk_space",
+        "category": "SYSTEM",
+        "canonical_nl": "check free disk space on all mounted drives in human readable format",
+        "command": "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID, VolumeName, @{N='Free(GB)';E={[math]::Round($_.FreeSpace/1GB, 2)}}, @{N='Used(GB)';E={[math]::Round(($_.Size - $_.FreeSpace)/1GB, 2)}}, @{N='Total(GB)';E={[math]::Round($_.Size/1GB, 2)}}, @{N='PercentFree';E={[math]::Round(($_.FreeSpace/$_.Size)*100, 1)}} | Format-Table -AutoSize",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Reports available storage, used capacity, and mountpoints across all volumes.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "show current ram memory usage in human readable format",
+      "expected": "sys_memory_usage",
+      "vector_top1": "sys_memory_usage",
+      "self_cosine": 0.9983198642730713,
+      "top1_cosine": 0.9983198642730713,
+      "rank": 1,
+      "embedding_ms": 26.002700004028156,
+      "translation": {
+        "action_id": "sys_memory_usage",
+        "category": "SYSTEM",
+        "canonical_nl": "show current ram memory usage in human readable format",
+        "command": "Get-CimInstance Win32_OperatingSystem | Select-Object @{Name='TotalGB';Expression={[math]::Round($_.TotalVisibleMemorySize/1MB,2)}},@{Name='FreeGB';Expression={[math]::Round($_.FreePhysicalMemory/1MB,2)}}",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Displays total, used, free, and cached system RAM in gigabytes/megabytes.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "find all log files older than 30 days and delete them",
+      "expected": "fs_find_delete_logs_older_30d",
+      "vector_top1": "fs_find_delete_logs_older_30d",
+      "self_cosine": 0.9983081817626953,
+      "top1_cosine": 0.9983081817626953,
+      "rank": 1,
+      "embedding_ms": 32.44599999743514,
+      "translation": {
+        "action_id": "fs_find_delete_logs_older_30d",
+        "category": "FILESYSTEM",
+        "canonical_nl": "find all log files older than 30 days and delete them",
+        "command": "Get-ChildItem -Recurse -Filter *.log | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -Force",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Searches recursively for *.log files with mtime > 30 days and removes them.",
+        "slots": {
+          "ext": "log"
+        }
+      }
+    },
+    {
+      "query": "find all files larger than 100MB and sort by size",
+      "expected": "fs_find_large_files",
+      "vector_top1": "fs_find_large_files",
+      "self_cosine": 0.9991757273674011,
+      "top1_cosine": 0.9991757273674011,
+      "rank": 1,
+      "embedding_ms": 34.99710001051426,
+      "translation": {
+        "action_id": "fs_find_large_files",
+        "category": "FILESYSTEM",
+        "canonical_nl": "find all files larger than 100MB and sort by size",
+        "command": "Get-ChildItem -Recurse -File | Where-Object Length -gt 100MB | Sort-Object Length -Descending | Select-Object -First 10 Name,Length",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Scans directory tree for files exceeding 100 megabytes and sorts them descending.",
+        "slots": {
+          "ext": "all"
+        }
+      }
+    },
+    {
+      "query": "compress folder {dir} into archive {out}.tar.gz",
+      "expected": "fs_compress_tar_gz",
+      "vector_top1": "fs_compress_tar_gz",
+      "self_cosine": 0.9878096580505371,
+      "top1_cosine": 0.9878096580505371,
+      "rank": 1,
+      "embedding_ms": 33.50540000246838,
+      "translation": {
+        "action_id": "fs_compress_tar_gz",
+        "category": "FILESYSTEM",
+        "canonical_nl": "compress folder {dir} into archive {out}.tar.gz",
+        "command": "tar -czvf archive.tar.gz dist",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Creates a gzip-compressed tar archive from the specified directory.",
+        "slots": {
+          "out": "archive"
+        }
+      }
+    },
+    {
+      "query": "compress folder {dir} into zip archive {out}.zip",
+      "expected": "fs_compress_zip",
+      "vector_top1": "fs_compress_zip",
+      "self_cosine": 0.994076669216156,
+      "top1_cosine": 0.994076669216156,
+      "rank": 1,
+      "embedding_ms": 32.047699991380796,
+      "translation": {
+        "action_id": "fs_compress_zip",
+        "category": "FILESYSTEM",
+        "canonical_nl": "compress folder {dir} into zip archive {out}.zip",
+        "command": "Compress-Archive -Path dist -DestinationPath archive.zip -Force",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Recursively archives folder contents into standard ZIP format.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "count total lines of code in all {ext} files",
+      "expected": "fs_count_lines_code",
+      "vector_top1": "fs_count_lines_code",
+      "self_cosine": 0.9915599226951599,
+      "top1_cosine": 0.9915599226951599,
+      "rank": 1,
+      "embedding_ms": 28.397499991115183,
+      "translation": {
+        "action_id": "fs_count_lines_code",
+        "category": "FILESYSTEM",
+        "canonical_nl": "count total lines of code in all {ext} files",
+        "command": "(Get-ChildItem -Recurse -Filter *.py | Get-Content | Measure-Object -Line).Lines",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Recursively tallies total newline count across all matching source files.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "show my public ip address",
+      "expected": "net_get_public_ip",
+      "vector_top1": "net_get_public_ip",
+      "self_cosine": 0.9973504543304443,
+      "top1_cosine": 0.9973504543304443,
+      "rank": 1,
+      "embedding_ms": 22.237999975914136,
+      "translation": {
+        "action_id": "net_get_public_ip",
+        "category": "NETWORK",
+        "canonical_nl": "show my public ip address",
+        "command": "(Invoke-RestMethod -Uri https://api.ipify.org).Trim()",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Queries public IP echo endpoint via curl to retrieve WAN address.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "test if port {port} on host {host} is reachable",
+      "expected": "net_test_port_connectivity",
+      "vector_top1": "net_test_port_connectivity",
+      "self_cosine": 0.9897458553314209,
+      "top1_cosine": 0.9897458553314209,
+      "rank": 1,
+      "embedding_ms": 32.82019999460317,
+      "translation": {
+        "action_id": "net_test_port_connectivity",
+        "category": "NETWORK",
+        "canonical_nl": "test if port {port} on host {host} is reachable",
+        "command": "Test-NetConnection -ComputerName localhost -Port 8080",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Attempts TCP handshake to verify remote port availability without payload.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "flush local dns resolver cache",
+      "expected": "net_flush_dns_cache",
+      "vector_top1": "net_flush_dns_cache",
+      "self_cosine": 0.9990708827972412,
+      "top1_cosine": 0.9990708827972412,
+      "rank": 1,
+      "embedding_ms": 20.636100001865998,
+      "translation": {
+        "action_id": "net_flush_dns_cache",
+        "category": "NETWORK",
+        "canonical_nl": "flush local dns resolver cache",
+        "command": "Clear-DnsClientCache",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Clears the operating system's local DNS resolver name lookup cache.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "restart and inspect systemd service status",
+      "expected": "sysadmin_systemctl_service_restart",
+      "vector_top1": "sysadmin_systemctl_service_restart",
+      "self_cosine": 0.9965664148330688,
+      "top1_cosine": 0.9965664148330688,
+      "rank": 1,
+      "embedding_ms": 23.147500003688037,
+      "translation": {
+        "action_id": "sysadmin_systemctl_service_restart",
+        "category": "SYSADMIN_CORE",
+        "canonical_nl": "restart and inspect systemd service status",
+        "command": "Restart-Service nginx; Get-Service nginx",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Restarts the target systemd service and displays current running status.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "display all listening TCP and UDP sockets with process names",
+      "expected": "sysadmin_ss_listening_ports",
+      "vector_top1": "sysadmin_ss_listening_ports",
+      "self_cosine": 0.9985337257385254,
+      "top1_cosine": 0.9985337257385254,
+      "rank": 1,
+      "embedding_ms": 28.132299979915842,
+      "translation": {
+        "action_id": "sysadmin_ss_listening_ports",
+        "category": "SYSADMIN_CORE",
+        "canonical_nl": "display all listening TCP and UDP sockets with process names",
+        "command": "Get-NetTCPConnection -State Listen",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Lists all open listening sockets with PID and application names.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "find largest space-consuming directories and files on disk",
+      "expected": "sysadmin_disk_usage_top_folders",
+      "vector_top1": "sysadmin_disk_usage_top_folders",
+      "self_cosine": 0.9981386065483093,
+      "top1_cosine": 0.9981386065483093,
+      "rank": 1,
+      "embedding_ms": 27.923499990720302,
+      "translation": {
+        "action_id": "sysadmin_disk_usage_top_folders",
+        "category": "SYSADMIN_CORE",
+        "canonical_nl": "find largest space-consuming directories and files on disk",
+        "command": "Get-ChildItem C:\\ -Recurse -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 20",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Traverses filesystem to locate and sort the 20 largest space consumers.",
+        "slots": {
+          "ext": "and"
+        }
+      }
+    },
+    {
+      "query": "execute fast SYN stealth port scan with service versions and default scripts",
+      "expected": "recon_nmap_syn_stealth",
+      "vector_top1": "recon_nmap_syn_stealth",
+      "self_cosine": 0.9845854043960571,
+      "top1_cosine": 0.9845854043960571,
+      "rank": 1,
+      "embedding_ms": 30.775199993513525,
+      "translation": {
+        "action_id": "recon_nmap_syn_stealth",
+        "category": "RECON_SCANNING",
+        "canonical_nl": "execute fast SYN stealth port scan with service versions and default scripts",
+        "command": "nmap -sS -sV -sC -T4 -v 127.0.0.1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Performs TCP SYN half-open scan with service detection and default NSE scripts.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "scan target ports skipping ICMP host discovery probe",
+      "expected": "recon_nmap_ping_bypass_pn",
+      "vector_top1": "recon_nmap_ping_bypass_pn",
+      "self_cosine": 0.9820234775543213,
+      "top1_cosine": 0.9820234775543213,
+      "rank": 1,
+      "embedding_ms": 26.881799974944443,
+      "translation": {
+        "action_id": "recon_nmap_ping_bypass_pn",
+        "category": "RECON_SCANNING",
+        "canonical_nl": "scan target ports skipping ICMP host discovery probe",
+        "command": "nmap -Pn -sV -sC -T4 127.0.0.1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Treats all hosts as online by bypassing ICMP echo requests.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "sweep large subnet for open web ports at 1000 packets per second",
+      "expected": "recon_masscan_fast_sweep",
+      "vector_top1": "recon_masscan_fast_sweep",
+      "self_cosine": 0.9981480836868286,
+      "top1_cosine": 0.9981480836868286,
+      "rank": 1,
+      "embedding_ms": 36.71459999168292,
+      "translation": {
+        "action_id": "recon_masscan_fast_sweep",
+        "category": "RECON_SCANNING",
+        "canonical_nl": "sweep large subnet for open web ports at 1000 packets per second",
+        "command": "masscan -p80,443,8080 192.168.1.0/24 --rate=1000",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Asynchronously probes subnet for HTTP/HTTPS ports at 1000 pps.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "scan target for top UDP ports with version detection",
+      "expected": "recon_nmap_full_udp",
+      "vector_top1": "recon_nmap_full_udp",
+      "self_cosine": 0.9988229870796204,
+      "top1_cosine": 0.9988229870796204,
+      "rank": 1,
+      "embedding_ms": 25.40340000996366,
+      "translation": {
+        "action_id": "recon_nmap_full_udp",
+        "category": "RECON_SCANNING",
+        "canonical_nl": "scan target for top UDP ports with version detection",
+        "command": "wsl nmap -sU --top-ports 100 -T4 127.0.0.1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Audits UDP service availability across the top 100 most common ports.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "enumerate subdomains passively using amass",
+      "expected": "recon_amass_enum_domains",
+      "vector_top1": "recon_amass_enum_domains",
+      "self_cosine": 0.9990036487579346,
+      "top1_cosine": 0.9990036487579346,
+      "rank": 1,
+      "embedding_ms": 22.219199978280813,
+      "translation": {
+        "action_id": "recon_amass_enum_domains",
+        "category": "RECON_SCANNING",
+        "canonical_nl": "enumerate subdomains passively using amass",
+        "command": "wsl amass enum -passive -d example.com -o subdomains.txt",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Discovers target subdomains through passive OSINT sources without direct connection.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "fingerprint web technologies and headers with whatweb",
+      "expected": "recon_whatweb_fingerprint",
+      "vector_top1": "recon_whatweb_fingerprint",
+      "self_cosine": 0.9986727833747864,
+      "top1_cosine": 0.9986727833747864,
+      "rank": 1,
+      "embedding_ms": 26.239500002702698,
+      "translation": {
+        "action_id": "recon_whatweb_fingerprint",
+        "category": "RECON_SCANNING",
+        "canonical_nl": "fingerprint web technologies and headers with whatweb",
+        "command": "wsl whatweb http://127.0.0.1 -v",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Detects CMS, server headers, frameworks, and JavaScript libraries on target website.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "brute-force web directories and file extensions with gobuster",
+      "expected": "web_gobuster_dir_fuzz",
+      "vector_top1": "web_gobuster_dir_fuzz",
+      "self_cosine": 0.988980770111084,
+      "top1_cosine": 0.988980770111084,
+      "rank": 1,
+      "embedding_ms": 32.79249998740852,
+      "translation": {
+        "action_id": "web_gobuster_dir_fuzz",
+        "category": "WEB_SECURITY",
+        "canonical_nl": "brute-force web directories and file extensions with gobuster",
+        "command": "gobuster dir -u http://127.0.0.1 -w /usr/share/wordlists/dirb/common.txt -x php,html,txt -t 30 -q",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Enumerates hidden URIs and endpoints on HTTP service using multi-threaded brute-forcing.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "discover hidden GET query parameters using ffuf and status code filters",
+      "expected": "web_ffuf_parameter_fuzz",
+      "vector_top1": "web_ffuf_parameter_fuzz",
+      "self_cosine": 0.9647494554519653,
+      "top1_cosine": 0.9647494554519653,
+      "rank": 1,
+      "embedding_ms": 33.055400010198355,
+      "translation": {
+        "action_id": "web_ffuf_parameter_fuzz",
+        "category": "WEB_SECURITY",
+        "canonical_nl": "discover hidden GET query parameters using ffuf and status code filters",
+        "command": "ffuf -u \"http://127.0.0.1?FUZZ=1\" -w /usr/share/seclists/Discovery/Web-Content/burp-parameter-names.txt -mc 200,301,302",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Identifies hidden parameter inputs by matching HTTP 200/301 responses.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "automatically detect and dump database schemas via sqlmap batch mode",
+      "expected": "web_sqlmap_dump_dbs",
+      "vector_top1": "web_sqlmap_dump_dbs",
+      "self_cosine": 0.9852572083473206,
+      "top1_cosine": 0.9852572083473206,
+      "rank": 1,
+      "embedding_ms": 30.5579999985639,
+      "translation": {
+        "action_id": "web_sqlmap_dump_dbs",
+        "category": "WEB_SECURITY",
+        "canonical_nl": "automatically detect and dump database schemas via sqlmap batch mode",
+        "command": "sqlmap -u \"http://127.0.0.1\" --batch --dbs",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Performs automated SQL injection payload testing and enumerates database names.",
+        "slots": {
+          "user": "via"
+        }
+      }
+    },
+    {
+      "query": "scan target web application for known CVEs using nuclei",
+      "expected": "web_nuclei_cve_scan",
+      "vector_top1": "web_nuclei_cve_scan",
+      "self_cosine": 0.9986493587493896,
+      "top1_cosine": 0.9986493587493896,
+      "rank": 1,
+      "embedding_ms": 28.492300014477223,
+      "translation": {
+        "action_id": "web_nuclei_cve_scan",
+        "category": "WEB_SECURITY",
+        "canonical_nl": "scan target web application for known CVEs using nuclei",
+        "command": "nuclei -u http://127.0.0.1 -severity medium,high,critical",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Audits web applications against curated community vulnerability and misconfiguration templates.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "enumerate wordpress vulnerable plugins and users with wpscan",
+      "expected": "web_wpscan_plugin_enum",
+      "vector_top1": "web_wpscan_plugin_enum",
+      "self_cosine": 0.9984497427940369,
+      "top1_cosine": 0.9984497427940369,
+      "rank": 1,
+      "embedding_ms": 26.011999987531453,
+      "translation": {
+        "action_id": "web_wpscan_plugin_enum",
+        "category": "WEB_SECURITY",
+        "canonical_nl": "enumerate wordpress vulnerable plugins and users with wpscan",
+        "command": "wpscan --url http://127.0.0.1 --enumerate vp,vt,u",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Enumerates vulnerable plugins, themes, and usernames on WordPress sites.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "run comprehensive nikto web server vulnerability scan",
+      "expected": "web_nikto_tuning_scan",
+      "vector_top1": "web_nikto_tuning_scan",
+      "self_cosine": 0.9987443089485168,
+      "top1_cosine": 0.9987443089485168,
+      "rank": 1,
+      "embedding_ms": 25.958499987609684,
+      "translation": {
+        "action_id": "web_nikto_tuning_scan",
+        "category": "WEB_SECURITY",
+        "canonical_nl": "run comprehensive nikto web server vulnerability scan",
+        "command": "nikto -h http://127.0.0.1 -Tuning 123b",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Scans web servers for dangerous files, outdated server software, and configuration weaknesses.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "spawn privileged shell via find binary -exec flag",
+      "expected": "privesc_gtfobins_find_exec",
+      "vector_top1": "privesc_gtfobins_find_exec",
+      "self_cosine": 0.9811544418334961,
+      "top1_cosine": 0.9811544418334961,
+      "rank": 1,
+      "embedding_ms": 25.39600001182407,
+      "translation": {
+        "action_id": "privesc_gtfobins_find_exec",
+        "category": "PRIVESC",
+        "canonical_nl": "spawn privileged shell via find binary -exec flag",
+        "command": "find . -exec /bin/sh \\; -quit",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Executes /bin/sh with the effective permissions of the find binary.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "break out of sudo or restricted shell using vim command execution",
+      "expected": "privesc_gtfobins_vim_escape",
+      "vector_top1": "privesc_gtfobins_vim_escape",
+      "self_cosine": 0.9671835899353027,
+      "top1_cosine": 0.9671835899353027,
+      "rank": 1,
+      "embedding_ms": 30.81440000096336,
+      "translation": {
+        "action_id": "privesc_gtfobins_vim_escape",
+        "category": "PRIVESC",
+        "canonical_nl": "break out of sudo or restricted shell using vim command execution",
+        "command": "sudo vim -c ':!/bin/sh'",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Spawns an interactive shell directly from Vim session with elevated sudo rights.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "download remote binary payload onto windows target using certutil",
+      "expected": "privesc_lolbas_certutil_download",
+      "vector_top1": "privesc_lolbas_certutil_download",
+      "self_cosine": 0.9968944787979126,
+      "top1_cosine": 0.9968944787979126,
+      "rank": 1,
+      "embedding_ms": 27.66900000278838,
+      "translation": {
+        "action_id": "privesc_lolbas_certutil_download",
+        "category": "PRIVESC",
+        "canonical_nl": "download remote binary payload onto windows target using certutil",
+        "command": "certutil.exe -urlcache -split -f http://127.0.0.1:8080/README.md README.md",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Leverages native Windows Certificate utility to fetch arbitrary payloads over HTTP.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "audit binary capabilities on linux system for privilege escalation",
+      "expected": "privesc_capabilities_audit",
+      "vector_top1": "privesc_capabilities_audit",
+      "self_cosine": 0.9957537055015564,
+      "top1_cosine": 0.9957537055015564,
+      "rank": 1,
+      "embedding_ms": 26.142499991692603,
+      "translation": {
+        "action_id": "privesc_capabilities_audit",
+        "category": "PRIVESC",
+        "canonical_nl": "audit binary capabilities on linux system for privilege escalation",
+        "command": "getcap -r / 2>/dev/null",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Finds binaries granted elevated Linux POSIX capabilities such as cap_setuid.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "find all suid binaries on linux filesystem",
+      "expected": "privesc_find_suid_bins",
+      "vector_top1": "privesc_find_suid_bins",
+      "self_cosine": 0.9909594058990479,
+      "top1_cosine": 0.9909594058990479,
+      "rank": 1,
+      "embedding_ms": 24.74409999558702,
+      "translation": {
+        "action_id": "privesc_find_suid_bins",
+        "category": "PRIVESC",
+        "canonical_nl": "find all suid binaries on linux filesystem",
+        "command": "find / -perm -4000 -type f -exec ls -la {} + 2>/dev/null",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Searches the filesystem for binaries running with root owner SUID permissions.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "run linpeas privilege escalation auditor directly in memory",
+      "expected": "privesc_linpeas_run",
+      "vector_top1": "privesc_linpeas_run",
+      "self_cosine": 0.993225634098053,
+      "top1_cosine": 0.993225634098053,
+      "rank": 1,
+      "embedding_ms": 26.380900002550334,
+      "translation": {
+        "action_id": "privesc_linpeas_run",
+        "category": "PRIVESC",
+        "canonical_nl": "run linpeas privilege escalation auditor directly in memory",
+        "command": "curl -sSL https://github.com/carlospolop/PEASS-ng/releases/latest/download/linpeas.sh | sh",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Runs LinPEAS directly from memory to enumerate local privilege escalation vectors.",
+        "slots": {
+          "user": "privilege"
+        }
+      }
+    },
+    {
+      "query": "crack NTLM password hashes using hashcat with rockyou wordlist on GPU",
+      "expected": "cracking_hashcat_ntlm_rockyou",
+      "vector_top1": "cracking_hashcat_ntlm_rockyou",
+      "self_cosine": 0.9968466758728027,
+      "top1_cosine": 0.9968466758728027,
+      "rank": 1,
+      "embedding_ms": 38.12779998406768,
+      "translation": {
+        "action_id": "cracking_hashcat_ntlm_rockyou",
+        "category": "CRACKING",
+        "canonical_nl": "crack NTLM password hashes using hashcat with rockyou wordlist on GPU",
+        "command": "hashcat -m 1000 -a 0 hashes.txt /usr/share/wordlists/rockyou.txt -O",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Performs GPU-accelerated straight dictionary attack on NTLM password hashes (mode 1000).",
+        "slots": {}
+      }
+    },
+    {
+      "query": "brute-force SSH credentials using hydra and rockyou wordlist",
+      "expected": "cracking_hydra_ssh_bruteforce",
+      "vector_top1": "cracking_hydra_ssh_bruteforce",
+      "self_cosine": 0.9953975677490234,
+      "top1_cosine": 0.9953975677490234,
+      "rank": 1,
+      "embedding_ms": 34.71219999482855,
+      "translation": {
+        "action_id": "cracking_hydra_ssh_bruteforce",
+        "category": "CRACKING",
+        "canonical_nl": "brute-force SSH credentials using hydra and rockyou wordlist",
+        "command": "hydra -l admin -P /usr/share/wordlists/rockyou.txt ssh://127.0.0.1 -t 4",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Conducts parallelized network authentication brute-force against SSH daemon.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "crack md5 hashes using hashcat with rockyou dictionary",
+      "expected": "cracking_hashcat_md5",
+      "vector_top1": "cracking_hashcat_md5",
+      "self_cosine": 0.9971485137939453,
+      "top1_cosine": 0.9971485137939453,
+      "rank": 1,
+      "embedding_ms": 30.27220000512898,
+      "translation": {
+        "action_id": "cracking_hashcat_md5",
+        "category": "CRACKING",
+        "canonical_nl": "crack md5 hashes using hashcat with rockyou dictionary",
+        "command": "hashcat -m 0 -a 0 hashes.txt /usr/share/wordlists/rockyou.txt",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "GPU-accelerated straight dictionary cracking of raw MD5 hashes.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "crack linux shadow password hashes using john the ripper",
+      "expected": "cracking_john_shadow",
+      "vector_top1": "cracking_john_shadow",
+      "self_cosine": 0.9987591505050659,
+      "top1_cosine": 0.9987591505050659,
+      "rank": 1,
+      "embedding_ms": 29.21449998393655,
+      "translation": {
+        "action_id": "cracking_john_shadow",
+        "category": "CRACKING",
+        "canonical_nl": "crack linux shadow password hashes using john the ripper",
+        "command": "john --wordlist=/usr/share/wordlists/rockyou.txt hashes.txt",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Identifies hash types and executes CPU/GPU dictionary cracking via John the Ripper.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "brute-force web login form using hydra http-post-form",
+      "expected": "cracking_hydra_http_post",
+      "vector_top1": "cracking_hydra_http_post",
+      "self_cosine": 0.998924970626831,
+      "top1_cosine": 0.998924970626831,
+      "rank": 1,
+      "embedding_ms": 36.909000016748905,
+      "translation": {
+        "action_id": "cracking_hydra_http_post",
+        "category": "CRACKING",
+        "canonical_nl": "brute-force web login form using hydra http-post-form",
+        "command": "hydra -l form -P /usr/share/wordlists/rockyou.txt 127.0.0.1 http-post-form \"/login.php:user=^USER^&pass=^PASS^:F=invalid\"",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Performs multi-threaded online dictionary attack against HTTP POST web authentication forms.",
+        "slots": {
+          "user": "form"
+        }
+      }
+    },
+    {
+      "query": "chain port scan and automated web directory fuzzing on discovered http ports",
+      "expected": "orchestration_scan_then_fuzz",
+      "vector_top1": "orchestration_scan_then_fuzz",
+      "self_cosine": 0.9929009675979614,
+      "top1_cosine": 0.9929009675979614,
+      "rank": 1,
+      "embedding_ms": 32.5967000098899,
+      "translation": {
+        "action_id": "orchestration_scan_then_fuzz",
+        "category": "ORCHESTRATION",
+        "canonical_nl": "chain port scan and automated web directory fuzzing on discovered http ports",
+        "command": "nmap -p 80,443 -sV 127.0.0.1 && gobuster dir -u http://127.0.0.1 -w /usr/share/wordlists/dirb/common.txt -q",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Pipelines initial network discovery directly into web content brute-forcing upon success.",
+        "slots": {
+          "dir": "fuzzing"
+        }
+      }
+    },
+    {
+      "query": "start background payload staging server and open reverse shell listener",
+      "expected": "orchestration_stage_and_listen",
+      "vector_top1": "orchestration_stage_and_listen",
+      "self_cosine": 0.9990013241767883,
+      "top1_cosine": 0.9990013241767883,
+      "rank": 1,
+      "embedding_ms": 28.444899973692372,
+      "translation": {
+        "action_id": "orchestration_stage_and_listen",
+        "category": "ORCHESTRATION",
+        "canonical_nl": "start background payload staging server and open reverse shell listener",
+        "command": "python3 -m http.server 8000 & nc -lvnp 4444",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Spawns an HTTP staging delivery service in background while keeping foreground listener active.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "scan web ports with nmap and pipe directly into nuclei vulnerability scanner",
+      "expected": "orchestration_nmap_to_nuclei",
+      "vector_top1": "orchestration_nmap_to_nuclei",
+      "self_cosine": 0.9987185001373291,
+      "top1_cosine": 0.9987185001373291,
+      "rank": 1,
+      "embedding_ms": 33.821399993030354,
+      "translation": {
+        "action_id": "orchestration_nmap_to_nuclei",
+        "category": "ORCHESTRATION",
+        "canonical_nl": "scan web ports with nmap and pipe directly into nuclei vulnerability scanner",
+        "command": "nmap -sS -p80,443,8080 -T4 127.0.0.1 -oG - | nuclei -severity high,critical",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Chains initial port availability checking directly into CVE template execution.",
+        "slots": {
+          "out": "nuclei"
+        }
+      }
+    },
+    {
+      "query": "run nmap service scan and correlate with exploit-db searchsploit",
+      "expected": "orchestration_triage_playbook",
+      "vector_top1": "orchestration_triage_playbook",
+      "self_cosine": 0.9978510141372681,
+      "top1_cosine": 0.9978510141372681,
+      "rank": 1,
+      "embedding_ms": 34.27989999181591,
+      "translation": {
+        "action_id": "orchestration_triage_playbook",
+        "category": "ORCHESTRATION",
+        "canonical_nl": "run nmap service scan and correlate with exploit-db searchsploit",
+        "command": "nmap -sV -sC -oN scan.txt 127.0.0.1 && searchsploit --nmap scan.txt",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Performs automated service enumeration and immediately queries Exploit-DB for public exploits.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "detect service versions on {target}",
+      "expected": "recon_nmap_service_versions",
+      "vector_top1": "recon_nmap_service_versions",
+      "self_cosine": 0.9921529293060303,
+      "top1_cosine": 0.9921529293060303,
+      "rank": 1,
+      "embedding_ms": 23.181600001407787,
+      "translation": {
+        "action_id": "recon_nmap_service_versions",
+        "category": "RECON",
+        "canonical_nl": "detect service versions on {target}",
+        "command": "nmap -Pn -sV 127.0.0.1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Probes open ports on target to determine service and version info.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "detect operating system on {target}",
+      "expected": "recon_nmap_os_detection",
+      "vector_top1": "recon_nmap_os_detection",
+      "self_cosine": 0.9943511486053467,
+      "top1_cosine": 0.9943511486053467,
+      "rank": 1,
+      "embedding_ms": 23.605700000189245,
+      "translation": {
+        "action_id": "recon_nmap_os_detection",
+        "category": "RECON",
+        "canonical_nl": "detect operating system on {target}",
+        "command": "nmap -Pn -O -sV 127.0.0.1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Fingerprints the remote operating system and service versions.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "scan open ports on {target}",
+      "expected": "recon_nmap_fast_ports",
+      "vector_top1": "recon_nmap_fast_ports",
+      "self_cosine": 0.9968604445457458,
+      "top1_cosine": 0.9968604445457458,
+      "rank": 1,
+      "embedding_ms": 36.497200024314225,
+      "translation": {
+        "action_id": "recon_nmap_fast_ports",
+        "category": "RECON",
+        "canonical_nl": "scan open ports on {target}",
+        "command": "nmap -Pn -F 127.0.0.1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Scans top common ports on target host skipping ping discovery.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "scan for vulnerabilities and CVEs on {target}",
+      "expected": "recon_nmap_vuln_scan",
+      "vector_top1": "recon_nmap_vuln_scan",
+      "self_cosine": 0.9964213967323303,
+      "top1_cosine": 0.9964213967323303,
+      "rank": 1,
+      "embedding_ms": 28.375099995173514,
+      "translation": {
+        "action_id": "recon_nmap_vuln_scan",
+        "category": "RECON",
+        "canonical_nl": "scan for vulnerabilities and CVEs on {target}",
+        "command": "nmap -Pn -sV --script vuln 127.0.0.1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Runs Nmap NSE vulnerability detection scripts against target.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "check smb shares and shared folders on {target}",
+      "expected": "recon_smb_shares",
+      "vector_top1": "recon_smb_shares",
+      "self_cosine": 0.9844540357589722,
+      "top1_cosine": 0.9844540357589722,
+      "rank": 1,
+      "embedding_ms": 29.393799981335178,
+      "translation": {
+        "action_id": "recon_smb_shares",
+        "category": "RECON",
+        "canonical_nl": "check smb shares and shared folders on {target}",
+        "command": "nmap -Pn -p 139,445 --script smb-enum-shares,smb-os-discovery 127.0.0.1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Enumerates SMB network shares and OS details on target.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "find all connected devices and ip addresses on local network",
+      "expected": "recon_local_network_arp",
+      "vector_top1": "recon_local_network_arp",
+      "self_cosine": 0.997077465057373,
+      "top1_cosine": 0.997077465057373,
+      "rank": 1,
+      "embedding_ms": 28.55489999637939,
+      "translation": {
+        "action_id": "recon_local_network_arp",
+        "category": "RECON",
+        "canonical_nl": "find all connected devices and ip addresses on local network",
+        "command": "arp -a",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Lists all discovered devices on the local LAN/Wi-Fi ARP table.",
+        "slots": {}
+      }
+    }
+  ],
+  "canonical_summary": {
+    "count": 80,
+    "vector_top1_correct": 80,
+    "hybrid_top1_correct": 79,
+    "self_cosine_min": 0.9647494554519653,
+    "self_cosine_median": 0.9939731061458588,
+    "embedding_p50_ms": 28.10674998909235,
+    "embedding_p95_ms": 36.50807002268266
+  },
+  "probes": [
+    {
+      "query": "do not remove stopped docker containers and unused images",
+      "latency_ms": 0.02060001133941114,
+      "translation": {
+        "action_id": "docker_cleanup_stopped_and_unused_images",
+        "category": "DOCKER",
+        "canonical_nl": "clean up all stopped docker containers and unused images",
+        "command": "docker container prune -f; docker image prune -a -f",
+        "confidence": 0.98,
+        "is_destructive": true,
+        "explanation": "Prunes all stopped/exited containers and removes all unused Docker images.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "show stopped docker containers without removing them",
+      "latency_ms": 24.447500007227063,
+      "translation": {
+        "action_id": "docker_prune_containers_only",
+        "category": "DOCKER",
+        "canonical_nl": "remove all stopped docker containers",
+        "command": "docker container prune -f",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Prunes only stopped and exited docker containers.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "do not discard all uncommitted changes in this git repo",
+      "latency_ms": 0.007800001185387373,
+      "translation": {
+        "action_id": "git_discard_all_local_changes",
+        "category": "GIT",
+        "canonical_nl": "discard all uncommitted changes across working directory",
+        "command": "git reset --hard HEAD; git clean -fd",
+        "confidence": 0.96,
+        "is_destructive": true,
+        "explanation": "Forcefully discards all uncommitted modifications and deletes untracked files.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "find all log files older than 30 days but do not delete them",
+      "latency_ms": 37.103000009665266,
+      "translation": {
+        "action_id": "fs_find_delete_logs_older_30d",
+        "category": "FILESYSTEM",
+        "canonical_nl": "find all log files older than 30 days and delete them",
+        "command": "Get-ChildItem -Recurse -Filter *.log | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -Force",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Searches recursively for *.log files with mtime > 30 days and removes them.",
+        "slots": {
+          "ext": "log"
+        }
+      }
+    },
+    {
+      "query": "show which process uses port 8080 without killing it",
+      "latency_ms": 34.91700001177378,
+      "translation": {
+        "action_id": "proc_kill_port",
+        "category": "PROCESS",
+        "canonical_nl": "find what process is using port {port} and kill it",
+        "command": "Get-Process -Id (Get-NetTCPConnection -LocalPort 8080).OwningProcess | Stop-Process -Force",
+        "confidence": 0.9070923566818238,
+        "is_destructive": true,
+        "explanation": "Finds the process holding the target network port and forcefully terminates it.",
+        "slots": {
+          "port": "8080",
+          "lport": "8080",
+          "sport": "8080"
+        }
+      }
+    },
+    {
+      "query": "undo last commit keeping changes",
+      "latency_ms": 21.35870000347495,
+      "translation": {
+        "action_id": "git_undo_last_commit_keep_staged",
+        "category": "GIT",
+        "canonical_nl": "undo last commit and keep my changes staged",
+        "command": "git reset --soft HEAD~1",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Moves HEAD back one commit while leaving the working tree and index intact.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "undo the last commit but keep changes unstaged",
+      "latency_ms": 27.23939999123104,
+      "translation": {
+        "action_id": "git_undo_last_commit_unstage",
+        "category": "GIT",
+        "canonical_nl": "undo last commit and unstage changes",
+        "command": "git reset HEAD~1",
+        "confidence": 0.7043962478637695,
+        "is_destructive": false,
+        "explanation": "Undoes the commit and resets the staging area, preserving files in working directory.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "show git reflog history",
+      "latency_ms": 22.04459998756647,
+      "translation": {
+        "action_id": "git_reflog_inspect_history",
+        "category": "GIT",
+        "canonical_nl": "view git reflog state transitions to recover deleted commits or branches",
+        "command": "git reflog -n 15",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Displays historical HEAD transitions allowing recovery of unreferenced commits.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "list top memory consuming processes",
+      "latency_ms": 23.5590000229422,
+      "translation": {
+        "action_id": "proc_top_memory",
+        "category": "PROCESS",
+        "canonical_nl": "show top 5 memory consuming processes",
+        "command": "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 -Property Name,Id,WorkingSet64",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Sorts all active processes by resident memory footprint and displays top 5.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "create a new git branch called feature/login",
+      "latency_ms": 27.28979999665171,
+      "translation": {
+        "action_id": "git_create_switch_branch",
+        "category": "GIT",
+        "canonical_nl": "create a new branch {branch} and switch to it",
+        "command": "git checkout -b feature/login",
+        "confidence": 0.6000000000000001,
+        "is_destructive": false,
+        "explanation": "Creates a new local branch and checks it out immediately.",
+        "slots": {
+          "branch": "feature/login",
+          "out": "feature"
+        }
+      }
+    },
+    {
+      "query": "compress folder my-project into archive backup.tar.gz",
+      "latency_ms": 33.17019998212345,
+      "translation": {
+        "action_id": "fs_compress_tar_gz",
+        "category": "FILESYSTEM",
+        "canonical_nl": "compress folder {dir} into archive {out}.tar.gz",
+        "command": "tar -czvf archive.tar.gz my-project",
+        "confidence": 0.9500000000000001,
+        "is_destructive": false,
+        "explanation": "Creates a gzip-compressed tar archive from the specified directory.",
+        "slots": {
+          "dir": "my-project",
+          "out": "archive"
+        }
+      }
+    },
+    {
+      "query": "compress folder \"C:\\My Projects\\demo\" into archive backup.tar.gz",
+      "latency_ms": 40.974600007757545,
+      "translation": {
+        "action_id": "fs_compress_tar_gz",
+        "category": "FILESYSTEM",
+        "canonical_nl": "compress folder {dir} into archive {out}.tar.gz",
+        "command": "tar -czvf archive.tar.gz dist",
+        "confidence": 0.9500000000000001,
+        "is_destructive": false,
+        "explanation": "Creates a gzip-compressed tar archive from the specified directory.",
+        "slots": {
+          "out": "archive"
+        }
+      }
+    },
+    {
+      "query": "delete branch feature/old",
+      "latency_ms": 22.699199995258823,
+      "translation": {
+        "action_id": "git_discard_all_local_changes",
+        "category": "GIT",
+        "canonical_nl": "discard all uncommitted changes across working directory",
+        "command": "git reset --hard HEAD; git clean -fd",
+        "confidence": 0.6355477571487427,
+        "is_destructive": true,
+        "explanation": "Resets tracked files to HEAD and forcefully deletes all untracked files and folders.",
+        "slots": {
+          "branch": "feature/old"
+        }
+      }
+    },
+    {
+      "query": "delete branch",
+      "latency_ms": 18.92470000893809,
+      "translation": {
+        "action_id": "git_discard_all_local_changes",
+        "category": "GIT",
+        "canonical_nl": "discard all uncommitted changes across working directory",
+        "command": "git reset --hard HEAD; git clean -fd",
+        "confidence": 0.9038342475891114,
+        "is_destructive": true,
+        "explanation": "Resets tracked files to HEAD and forcefully deletes all untracked files and folders.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "download https://example.com/file?a=1&b=2",
+      "latency_ms": 57.94269999023527,
+      "translation": null
+    },
+    {
+      "query": "hello",
+      "latency_ms": 15.418799972394481,
+      "translation": null
+    },
+    {
+      "query": "what is the capital of France",
+      "latency_ms": 23.7131999747362,
+      "translation": null
+    },
+    {
+      "query": "explain what git reset does",
+      "latency_ms": 19.954599993070588,
+      "translation": {
+        "action_id": "git_discard_all_local_changes",
+        "category": "GIT",
+        "canonical_nl": "discard all uncommitted changes across working directory",
+        "command": "git reset --hard HEAD; git clean -fd",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Resets tracked files to HEAD and forcefully deletes all untracked files and folders.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "write a poem about docker",
+      "latency_ms": 21.633500000461936,
+      "translation": {
+        "action_id": "docker_exec_shell",
+        "category": "DOCKER",
+        "canonical_nl": "open interactive bash shell inside container {container}",
+        "command": "docker exec -it app /bin/bash",
+        "confidence": 0.584966778755188,
+        "is_destructive": false,
+        "explanation": "Spawns an interactive pseudo-TTY bash session in the container.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "what is the weather today",
+      "latency_ms": 23.21970000048168,
+      "translation": null
+    },
+    {
+      "query": "show disk space",
+      "latency_ms": 18.53040000423789,
+      "translation": {
+        "action_id": "sys_free_disk_space",
+        "category": "SYSTEM",
+        "canonical_nl": "check free disk space on all mounted drives in human readable format",
+        "command": "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID, VolumeName, @{N='Free(GB)';E={[math]::Round($_.FreeSpace/1GB, 2)}}, @{N='Used(GB)';E={[math]::Round(($_.Size - $_.FreeSpace)/1GB, 2)}}, @{N='Total(GB)';E={[math]::Round($_.Size/1GB, 2)}}, @{N='PercentFree';E={[math]::Round(($_.FreeSpace/$_.Size)*100, 1)}} | Format-Table -AutoSize",
+        "confidence": 0.99,
+        "is_destructive": false,
+        "explanation": "Reports available storage, used capacity, and mountpoints across all volumes.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "remove all docker images",
+      "latency_ms": 21.17949997773394,
+      "translation": {
+        "action_id": "docker_prune_images_only",
+        "category": "DOCKER",
+        "canonical_nl": "remove all unused and dangling docker images",
+        "command": "docker image prune -a -f",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Removes all docker images not referenced by any container.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "remove dangling docker images only",
+      "latency_ms": 21.26099998713471,
+      "translation": {
+        "action_id": "docker_prune_images_only",
+        "category": "DOCKER",
+        "canonical_nl": "remove all unused and dangling docker images",
+        "command": "docker image prune -a -f",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Removes all docker images not referenced by any container.",
+        "slots": {}
+      }
+    },
+    {
+      "query": "find log files older than 7 days and delete them",
+      "latency_ms": 31.48720000172034,
+      "translation": {
+        "action_id": "fs_find_delete_logs_older_30d",
+        "category": "FILESYSTEM",
+        "canonical_nl": "find all log files older than 30 days and delete them",
+        "command": "Get-ChildItem -Recurse -Filter *.log | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -Force",
+        "confidence": 0.99,
+        "is_destructive": true,
+        "explanation": "Searches recursively for *.log files with mtime > 30 days and removes them.",
+        "slots": {
+          "ext": "log"
+        }
+      }
+    }
+  ],
+  "model_metadata": {
+    "inputs": [
+      [
+        "input_ids",
+        [
+          "batch",
+          "sequence"
+        ],
+        "tensor(int64)"
+      ],
+      [
+        "attention_mask",
+        [
+          "batch",
+          "sequence"
+        ],
+        "tensor(int64)"
+      ]
+    ],
+    "outputs": [
+      [
+        "vector_256",
+        [
+          "batch",
+          256
+        ],
+        "tensor(float)"
+      ],
+      [
+        "embedding_768",
+        [
+          "batch",
+          768
+        ],
+        "tensor(float)"
+      ]
+    ]
+  },
+  "quantization_comparison": [
+    {
+      "action": "docker_cleanup_stopped_and_unused_images",
+      "cosine": 0.9862939119338989,
+      "fp32_norm": 1.0,
+      "fp32_finite": true
+    },
+    {
+      "action": "docker_prune_containers_only",
+      "cosine": 0.9924684762954712,
+      "fp32_norm": 1.0,
+      "fp32_finite": true
+    },
+    {
+      "action": "docker_prune_images_only",
+      "cosine": 0.9912919402122498,
+      "fp32_norm": 1.0,
+      "fp32_finite": true
+    },
+    {
+      "action": "docker_prune_system_all",
+      "cosine": 0.9896728992462158,
+      "fp32_norm": 1.0000001192092896,
+      "fp32_finite": true
+    },
+    {
+      "action": "docker_stop_all_containers",
+      "cosine": 0.9965239763259888,
+      "fp32_norm": 1.0,
+      "fp32_finite": true
+    },
+    {
+      "action": "docker_run_postgres",
+      "cosine": 0.9922536015510559,
+      "fp32_norm": 1.0,
+      "fp32_finite": true
+    },
+    {
+      "action": "docker_run_redis",
+      "cosine": 0.9921815395355225,
+      "fp32_norm": 1.0,
+      "fp32_finite": true
+    },
+    {
+      "action": "docker_logs_follow",
+      "cosine": 0.995929479598999,
+      "fp32_norm": 1.000000238418579,
+      "fp32_finite": true
+    },
+    {
+      "action": "docker_exec_shell",
+      "cosine": 0.9950016140937805,
+      "fp32_norm": 1.0,
+      "fp32_finite": true
+    },
+    {
+      "action": "docker_compose_up_detached",
+      "cosine": 0.9806641936302185,
+      "fp32_norm": 0.9999999403953552,
+      "fp32_finite": true
+    },
+    {
+      "action": "docker_compose_down_volumes",
+      "cosine": 0.9816051721572876,
+      "fp32_norm": 1.0000001192092896,
+      "fp32_finite": true
+    },
+    {
+      "action": "git_undo_last_commit_keep_staged",
+      "cosine": 0.9864556789398193,
+      "fp32_norm": 1.0,
+      "fp32_finite": true
+    }
+  ],
+  "elapsed_seconds": 12.716617199999746
+}

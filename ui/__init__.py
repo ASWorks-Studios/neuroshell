@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 # NeuroShell UI Layer
 from ui.app import NeuroShellUI
 from ui.themes import ThemeManager

@@ -48,8 +48,8 @@ permissions:
   contents: read
 
 env:
-  BUILDER_ID: https://github.com/abneeshsingh21/neuroshell/.github/workflows/release.yml@refs/heads/main
-  BUILD_TYPE: https://github.com/abneeshsingh21/neuroshell/buildtypes/cmake-native-v1
+  BUILDER_ID: https://github.com/ASWorks-Studios/neuroshell/.github/workflows/release.yml@refs/heads/main
+  BUILD_TYPE: https://github.com/ASWorks-Studios/neuroshell/buildtypes/cmake-native-v1
 
 jobs:
   build:

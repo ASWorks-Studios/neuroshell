@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Remote Execution with Local Safety (Phase 7, v5.15).
 
@@ -69,6 +69,17 @@ class RemoteTarget:
     host: str
     user: str = ""
     port: int = 0
+
+    def __post_init__(self):
+        # Dataclass construction is public too: it must not bypass parse() and
+        # turn a leading-dash destination into an SSH option (e.g. ProxyCommand).
+        valid_host = (isinstance(self.host, str)
+                      and (re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]*", self.host)
+                           or re.fullmatch(r"[0-9A-Fa-f]*:[0-9A-Fa-f:]+", self.host)))
+        valid_user = isinstance(self.user, str) and (not self.user or re.fullmatch(
+            r"[A-Za-z0-9._][A-Za-z0-9._-]*", self.user))
+        if not valid_host or not valid_user or type(self.port) is not int or not 0 <= self.port <= 65535:
+            raise ValueError("Invalid remote target")
 
     @classmethod
     def parse(cls, spec: str) -> RemoteTarget:
@@ -178,36 +189,37 @@ class RemoteExecutor:
 
     def gate(self, command: str) -> GateDecision:
         """All checks run locally; nothing has touched the network yet."""
+        from core.command_policy import CommandPlan, assess_command
         from intelligence.pii_scrubber import contains_secrets
 
-        decision = self.policy.evaluate(command)
-        if not decision.allowed:
+        try:
+            decision = assess_command(CommandPlan(command, ".", "ssh", source="remote"),
+                                      self.safety, self.policy)
+            outbound_secret = contains_secrets(command) if decision.allowed else False
+            needs_confirm = decision.needs_confirmation or outbound_secret
+            reason = decision.reason
+            if outbound_secret and not decision.needs_confirmation:
+                reason = "Command appears to contain a secret that would be transmitted to the remote host"
+            return GateDecision(
+                allowed=decision.allowed,
+                needs_confirmation=needs_confirm,
+                risk_level=decision.risk_level,
+                reason=reason,
+                outbound_secret=outbound_secret,
+            )
+        except Exception:
+            # Lazy assessor construction and outbound scanning must fail closed too.
             return GateDecision(allowed=False, risk_level="BLOCKED",
-                                reason=f"Corporate policy: {decision.reason}")
-
-        result = self.safety.check(command)
-        risk = result.risk_level.value
-        if result.should_block:
-            return GateDecision(allowed=False, risk_level=risk,
-                                reason=result.reason)
-
-        needs_confirm = (result.needs_confirmation
-                         or decision.requires_confirmation
-                         or risk == "DANGER")
-        return GateDecision(
-            allowed=True,
-            needs_confirmation=needs_confirm,
-            risk_level=risk,
-            reason=result.reason,
-            outbound_secret=contains_secrets(command),
-        )
+                                reason="Unable to assess remote command safety")
 
     # ── execution ──────────────────────────────────────────
 
     def execute(self, command: str, confirmed: bool = False) -> RemoteResult:
         """Gate locally, then run over SSH. `confirmed=True` approves a
         command previously reported as needs_confirmation."""
-        command = (command or "").strip()
+        if not isinstance(command, str) or type(confirmed) is not bool:
+            return RemoteResult(command="", error="invalid command or confirmation")
+        command = command.strip()
         res = RemoteResult(command=command)
         if not command:
             res.error = "empty command"
@@ -223,18 +235,28 @@ class RemoteExecutor:
                           "reason": gate.reason})
             return res
 
-        if gate.needs_confirmation and not confirmed:
+        if (gate.needs_confirmation or gate.outbound_secret) and not confirmed:
             res.error = "confirmation required"
             self._record({"event": "remote_confirmation_required",
                           "target": self.target.label, "command": command,
-                          "risk": gate.risk_level})
+                          "risk": gate.risk_level,
+                          "outbound_secret": gate.outbound_secret})
             return res
 
+        from core.scope_client import require_scope
+        try:
+            require_scope('unconfined', 'remote shell commands and SSH transports')
+        except PermissionError as exc:
+            res.error = str(exc)
+            self._record({'event': 'remote_refused_scope', 'target': self.target.label, 'command': command,
+                          'reason': res.error})
+            return res
         argv = self._build_argv(command)
-        start = time.time()
+        start = time.monotonic()
         try:
             proc = subprocess.run(
                 argv, capture_output=True, text=True,
+                stdin=subprocess.DEVNULL,
                 timeout=self.command_timeout,
             )
             res.exit_code = proc.returncode
@@ -252,13 +274,13 @@ class RemoteExecutor:
             self._record({"event": "remote_error", "target": self.target.label,
                           "command": command, "error": res.error})
             return res
-        res.duration_ms = (time.time() - start) * 1000.0
+        res.duration_ms = (time.monotonic() - start) * 1000.0
         res.executed = res.error == ""
 
-        # Inbound DLP: scrub secrets locally before they reach the terminal.
+        # Inbound DLP: bound output before regex scanning, then scrub secrets locally.
         from intelligence.pii_scrubber import scrub
-        res.stdout = scrub(raw_out or "")[:MAX_OUTPUT_CHARS]
-        res.stderr = scrub(raw_err or "")[:MAX_OUTPUT_CHARS]
+        res.stdout = scrub((raw_out or "")[:MAX_OUTPUT_CHARS])[:MAX_OUTPUT_CHARS]
+        res.stderr = scrub((raw_err or "")[:MAX_OUTPUT_CHARS])[:MAX_OUTPUT_CHARS]
 
         self._record({"event": "remote_executed" + ("_confirmed" if confirmed else ""),
                       "target": self.target.label, "command": command,
@@ -297,7 +319,8 @@ class RemoteExecutor:
             os.chmod(CONTROL_DIR, 0o700)
         except OSError:
             pass
-        return str(CONTROL_DIR / "%r@%h:%p")
+        # %C is a short SHA-1 hash of %l%h%p%r: avoids POSIX sun_path limits and Windows ':' restrictions.
+        return str(CONTROL_DIR / "%C")
 
     def _build_argv(self, command: str) -> list[str]:
         if self._transport_argv is not None:
@@ -315,6 +338,7 @@ class RemoteExecutor:
         ]
         if self.target.port:
             argv += ["-p", str(self.target.port)]
+        argv.append("--")
         argv.append(self.target.ssh_destination())
         # Remote side gets ONE argument: the exact vetted command string.
         argv.append(command)
@@ -322,7 +346,8 @@ class RemoteExecutor:
 
     def _record(self, event: dict) -> None:
         try:
-            self.audit.record(event)
+            from intelligence.pii_scrubber import scrub_dict
+            self.audit.record(scrub_dict(event))
         except Exception:
             pass  # audit failure must never break execution
 
@@ -361,17 +386,22 @@ def _looks_like_shell(text: str) -> bool:
     return bool(re.search(r"[|;&><$/\\]|^\w+=[^ ]", text))
 
 
+_CACHED_TRANSLATOR = None
+
+
 def _translate_local(text: str) -> str | None:
-    """Local NL → command translation. Returns None when unavailable."""
+    """Local NL → command translation (lazily cached to avoid 2s ONNX reload per prompt)."""
+    global _CACHED_TRANSLATOR
     try:
-        from config import load_config
-        from core.context import ContextManager
-        from core.history import HistoryStore
-        from intelligence.translator import Translator
-        from llm.client import LLMClient
-        cfg = load_config()
-        translator = Translator(LLMClient(cfg), ContextManager(cfg), HistoryStore())
-        result = translator.translate(text)
+        if _CACHED_TRANSLATOR is None:
+            from config import load_config
+            from core.context import ContextManager
+            from core.history import HistoryStore
+            from intelligence.translator import Translator
+            from llm.client import LLMClient
+            cfg = load_config()
+            _CACHED_TRANSLATOR = Translator(LLMClient(cfg), ContextManager(cfg), HistoryStore())
+        result = _CACHED_TRANSLATOR.translate(text)
         if result and result.command and result.command.strip() != text.strip():
             return result.command.strip()
     except Exception:

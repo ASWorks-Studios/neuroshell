@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell History Store — Production Grade
 SQLite-backed storage with FTS5 full-text search, analytics, auto-cleanup,
@@ -9,6 +9,7 @@ export/import, and comprehensive session management.
 import csv
 import io
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -84,6 +85,7 @@ class HistoryStore:
         self._local = threading.local()
         self._all_conns: set[sqlite3.Connection] = set()
         self._conns_lock = threading.Lock()
+        self._write_lock = threading.RLock()
         self._init_db()
 
     @property
@@ -96,13 +98,15 @@ class HistoryStore:
 
     def _get_conn(self) -> sqlite3.Connection:
         if not hasattr(self._local, "conn") or self._local.conn is None:
-            conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+            # Queries remain thread-local. Permit the shutdown thread to close
+            # connections after workers have stopped, including on Windows.
+            conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA cache_size=-8000")    # 8MB cache
             conn.execute("PRAGMA temp_store=MEMORY")
-            conn.execute("PRAGMA mmap_size=268435456")  # 256MB mmap
+            conn.execute("PRAGMA mmap_size=16777216")   # 16MB bounded mmap per connection
             self._local.conn = conn
             with self._conns_lock:
                 self._all_conns.add(conn)
@@ -249,9 +253,29 @@ class HistoryStore:
     # Commands
     # ═══════════════════════════════════════════════════════
 
+    @staticmethod
+    def _scrub_secret_text(text: str) -> str:
+        """Best-effort DLP scrubbing so raw secrets are not persisted in SQLite history."""
+        if not text:
+            return text
+        try:
+            from intelligence.pii_scrubber import scrub
+            return scrub(text)
+        except Exception:
+            return text
+
     def add_command(self, record: CommandRecord) -> int:
         """Store a command execution record with FTS indexing."""
         conn = self._get_conn()
+        with self._write_lock, conn:
+            return self._insert_command(conn, record)
+
+    def _insert_command(self, conn: sqlite3.Connection, record: CommandRecord) -> int:
+        """Insert within the caller's transaction, including full-text indexing."""
+        safe_cmd = self._scrub_secret_text(record.command)
+        safe_stdout = self._scrub_secret_text(record.stdout_preview[:self.MAX_PREVIEW_LENGTH])[:self.MAX_PREVIEW_LENGTH]
+        safe_stderr = self._scrub_secret_text(record.stderr_preview[:self.MAX_PREVIEW_LENGTH])[:self.MAX_PREVIEW_LENGTH]
+        safe_nl = self._scrub_secret_text(record.original_nl)
         cursor = conn.execute("""
             INSERT INTO commands (
                 command, exit_code, stdout_preview, stderr_preview,
@@ -260,13 +284,13 @@ class HistoryStore:
                 original_nl, tags, resources_json, pid
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            record.command, record.exit_code,
-            record.stdout_preview[:self.MAX_PREVIEW_LENGTH],
-            record.stderr_preview[:self.MAX_PREVIEW_LENGTH],
+            safe_cmd, record.exit_code,
+            safe_stdout,
+            safe_stderr,
             record.cwd, record.shell, record.duration_ms,
             record.timestamp or time.time(), record.session_id,
             record.intent, record.source, record.context_hash,
-            int(record.was_ai_translated), record.original_nl,
+            int(record.was_ai_translated), safe_nl,
             record.tags, record.resources_json, record.pid,
         ))
 
@@ -276,11 +300,10 @@ class HistoryStore:
             conn.execute("""
                 INSERT INTO commands_fts(rowid, command, original_nl, cwd, tags)
                 VALUES (?, ?, ?, ?, ?)
-            """, (row_id, record.command, record.original_nl, record.cwd, record.tags))
+            """, (row_id, safe_cmd, safe_nl, record.cwd, record.tags))
         except sqlite3.OperationalError:
             pass  # FTS5 not available
 
-        conn.commit()
         return row_id
 
     def search_commands(self, query: str, limit: int = 20) -> list[CommandRecord]:
@@ -339,15 +362,24 @@ class HistoryStore:
         return [self._row_to_record(r) for r in rows]
 
     def tag_command(self, command_id: int, tag: str):
-        """Add a tag to a command."""
+        """Add a tag to a command atomically with FTS5 synchronization."""
         conn = self._get_conn()
-        row = conn.execute("SELECT tags FROM commands WHERE id = ?", (command_id,)).fetchone()
-        if row:
-            existing = row["tags"]
-            tags = set(existing.split(",")) if existing else set()
-            tags.add(tag)
-            conn.execute("UPDATE commands SET tags = ? WHERE id = ?", (",".join(tags), command_id))
-            conn.commit()
+        with self._write_lock, conn:
+            row = conn.execute("SELECT * FROM commands WHERE id = ?", (command_id,)).fetchone()
+            if row:
+                existing = row["tags"]
+                tags = set(existing.split(",")) if existing else set()
+                tags.add(tag)
+                updated = ",".join(sorted(tags))
+                # External-content FTS tables do not observe SQL UPDATEs.
+                try:
+                    conn.execute("INSERT INTO commands_fts(commands_fts, rowid, command, original_nl, cwd, tags) VALUES('delete', ?, ?, ?, ?, ?)",
+                                 (command_id, row['command'], row['original_nl'], row['cwd'], existing))
+                    conn.execute("INSERT INTO commands_fts(rowid, command, original_nl, cwd, tags) VALUES(?, ?, ?, ?, ?)",
+                                 (command_id, row['command'], row['original_nl'], row['cwd'], updated))
+                except sqlite3.OperationalError:
+                    pass  # FTS5 unavailable: LIKE search still uses the updated tags.
+                conn.execute("UPDATE commands SET tags = ? WHERE id = ?", (updated, command_id))
 
     # ═══════════════════════════════════════════════════════
     # Analytics
@@ -508,14 +540,18 @@ class HistoryStore:
 
         return dict(row) if row else None
 
+    @staticmethod
+    def _escape_like(term: str) -> str:
+        return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
     def find_fix_fuzzy(self, error_message: str, limit: int = 3) -> list[dict]:
         """Find similar error fixes using substring matching."""
         conn = self._get_conn()
         words = [w for w in error_message.split()[:5] if len(w) > 3]
         if not words:
             return []
-        conditions = " AND ".join("error_message LIKE ?" for _ in words)
-        params = [f"%{w}%" for w in words] + [limit]
+        conditions = " AND ".join("error_message LIKE ? ESCAPE '\\'" for _ in words)
+        params = [f"%{self._escape_like(w)}%" for w in words] + [limit]
 
         # S608 false positive: `conditions` is built exclusively from `?`
         # placeholders; user data only flows through bound parameters.
@@ -532,33 +568,33 @@ class HistoryStore:
 
     def store_fix(self, error_pattern: str, error_message: str,
                   fix_command: str, source: str = "llm"):
-        """Store a successful error fix."""
+        """Store a successful error fix atomically."""
         conn = self._get_conn()
-        existing = conn.execute(
-            "SELECT id FROM error_fixes WHERE error_pattern = ? AND fix_command = ?",
-            (error_pattern, fix_command)
-        ).fetchone()
+        with self._write_lock, conn:
+            existing = conn.execute(
+                "SELECT id FROM error_fixes WHERE error_pattern = ? AND fix_command = ?",
+                (error_pattern, fix_command)
+            ).fetchone()
 
-        if existing:
-            conn.execute(
-                "UPDATE error_fixes SET success_count = success_count + 1, last_used = ? WHERE id = ?",
-                (time.time(), existing["id"])
-            )
-        else:
-            conn.execute("""
-                INSERT INTO error_fixes (error_pattern, error_message, fix_command, last_used, source)
-                VALUES (?, ?, ?, ?, ?)
-            """, (error_pattern, error_message, fix_command, time.time(), source))
-        conn.commit()
+            if existing:
+                conn.execute(
+                    "UPDATE error_fixes SET success_count = success_count + 1, last_used = ? WHERE id = ?",
+                    (time.time(), existing["id"])
+                )
+            else:
+                conn.execute("""
+                    INSERT INTO error_fixes (error_pattern, error_message, fix_command, last_used, source)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (error_pattern, self._scrub_secret_text(error_message), self._scrub_secret_text(fix_command), time.time(), source))
 
     def mark_fix_failed(self, error_pattern: str, fix_command: str):
         """Mark a fix as failed."""
         conn = self._get_conn()
-        conn.execute("""
-            UPDATE error_fixes SET failure_count = failure_count + 1
-            WHERE error_pattern = ? AND fix_command = ?
-        """, (error_pattern, fix_command))
-        conn.commit()
+        with self._write_lock, conn:
+            conn.execute("""
+                UPDATE error_fixes SET failure_count = failure_count + 1
+                WHERE error_pattern = ? AND fix_command = ?
+            """, (error_pattern, fix_command))
 
     # ═══════════════════════════════════════════════════════
     # Aliases
@@ -722,36 +758,45 @@ class HistoryStore:
         writer = csv.writer(output)
         writer.writerow(rows[0].keys())
         for row in rows:
-            writer.writerow(tuple(row))
+            sanitized_row = tuple(
+                ("'" + val) if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r") else val
+                for val in row
+            )
+            writer.writerow(sanitized_row)
 
         Path(filepath).write_text(output.getvalue(), encoding="utf-8")
         return len(rows)
 
     def import_json(self, filepath: Path) -> int:
-        """Import commands from JSON. Returns number of records imported."""
+        """Validate and import a whole history file atomically, retaining metadata."""
         data = json.loads(Path(filepath).read_text(encoding="utf-8"))
-        count = 0
+        if not isinstance(data, list) or len(data) > self.MAX_EXPORT_RECORDS:
+            raise ValueError(f"History must be an array of at most {self.MAX_EXPORT_RECORDS} records")
+        records = []
+        defaults = CommandRecord(source="imported").to_dict()
+        defaults.pop('id')
+        for index, item in enumerate(data):
+            if not isinstance(item, dict) or not isinstance(item.get('command'), str) or not item['command'].strip():
+                raise ValueError(f"History record {index + 1} needs a nonempty command string")
+            values = {key: item.get(key, default) for key, default in defaults.items()}
+            for key, default in defaults.items():
+                value = values[key]
+                if isinstance(default, str):
+                    valid = isinstance(value, str)
+                elif key == 'was_ai_translated':
+                    valid = isinstance(value, (bool, int)) and value in (False, True)
+                elif key in {'duration_ms', 'timestamp'}:
+                    valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
+                else:
+                    valid = type(value) is int
+                if not valid:
+                    raise ValueError(f"Invalid {key} in history record {index + 1}")
+            records.append(CommandRecord(**values))
         conn = self._get_conn()
         with conn:
-            for item in data:
-                record = CommandRecord(
-                    command=item.get("command", ""),
-                    exit_code=item.get("exit_code", 0),
-                    stdout_preview=item.get("stdout_preview", ""),
-                    stderr_preview=item.get("stderr_preview", ""),
-                    cwd=item.get("cwd", ""),
-                    shell=item.get("shell", ""),
-                    duration_ms=item.get("duration_ms", 0),
-                    timestamp=item.get("timestamp", time.time()),
-                    session_id=item.get("session_id", ""),
-                    intent=item.get("intent", ""),
-                    source=item.get("source", "imported"),
-                    was_ai_translated=item.get("was_ai_translated", False),
-                    original_nl=item.get("original_nl", ""),
-                )
-                self.add_command(record)
-                count += 1
-        return count
+            for record in records:
+                self._insert_command(conn, record)
+        return len(records)
 
     def export_text(self, filepath: Path, limit: int = None) -> int:
         """Export command history as plain text (one command per line). Returns count."""
@@ -802,31 +847,30 @@ class HistoryStore:
         cutoff = time.time() - (days * 86400)
         conn = self._get_conn()
 
-        # Delete old commands
-        cursor = conn.execute("DELETE FROM commands WHERE timestamp < ?", (cutoff,))
-        deleted = cursor.rowcount
+        with self._write_lock:
+            with conn:
+                # Delete old commands
+                cursor = conn.execute("DELETE FROM commands WHERE timestamp < ?", (cutoff,))
+                deleted = cursor.rowcount
 
-        # Delete old feedback
-        conn.execute("DELETE FROM feedback WHERE timestamp < ?", (cutoff,))
+                # Delete old feedback
+                conn.execute("DELETE FROM feedback WHERE timestamp < ?", (cutoff,))
 
-        # Delete old snapshots (shorter retention)
-        snap_cutoff = time.time() - (7 * 86400)  # 7 days for snapshots
-        conn.execute("DELETE FROM undo_snapshots WHERE timestamp < ?", (snap_cutoff,))
+                # Delete old snapshots (shorter retention)
+                snap_cutoff = time.time() - (7 * 86400)  # 7 days for snapshots
+                conn.execute("DELETE FROM undo_snapshots WHERE timestamp < ?", (snap_cutoff,))
 
-        # Rebuild FTS index
-        try:
-            conn.execute("INSERT INTO commands_fts(commands_fts) VALUES('rebuild')")
-        except sqlite3.OperationalError:
-            pass
+                # Rebuild FTS index
+                try:
+                    conn.execute("INSERT INTO commands_fts(commands_fts) VALUES('rebuild')")
+                except sqlite3.OperationalError:
+                    pass
 
-        # Commit deletions before vacuuming
-        conn.commit()
-
-        # Vacuum to reclaim space
-        try:
-            conn.execute("VACUUM")
-        except sqlite3.OperationalError:
-            pass
+            # Vacuum to reclaim space outside explicit transaction
+            try:
+                conn.execute("VACUUM")
+            except sqlite3.OperationalError:
+                pass
 
         return deleted
 
@@ -892,7 +936,7 @@ class HistoryStore:
         }
 
     def close(self):
-        """Close database connection across all threads."""
+        """Close all thread-local connections after the owner stops its workers."""
         with self._conns_lock:
             for c in list(self._all_conns):
                 try:

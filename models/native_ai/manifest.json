@@ -1,0 +1,23 @@
+{
+  "schema_version": 2,
+  "encoding": {
+    "dimension": 384,
+    "max_tokens": 128,
+    "output": "sentence_embedding",
+    "normalization": "l2",
+    "encoder": "bge-small-en-v1.5-int8",
+    "query_normalization": "slots-v2"
+  },
+  "provenance": "neuroshell-standard-5.18.0-bge-coder05b-v2",
+  "files": {
+    "action_vectors.db": "c788cd14f173fbcc6284a27069c598d1f495a969835a0e6ad462ee6a67286876",
+    "bge_small_int8.onnx": "7907358b4675aa4b6aa5148bc1fb09631b3ad97cea034eb26604c96f1f119380",
+    "canonical_recipes.json": "4ce8abdc4d31fd1ed6fa6e7b94e954f6add80aad376739796fa0873f782c373a",
+    "vocab.txt": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"
+  },
+  "slm_files": {
+    "neuroshell-coder-0.5b-q4_k_m.gguf": "a0794280484aba98416eee7d7b2c182fc0bbfa9e62ba4443573ffc22e26d1eb2",
+    "neuroshell-explain-lora.gguf": "2b592718a925da7727f775c6b3178851c20bd11e6e4dc2f3ae3ccce2ef752cef",
+    "neuroshell-fixer-lora.gguf": "db8f869c8dbaed574644c8c395089a3918cd4c6433595aa845a4d75cb6585c80"
+  }
+}

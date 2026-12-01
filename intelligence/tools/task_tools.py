@@ -1,19 +1,15 @@
-# Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+"""Inert compatibility endpoint for the retired background-agent tool."""
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from intelligence.tasks.task_manager import TaskManager
 from intelligence.tools.base_tool import BaseTool
+
+MESSAGE = "Autonomous worker agents are retired. No task was started or changed."
 
 
 class TaskSystemTool(BaseTool):
-    """
-    Sub-agent tool to interact with the background async task manager queue.
-    Supports dispatching, listing, and halting worker agents.
-    """
-    def __init__(self, task_manager: TaskManager):
-        self.tm = task_manager
+    def __init__(self, task_manager=None):
+        pass
 
     @property
     def name(self) -> str:
@@ -21,51 +17,14 @@ class TaskSystemTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return "Dispatch and manage background autonomous worker swarms."
+        return MESSAGE
 
     @property
     def input_schema(self) -> dict[str, Any]:
-        return {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "description": "Action: 'create', 'list', 'status', 'stop'"
-                },
-                "goal": {
-                    "type": "string",
-                    "description": "Required if action is 'create'."
-                },
-                "task_id": {
-                    "type": "string",
-                    "description": "Required if action is 'status' or 'stop'."
-                }
-            },
-            "required": ["action"]
-        }
+        return {"type": "object", "properties": {}, "additionalProperties": False}
 
     def can_use_tool(self, **kwargs) -> bool:
-        return True
+        return False
 
     async def call(self, **kwargs) -> AsyncGenerator[dict[str, Any], None]:
-        action = kwargs.get("action")
-
-        yield {"type": "progress", "message": f"Task System -> {action}..."}
-
-        try:
-            if action == "create":
-                task_id = await self.tm.create_task(kwargs.get("goal", ""))
-                yield {"type": "result", "data": {"task_id": task_id, "status": "Dispatched"}}
-            elif action == "list":
-                tasks = await self.tm.list_tasks()
-                yield {"type": "result", "data": tasks}
-            elif action == "status":
-                status = await self.tm.get_task(kwargs.get("task_id", ""))
-                yield {"type": "result", "data": status}
-            elif action == "stop":
-                await self.tm.stop_task(kwargs.get("task_id", ""))
-                yield {"type": "result", "data": {"message": "Stopped task"}}
-            else:
-                yield {"type": "error", "message": "Invalid action"}
-        except Exception as e:
-            yield {"type": "error", "message": str(e)}
+        yield {"type": "error", "message": MESSAGE}

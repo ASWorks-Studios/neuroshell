@@ -6,6 +6,85 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased] — local-first release candidate
+
+This section describes the current source candidate, not a published version or
+marketplace approval. The version remains 5.18.0 pending a deliberate release.
+Historical entries below record earlier claims and may describe retired paths;
+[the current launch assessment](docs/GLOBAL_LAUNCH_READINESS_2026_11_11.md)
+supersedes availability, certification and performance claims.
+
+### Added — Dual-Engine v2 Offline AI Stack & Enhancements #1–#6
+
+- **Dual-Engine v2 Offline AI Models (`models/native_ai/`, `manifest.json` v2):**
+  - Replaced legacy embedding assets with fine-tuned **Tier-1 `BAAI/bge-small-en-v1.5` INT8 ONNX** (`bge_small_int8.onnx`, 33,802,239 bytes, `384-d` L2-normalized, 128 tokens, `slots-v2` normalization) indexed over **`314` cross-ecosystem actions** (`1,152` English templates).
+  - Added lazy on-device **Tier-2 `Qwen/Qwen2.5-Coder-0.5B-Instruct` (`Q4_K_M`, SFT + 978-pair reference-cached DPO)** (`neuroshell-coder-0.5b-q4_k_m.gguf`, 397,807,616 bytes) served locally via `ggml-org/llama.cpp b12785` CPU x86_64 (`bin/llama/`) with automatic idle unloading (`slm_idle_timeout_s = 180`, `0 MB` idle RAM).
+- **Enhancement #1 — Argument/Number Fidelity Guard & SFT+DPO v2 (`intelligence/local_slm.py`, `intelligence/native_engine.py`):**
+  - Added `verify_argument_fidelity()` and zero-latency `_deterministic_count_repair()` to preserve numeric limits, ports, counts, and extensions from English requests into generated commands.
+  - Added unresolved `{slot}` placeholder and `<= 190`-character filtering on Tier-1 RAG hints injected into Tier-2 prompts.
+- **Enhancement #2 — Compact `r=8` 0 ms Hot-Swappable Multi-LoRAs, Spinner & Provenance Badges (`intelligence/local_slm.py`, `cpp_engine/launcher/main.cpp`):**
+  - Integrated compact `r=8` adapters (`neuroshell-fixer-lora.gguf` & `neuroshell-explain-lora.gguf`, 2,176,416 bytes each) loaded with `--lora fixer,explain --lora-init-without-apply` and switched in `0 ms` via `POST /lora-adapters` under the same `llama-server` PID.
+  - Added animated TTY `ScopedSpinner` and provenance/latency badges (`[Rule · Xms]`, `[Cached · Xms]`, `[BGE-Small · Xms]`, `[Coder-0.5B · X.Xs]`, `[Coder-0.5B Plan · X.Xs]`) in the native C++20 host.
+- **Enhancement #3 — 314-Action 5-Ecosystem Catalog (`scripts/train/expand_5ecosystem_catalog_v2.py`):**
+  - Expanded `scripts/train/action_catalog.json` from `134` to `314` AST-validated actions spanning PowerShell 5.1/7, Windows CMD, Linux Bash, macOS Zsh, and Git + GitHub CLI (`gh`) across 9 categories (`GIT`, `FILESYSTEM`, `SYSTEM`, `NETWORK`, `POLYGLOT_DEV`, `DOCKER`, `SYSADMIN_CORE`, `K8S`, `PROCESS`).
+- **Enhancement #4 — Zero-Subprocess Workspace Context Snapshot (`intelligence/workspace_snapshot.py`):**
+  - Added `build_workspace_context()` producing a bounded `< 60`-token (`<= 240`-char) prompt summary with stack detection (`python`/`node`/`rust`/`go`/`cpp`/`docker`), `.git/HEAD` branch, up to 8 non-secret directory entries (excluding `.env`, keys, tokens, credentials), and last failed command context without spawning subprocesses.
+- **Enhancement #5 — Interactive `[y]/[e]/[x]/[n]` Review & Personal Semantic Cache (`intelligence/personal_cache.py`, `core/ipc_server.py`, `cpp_engine/launcher/`):**
+  - Added `[y] Run  [e] Edit  [x] Explain  [n] Cancel` interactive confirmation in `NeuroShell.exe` with pre-execution `assess_command` re-checks on user edits and offline Explainer LoRA explanations via `[x]`.
+  - Added thread-safe SQLite `learned_translations` cache in `~/.neuroshell/history.db` supporting exact matches and `384-d` cosine similarity (`>= 0.92`) with strict numeric/filename/extension guards and destructive-command exclusion.
+  - Added JSON-RPC 2.0 IPC methods: `explain_command`, `assess_command`, and `record_translation`.
+- **Enhancement #6 — Safe Multi-Step English Pipeline Planner (`intelligence/local_slm.py`, `intelligence/translator.py`, `cpp_engine/launcher/`):**
+  - Added `_PLANNER_SYSTEM`, `_PLANNER_GBNF`, `LocalSLMEngine.plan_steps()` (`2–4` steps), `Translator._translate_multi_step()`, per-step OS/fidelity/safety validation with forced `needs_confirmation: true`, C++ `TranslationStep` decoding, numbered plan card UI, pre-flight `BlastRadiusGate`/`ValidateCommandScope`, and stop-on-first-failure step execution.
+
+### Changed
+
+- Narrowed the supported product to a local-first Windows/Linux developer
+  terminal with Dual-Engine v2 on-device translation (`Tier-1 BGE-Small INT8 ONNX`
+  + lazy `Tier-2 Qwen2.5-Coder-0.5B Q4_K_M Multi-LoRA`) and assessed execution.
+- Retired hosted inference, autonomous/cloud `AgentPlanner` & Swarm workflows,
+  cyber automation, browser HTTP/WebSocket execution, Tk GUI, conversational
+  scheduling, and in-process Python plugins from the supported product.
+- Added candidate runtime-bundle validation and offline bootstrap tooling;
+  package-manager manifests remain review templates rather than certified channels.
+- Updated official repository references to `ASWorks-Studios/neuroshell` and
+  documented the application and model-pack distribution as **Powered by ASWorks**,
+  preserving original and third-party attribution.
+- Overhauled root and `docs/` living documentation (`README.md`, `USER_GUIDE.md`,
+  `COMMAND_REFERENCE.md`, `FULL_FEATURE_CATALOG.md`, `ARCHITECTURE_AND_SAFETY.md`,
+  `CONFIGURATION_AND_TROUBLESHOOTING.md`, `MODEL_PROVENANCE.md`, `PRODUCTION.md`,
+  `THIRD_PARTY_NOTICES.md`, `help/help_system.py`) to accurately reflect Dual-Engine v2
+  behavior, verified metrics, and remaining production gates.
+
+### Fixed
+
+- Bound spawned `llama-server.exe` inference workers to a Win32 Job Object
+  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on Windows so zero orphan background
+  processes remain after host exit or idle shutdown.
+- Added automatic stale IPC daemon detection/recycling when upgraded host binaries
+  connect to an older background daemon missing required capabilities or model state.
+- Filtered unresolved `{slot}` templates and oversized recipes out of RAG few-shot
+  examples and enforced single-command / cross-OS / PowerShell 5.1 AST validation.
+- Removed all references to retired legacy neural embedding models across source,
+  tests, provenance manifests, notices, and documentation.
+
+### Verified (Local Windows x64 Development Candidate, 2026-11-27)
+
+- Full Python + native host test suite (`NEUROSHELL_TEST_HOST=NeuroShell.exe`): **`3,169 passed, 88 skipped, 0 failed`** (`ctest`: **`4/4` passed**).
+- Tier-1 `bge_small_int8.onnx` benchmark (`scripts/train/benchmark_inference.py`): **`314/314` canonical**, **`4.65 ms` median** (`6.47 ms` p95).
+- Request & catalog constraint evaluation (`scripts/evaluate_requests.py`): **`260/260`** requests and **`5,024/5,024`** catalog constraint checks.
+- Tier-2 5-ecosystem SLM + Multi-LoRA evaluation (`scripts/evaluate_slm_5ecosystems.py`): **`15/15` translations**, **`3/3` fixer**, **`2/2` explain**, `hotswap_active: true`, `same_server_pid_across_loras: true`, **`510.07 MB` peak WS** (**`197.42 MB` Private**), `0` orphan processes after shutdown.
+- Execution & runtime qualification gates: `verify_native_execution.py` (**`24/24`**), `verify_english_execution.py` (**`125/125`**), `qualify_supported_runtime.py` (`314` actions, `passed: true`).
+- Lint, strict type checks (`13` core modules, debt `6 <= 112`), and packaging version consistency (`13` declarations on `5.18.0`): **`0` errors**.
+
+### Release gates
+
+Production publication remains **NO-GO** until model/data rights, signing,
+private-runtime distribution and fresh-machine installation, upgrade, uninstall,
+terminal lifecycle and applicable marketplace review are qualified. Source
+synchronization or a locally built unsigned candidate does not satisfy those gates.
+
+---
+
 ## [5.18.0] — 2026-08-30
 
 ### Added — Phase 10: Distribution & Supply Chain
@@ -624,6 +703,6 @@ verified pipeline (design + runbook: `docs/UPDATE_SECURITY.md`):
 
 ---
 
-[4.2.0]: https://github.com/abneeshsingh21/neuroshell/compare/v4.1.0...v4.2.0
-[4.1.0]: https://github.com/abneeshsingh21/neuroshell/compare/v4.0.0...v4.1.0
-[4.0.0]: https://github.com/abneeshsingh21/neuroshell/releases/tag/v4.0.0
+[4.2.0]: https://github.com/ASWorks-Studios/neuroshell/compare/v4.1.0...v4.2.0
+[4.1.0]: https://github.com/ASWorks-Studios/neuroshell/compare/v4.0.0...v4.1.0
+[4.0.0]: https://github.com/ASWorks-Studios/neuroshell/releases/tag/v4.0.0

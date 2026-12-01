@@ -1,5 +1,9 @@
 # NeuroShell WASM Plugin Runtime
 
+> **Current checkpoint:** [legacy Python plugin retirement](PYTHON_PLUGIN_RETIREMENT_AUDIT_2026_11_10.md).
+> In-process Python extensions and `/plugins` are retired; plugin files and trust
+> records are preserved. The separate WASM runtime and MCP/IDE qualification remain open.
+
 NeuroShell plugins are **WebAssembly/WASI modules** executed inside a
 capability-scoped sandbox (wasmtime embedding). Unlike classic shell
 plugins, a NeuroShell plugin has **zero ambient authority**:

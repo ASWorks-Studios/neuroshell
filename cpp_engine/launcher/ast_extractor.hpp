@@ -185,7 +185,8 @@ public:
         };
         for (const auto& pfx : prefixes) {
             std::string lowerQ = query;
-            std::transform(lowerQ.begin(), lowerQ.end(), lowerQ.begin(), ::tolower);
+            std::transform(lowerQ.begin(), lowerQ.end(), lowerQ.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (lowerQ.rfind(pfx, 0) == 0) {
                 query = query.substr(pfx.length());
                 break;

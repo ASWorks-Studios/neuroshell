@@ -6,9 +6,10 @@ and Git lifecycle operations.
 
 from __future__ import annotations
 
+import platform
 import re
-from typing import Optional
 
+from core.shell_syntax import shell_name
 
 DEV_PATTERNS = [
     # Polyglot Execution
@@ -40,16 +41,32 @@ DEV_PATTERNS = [
     # Network Administration & Device Discovery
     (r"^(?:find|discover|show|list|get)\s+(?:all\s+)?(?:other\s+)?(?:ip\s+address(?:es)?|ips|devices|hosts)\s+(?:connected\s+to|on|in)\s+(?:my\s+)?(?:network|wifi|lan)$", "arp -a"),
     (r"^(?:scan|discover)\s+(?:my\s+)?local\s+network$", "arp -a"),
-    (r"^(?:show|get|what\s+is)\s+(?:my\s+)?(?:ip\s+address|local\s+ip)$", "ipconfig"),
+    (r"^(?:show|get|what\s+is)\s+(?:my\s+)?(?:ip\s+address|local\s+ip)$", "__LOCAL_IP__"),
+]
+
+_COMPILED_DEV_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(pattern, re.IGNORECASE), template) for pattern, template in DEV_PATTERNS
 ]
 
 
-def translate_dev_intent(query: str) -> Optional[str]:
+def _local_ip_command(shell: str | None = None) -> str:
+    sys_name = platform.system()
+    dialect = shell_name(shell, sys_name) if shell else ("powershell" if sys_name == "Windows" else "bash")
+    if dialect in {"powershell", "pwsh", "cmd"}:
+        return "ipconfig"
+    if sys_name == "Darwin" or dialect == "zsh":
+        return "ifconfig"
+    return "ip a"
+
+
+def translate_dev_intent(query: str, *, shell: str | None = None) -> str | None:
     """Translate a plain-English developer intent into a command."""
     q = query.strip()
-    for pattern, template in DEV_PATTERNS:
-        m = re.match(pattern, q, re.IGNORECASE)
+    for compiled, template in _COMPILED_DEV_PATTERNS:
+        m = compiled.match(q)
         if m:
+            if template == "__LOCAL_IP__":
+                return _local_ip_command(shell)
             groups = m.groups()
             if groups:
                 return template.format(*groups)

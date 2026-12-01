@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Live Command Explainer + Risk Scoring + Project Context
 Tier 1+3: Real-time command explanation, risk visualization, and project detection.

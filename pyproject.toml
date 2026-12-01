@@ -5,16 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "neuroshell"
 version = "5.18.0"
-description = "AI-Powered Intelligent Terminal — translates English to shell, auto-fixes errors, and understands plain language"
+description = "Local-first developer terminal with bounded on-device command assistance"
 readme = "README.md"
 license = {text = "Apache-2.0"}
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [
     {name = "Abneesh Singh", email = "singhabneesh250@gmail.com"}
 ]
 keywords = ["terminal", "shell", "ai", "llm", "cli", "natural-language", "copilot", "dev-tools"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Environment :: Win32 (MS Windows)",
     "Intended Audience :: Developers",
@@ -24,7 +24,6 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: System :: Shells",
@@ -37,29 +36,32 @@ dependencies = [
     "rich>=13.0",
     "psutil>=5.9",
     "toml>=0.10",
-    "cryptography>=42.0",
+    "cryptography>=50.0.2,<51",
     "colorama>=0.4; sys_platform == 'win32'",
+    "numpy>=1.24,<3",
 ]
 
 [project.optional-dependencies]
+native = ["onnxruntime>=1.20,<2", "tokenizers>=0.22,<0.24"]
+# Compatibility extra: the browser terminal is retired.
+server = []
 full = [
+    "onnxruntime>=1.20,<2",
+    "tokenizers>=0.22,<0.24",
+    "httpx>=0.27,<1",
     "rich>=13.0",
     "psutil>=5.9",
     "toml>=0.10",
-    "cryptography>=42.0",
+    "cryptography>=50.0.2,<51",
     "colorama>=0.4; sys_platform == 'win32'",
     "scikit-learn>=1.3",
     "nltk>=3.8",
     "pyperclip>=1.8",
-    "ollama>=0.3",
-    "groq>=0.4",
 ]
 plugins = [
     "wasmtime>=25.0",
 ]
 llm = [
-    "ollama>=0.3",
-    "groq>=0.4",
 ]
 nlp = [
     "spacy>=3.7",
@@ -83,19 +85,22 @@ nsh = "core.remote_executor:cli_main"
 neuroshell-plugin = "core.plugin_runtime:cli_main"
 
 [project.urls]
-Homepage      = "https://github.com/abneeshsingh21/neuroshell"
-Documentation = "https://github.com/abneeshsingh21/neuroshell#readme"
-Issues        = "https://github.com/abneeshsingh21/neuroshell/issues"
-Changelog     = "https://github.com/abneeshsingh21/neuroshell/blob/main/CHANGELOG.md"
-Security      = "https://github.com/abneeshsingh21/neuroshell/blob/main/SECURITY.md"
+Homepage      = "https://github.com/ASWorks-Studios/neuroshell"
+Documentation = "https://github.com/ASWorks-Studios/neuroshell#readme"
+Issues        = "https://github.com/ASWorks-Studios/neuroshell/issues"
+Changelog     = "https://github.com/ASWorks-Studios/neuroshell/blob/main/CHANGELOG.md"
+Security      = "https://github.com/ASWorks-Studios/neuroshell/blob/main/SECURITY.md"
 
 [tool.setuptools.packages.find]
 include = ["core*", "llm*", "nlp*", "intelligence*", "observability*",
            "learning*", "resilience*", "help*", "ui*", "extensions*",
-           "operations*", "deploy*"]
+           "operations*", "deploy*", "editions*", "scripts*", "cpp_engine*"]
 
 [tool.setuptools]
-py-modules = ["config", "main"]
+py-modules = ["config", "main", "__version__", "server", "neuroshell_cli"]
+
+[tool.setuptools.package-data]
+"scripts.train" = ["action_catalog.json", "requirements-training.txt"]
 
 # ─── Pytest ────────────────────────────────────────────────────────────────────
 [tool.pytest.ini_options]
@@ -115,8 +120,11 @@ filterwarnings = [
 source = ["."]
 omit   = ["tests/*", "dist/*", "build/*", ".venv/*", "*.spec", "setup.py"]
 branch = true
+patch = ["subprocess"]
 
 [tool.coverage.report]
+# Match the existing run exclusions when a subprocess exits from another cwd.
+omit           = ["tests/*", "dist/*", "build/*", ".venv/*", "*.spec", "setup.py"]
 show_missing   = true
 skip_covered   = false
 fail_under     = 60
@@ -152,7 +160,7 @@ ignore = [
 
 # ─── Mypy ─────────────────────────────────────────────────────────────────────
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = false
 warn_unused_configs = true
 ignore_missing_imports = true

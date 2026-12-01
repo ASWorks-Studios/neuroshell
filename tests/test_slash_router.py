@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Unit tests for NeuroShell Unified Slash Command Router (/).
 """
@@ -34,8 +34,8 @@ def test_slash_help(shell_instance, capsys):
     assert handled is True
     out = capsys.readouterr().out
     assert "NEUROSHELL SLASH COMMAND DIRECTORY" in out
-    assert "/api-key" in out
-    assert "/swarm" in out
+    assert "/api-key" not in out
+    assert "/swarm" not in out
     assert "/plan" in out
     assert "/backup" in out
 
@@ -67,8 +67,11 @@ def test_slash_plan_mode_lifecycle(shell_instance):
     assert shell_instance.plan_mode.is_active is False
 
 
-def test_slash_clip_operations(shell_instance):
+def test_slash_clip_operations(shell_instance, monkeypatch):
     """Test /clip copy, paste, history, and last."""
+    # Unit tests must not race with another OS suite or alter the operator clipboard.
+    import extensions.clipboard as clipboard_module
+    monkeypatch.setattr(clipboard_module, "HAS_PYPERCLIP", False)
     cid = shell_instance.tracer.start_trace()
     assert hasattr(shell_instance, "ext_clipboard")
 
@@ -209,12 +212,10 @@ def test_slash_stats(shell_instance):
     assert handled is True
 
 
-def test_slash_api_key_direct(shell_instance, tmp_path, monkeypatch):
-    """Test /api-key direct assignment with secret encryption."""
-    cid = shell_instance.tracer.start_trace()
-    handled = shell_instance._handle_slash_command("/api-key groq gsk_sample_test_key_12345", cid)
-    assert handled is True
-    assert shell_instance.config.llm.provider == "groq"
+def test_slash_api_key_retired(shell_instance):
+    before = shell_instance.config.to_dict()
+    assert shell_instance._handle_slash_command('/api-key groq synthetic-key', '')
+    assert shell_instance.config.to_dict() == before
 
 
 def test_slash_unknown_command(shell_instance):

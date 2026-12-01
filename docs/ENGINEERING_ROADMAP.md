@@ -1,6 +1,6 @@
 # NeuroShell Engineering Roadmap — v5.8 → v6.0
 
-**Status:** Living document · **Owner:** Core maintainers · **Last updated:** 2026-08-29
+**Status:** Living document · **Owner:** Core maintainers · **Last updated:** 2026-11-27
 
 This roadmap converts the v5.8.0 production-hardening audit into a sequenced
 delivery plan. Every phase lists design, deliverables, acceptance criteria,
@@ -174,6 +174,35 @@ Shipped in v5.18.0: `scripts/generate_sbom.py`, `scripts/provenance.py` +
 `.github/proposed-workflows/release.yml` pipeline, README verified-install
 rewrite, and `docs/SUPPLY_CHAIN.md`. Authenticode/notarization for the
 Windows .msi remains open (tracked below for v5.19+).
+
+---
+
+## Phase 11 — Dual-Engine v2 Offline AI Stack & Enhancements #1–#6 ✅ **LANDED ON `v5.18.0` CANDIDATE**
+
+**Problem.** Early `v5.x` releases coupled command translation to cloud providers
+or a smaller 134-action embedding catalog that struggled with open-ended English,
+dropped user-specified counts/filenames, lacked inline explanation/editing review,
+and risked orphan `llama-server` processes across upgrades.
+
+**Shipped deliverables (`2026-11-27` candidate):**
+- **Tier-1 `BGE-Small INT8 ONNX` v2 (`314` actions, `1,152` templates):** Expanded
+  5-ecosystem catalog (PowerShell 5.1/7, CMD, Bash, Zsh, Git + `gh`) with `4.65 ms`
+  median latency and `0` PowerShell 5.1 AST errors.
+- **Tier-2 `Qwen2.5-Coder-0.5B Q4_K_M` (SFT + `978`-pair DPO) + `0 ms` `r=8` Multi-LoRA:**
+  Single-PID `llama.cpp b12785` server (`510.07 MB`–`515.76 MB` active WS, `197.42 MB`
+  Private, `0 MB` idle, Win32 Job Object containment) with `0 ms` hot-swap Fixer
+  and Explainer adapters.
+- **Enhancements #1–#6:** Argument/Number Fidelity Guard + `_deterministic_count_repair()`,
+  TTY `ScopedSpinner` + provenance badges, zero-subprocess Workspace Context Snapshot
+  (`< 60` tokens), interactive `[y] Run [e] Edit [x] Explain [n] Cancel` review +
+  Personal Semantic Cache (`learned_translations`), Safe `2–4` Step Multi-Step Planner,
+  plus stale-daemon auto-recycling in `main.cpp`.
+
+**Remaining launch gates (`v5.19+` / pre-publication):**
+- Independent human-reviewed held-out English & safety evaluation set.
+- Code signing (Authenticode / notarization), license-clearance sign-off for
+  bundled model/CRT files, and clean-machine Windows/Linux install/upgrade/uninstall
+  lifecycle qualification (tracked in `docs/GLOBAL_LAUNCH_READINESS_2026_11_11.md`).
 
 ### Continuous (all phases)
 - Fuzzing: libFuzzer harnesses for DLP regex input, manifest/JSON parsing,

@@ -25,7 +25,7 @@ class TestConfigSystem(unittest.TestCase):
         """Test default values are sensible."""
         from config import Config
         config = Config()
-        self.assertEqual(config.llm.model, "embeddinggemma-2-270m")
+        self.assertEqual(config.llm.model, "neuroshell-coder-0.5b")
         self.assertTrue(config.safety.enabled)
         self.assertEqual(config.ui.theme, "cyberpunk")
 
@@ -181,8 +181,9 @@ class TestHelpSystem(unittest.TestCase):
         from help.help_system import HelpSystem
         hs = HelpSystem(Config())
         output = hs.get_help("plugins")
-        self.assertIn("trust-gated", output)
-        self.assertIn("Capabilities", output)
+        self.assertIn("Legacy Python Plugins Retired", output)
+        self.assertIn("preserved", output)
+        self.assertNotIn("trust-gated", output)
 
     def test_help_deploy_topic(self):
         """Test help for deploy promotion/rollback topic."""

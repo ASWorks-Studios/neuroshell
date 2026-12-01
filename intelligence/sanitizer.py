@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell LLM Response Sanitizer — Production Grade
 Post-LLM command validation to prevent execution of malicious,
@@ -37,10 +37,11 @@ FORBIDDEN_PATTERNS = [
     (r"rm\s+-rf\s+/\s*$", "Root filesystem deletion"),
     (r"rm\s+-rf\s+~\s*$", "Home directory deletion"),
     (r":\(\)\{\s*:\|:\s*&\s*\};:", "Fork bomb"),
-    (r"dd\s+if=.+of=/dev/", "Raw disk write"),
+    (r"dd\b.*\bof=/dev/", "Raw disk write"),
     (r"mkfs\.", "Filesystem format"),
     (r"format\s+[a-zA-Z]:", "Windows disk format"),
-    (r"del\s+/[sS]\s+/[qQ]\s+[cC]:\\\\", "Windows recursive C: drive delete"),
+    (r"del\s+/[sS]\s+/[qQ]\s+[cC]:\\", "Windows recursive C: drive delete"),
+    (r"(?:rd|rmdir)\s+/[sS]\s+/[qQ]\s+[cC]:\\", "Windows recursive C: drive directory delete"),
 
     # Encoded/obfuscated commands
     (r"\\x[0-9a-fA-F]{2}.*\\x[0-9a-fA-F]{2}", "Hex-encoded payload"),
@@ -93,9 +94,8 @@ class LLMSanitizer:
         Returns SanitizationResult with is_safe=False if command should be blocked.
         """
         warnings: list[str] = []
-        # Guard: coerce to str so MagicMock / non-string LLM responses don't crash regex
         if not isinstance(command, str):
-            command = str(command)
+            return SanitizationResult(command="", is_safe=False, warnings=["Command must be a string"])
         original = command
         was_modified = False
 
@@ -108,11 +108,9 @@ class LLMSanitizer:
 
         command = command.strip()
 
-        # Remove null bytes
         if "\x00" in command:
-            command = command.replace("\x00", "")
-            warnings.append("Removed null bytes from command")
-            was_modified = True
+            return SanitizationResult(command="", is_safe=False,
+                                      warnings=["Command contains a null byte"], original=original)
 
         # Length check
         if len(command) > MAX_COMMAND_LENGTH:
@@ -153,7 +151,7 @@ class LLMSanitizer:
                 warnings=[injection_blocked], original=original,
             )
 
-        is_safe = not any(w.startswith("BLOCKED") for w in warnings)
+        is_safe = not any(w.startswith(("BLOCKED", "SUSPICIOUS")) for w in warnings)
 
         return SanitizationResult(
             command=command, is_safe=is_safe,
@@ -212,11 +210,75 @@ class LLMSanitizer:
             return "BLOCKED: Excessive command chaining (>8 commands) — possible injection"
 
         # Check for variable expansion attack
-        if re.search(r'\$\(.*(?:curl|wget|nc|python).*\)', command):
+        if re.search(r'\$\(.*(?:curl|wget|nc|python|sh|bash|pwsh|perl|ruby|node|iwr).*\)', command, re.IGNORECASE | re.DOTALL):
             return "BLOCKED: Subshell with network command — possible reverse shell"
 
         # Check for backtick command substitution with dangerous commands
-        if re.search(r'`.*(?:curl|wget|nc|python).*`', command):
+        if re.search(r'`.*(?:curl|wget|nc|python|sh|bash|pwsh|perl|ruby|node|iwr).*`', command, re.IGNORECASE | re.DOTALL):
             return "BLOCKED: Backtick substitution with network command"
 
         return None
+
+
+_HALLUCINATED_PLACEHOLDERS = (
+    "johndoe",
+    "janedoe",
+    "examplerepo",
+    "example-repo",
+    "your-username",
+    "your_username",
+    "your-org",
+    "your-repo",
+    "my-repo",
+    "example.com",
+    "example.org",
+    "/path/to/",
+    "c:\\path\\to\\",
+    "user@host",
+    "<username>",
+    "<repo>",
+    "<owner>",
+    "foo/bar",
+    "your_token",
+    "your_api_key",
+)
+
+_CMD_REPO_URL_RE = re.compile(
+    r"(?:github\.com[:/]|gh\s+repo\s+(?:clone|view|fork|delete)\s+)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
+    re.I,
+)
+_CMD_SSH_TARGET_RE = re.compile(r"\b(?:ssh|scp|rsync)\b[^\n;|&]*?\b([A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+)")
+
+
+def detect_hallucinated_placeholders(command: str, user_query: str = "") -> str | None:
+    """Reject synthetic LLM placeholders unless explicitly requested by the user."""
+    cmd_l = (command or "").lower()
+    q_l = (user_query or "").lower()
+    for token in _HALLUCINATED_PLACEHOLDERS:
+        if token in cmd_l and token not in q_l:
+            return token
+    return None
+
+
+def find_ungrounded_entities(command: str, user_query: str, grounded_tokens: set[str]) -> list[str]:
+    """Identify external repo owners/URLs or SSH targets not grounded in query/local context."""
+    q_l = (user_query or "").lower()
+    grounded_l = {g.lower() for g in grounded_tokens if g}
+    ungrounded: list[str] = []
+
+    for m in _CMD_REPO_URL_RE.finditer(command or ""):
+        slug = m.group(1).removesuffix(".git")
+        owner = slug.split("/", 1)[0].lower()
+        slug_l = slug.lower()
+        if slug_l in q_l or owner in q_l or slug_l in grounded_l or owner in grounded_l:
+            continue
+        ungrounded.append(slug)
+
+    for m in _CMD_SSH_TARGET_RE.finditer(command or ""):
+        target = m.group(1)
+        host = target.split("@", 1)[-1].lower()
+        if target.lower() in q_l or host in q_l or target.lower() in grounded_l or host in grounded_l:
+            continue
+        ungrounded.append(target)
+
+    return ungrounded

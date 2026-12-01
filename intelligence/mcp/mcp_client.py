@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 MCP Client — Model Context Protocol
 Orchestrates connections to standard MCP servers allowing NeuroShell AI

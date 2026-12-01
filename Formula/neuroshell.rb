@@ -5,21 +5,22 @@
 # Homebrew Formula for NeuroShell Enterprise Terminal
 
 class Neuroshell < Formula
-  desc "Tier-1 Autonomous AI Terminal with ConPTY/PTY fidelity and sub-0.05ms execution"
-  homepage "https://github.com/abneeshsingh21/neuroshell"
+  desc "Candidate local-first developer terminal; manual Python 3.12 bootstrap required"
+  homepage "https://github.com/ASWorks-Studios/neuroshell"
   version "5.18.0"
   license "Apache-2.0"
 
-  on_macos do
-    url "https://github.com/abneeshsingh21/neuroshell/releases/download/v5.18.0/NeuroShell-macos-universal.tar.gz"
-    sha256 "REPLACE_AT_RELEASE" # resolved by scripts/check_packaging_consistency.py render
-  end
+  # Review-only Linux template, not a certified Homebrew channel.
+  # macOS is experimental and is not part of the qualified release matrix.
+  depends_on :linux
 
   on_linux do
-    url "https://github.com/abneeshsingh21/neuroshell/releases/download/v5.18.0/NeuroShell-linux-x86_64.tar.gz"
+    url "https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.18.0/NeuroShell-linux-x86_64.zip"
     sha256 "REPLACE_AT_RELEASE" # resolved by scripts/check_packaging_consistency.py render
   end
 
+  # After extraction, use Python 3.12 to run libexec/install_runtime.py.
+  # A package-manager install alone does not provision the verified runtime.
   def install
     libexec.install Dir["*"]
     bin.install_symlink libexec/"neuroshell"

@@ -1,11 +1,15 @@
 name: CI — NeuroShell
 
 on:
+  workflow_call:
   push:
     branches: ["**"]
   pull_request:
   schedule:
     - cron: "0 3 * * *"   # nightly soak
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,9 +25,11 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.11"}
       - name: Install ruff
-        run: pip install ruff>=0.3
+        run: pip install "ruff>=0.3"
       - name: Ruff check
         run: ruff check . --output-format=github
+      - name: Packaging consistency check
+        run: python scripts/check_packaging_consistency.py check
 
   # ─── Native C++ Host build + unit tests ────────────────────────────────────
   native:
@@ -43,7 +49,15 @@ jobs:
         run: cmake --build build --config Release --parallel
 
       - name: Run native unit tests
-        run: ctest --test-dir build --output-on-failure -C Release
+        run: ctest --test-dir build --output-on-failure --no-tests=error --output-junit native-results.xml -C Release
+
+      - name: Preserve native test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-tests-${{ matrix.os }}
+          path: build/native-results.xml
+          if-no-files-found: warn
 
       - name: Sanitizer pass (Linux)
         if: runner.os == 'Linux'
@@ -51,7 +65,7 @@ jobs:
           cmake -B build-asan -DCMAKE_BUILD_TYPE=Debug \
             -DNEUROSHELL_SANITIZERS=ON -DNEUROSHELL_LTO=OFF
           cmake --build build-asan --parallel
-          ctest --test-dir build-asan --output-on-failure
+          ctest --test-dir build-asan --output-on-failure --no-tests=error --output-junit sanitizer-results.xml
 
   # ─── Type check ────────────────────────────────────────────────────────────
   typecheck:
@@ -64,9 +78,9 @@ jobs:
       - name: Install
         run: |
           pip install -r requirements.txt -r requirements-dev.txt
-          pip install mypy
+          pip install mypy==2.1.0
       - name: mypy
-        run: mypy config.py main.py nlp/ operations/ --ignore-missing-imports --no-error-summary || true
+        run: python scripts/check_types.py
 
   # ─── Tests ─────────────────────────────────────────────────────────────────
   test:
@@ -76,7 +90,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-14, windows-latest]
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.11", "3.12"]
 
     steps:
       - uses: actions/checkout@v4
@@ -90,14 +104,25 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Install dev dependencies
-        run: pip install pytest pytest-cov pytest-mock
+        run: pip install "pytest>=8,<9" "pytest-cov>=7,<8" "coverage>=7.10.6,<8" pytest-mock "wasmtime>=50,<51"
 
       - name: Run tests with coverage
         run: |
-          python -m pytest tests/ \
-            --cov=. --cov-report=xml --cov-report=term-missing \
-            -q --tb=short
+          python scripts/run_tests.py tests/ \
+            --cov=. --cov-report=xml --cov-report=json --cov-report=term-missing \
+            --junitxml=python-results.xml -q --tb=short
         shell: bash
+
+      - name: Preserve Python test evidence (including failures)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-tests-${{ matrix.os }}-${{ matrix.python-version }}
+          path: |
+            python-results.xml
+            coverage.json
+            coverage.xml
+          if-no-files-found: warn
 
       - name: Upload coverage to Codecov
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
@@ -151,48 +176,3 @@ jobs:
           test -f .gitignore
           grep -qE "^build/$|^build$" .gitignore
           grep -qE "^dist/$|^dist$" .gitignore
-
-  # ─── Build (Windows only, on tag push) ─────────────────────────────────────
-  build:
-    name: PyInstaller Windows Build
-    needs: [test, security]
-    runs-on: windows-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-
-      - name: Install all dependencies
-        run: |
-          pip install -r requirements.txt
-          pip install pyinstaller
-
-      - name: Build executable
-        run: pyinstaller neuroshell.spec --noconfirm
-
-      - name: Verify exe exists
-        run: Test-Path "dist\NeuroShell\NeuroShell.exe"
-        shell: pwsh
-
-      - name: Compute SHA-256 manifest
-        run: |
-          Get-ChildItem "dist\NeuroShell" -Recurse -File |
-            ForEach-Object {
-              $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
-              "$hash  $($_.FullName.Replace((Resolve-Path 'dist\NeuroShell').Path + '\', ''))"
-            } | Out-File -Encoding utf8 "dist\SHA256SUMS.txt"
-        shell: pwsh
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: NeuroShell-Windows-${{ github.ref_name }}
-          path: |
-            dist/NeuroShell/
-            dist/SHA256SUMS.txt
-          retention-days: 90

@@ -10,7 +10,9 @@
 #include <cstdlib>
 #include <chrono>
 #include <algorithm>
+#include <cctype>
 #include <map>
+#include "safe_exec.hpp"
 
 namespace fs = std::filesystem;
 
@@ -56,6 +58,15 @@ public:
         return ProjectEcosystem::Unknown;
     }
 
+    static bool IsSafePathToken(const std::string& s) {
+        if (s.empty() || s[0] == '-') return false;
+        for (unsigned char c : s) {
+            if (std::isalnum(c) || c == '.' || c == '_' || c == '-' || c == '/' || c == '\\') continue;
+            return false;
+        }
+        return true;
+    }
+
     static std::vector<PolyglotSuite> DetectAllEcosystems(const fs::path& root = fs::current_path()) {
         std::vector<PolyglotSuite> suites;
 
@@ -78,26 +89,30 @@ public:
         }
 
         // 2. Check immediate subfolders for Monorepo microservices (e.g. ./frontend, ./backend, ./api, ./web)
-        try {
-            for (const auto& entry : fs::directory_iterator(root)) {
-                if (entry.is_directory()) {
-                    std::string dirName = entry.path().filename().string();
-                    if (dirName.rfind(".", 0) == 0 || dirName == "node_modules" || dirName == ".venv" || dirName == "venv" || dirName == "dist" || dirName == "build") {
-                        continue;
-                    }
+        const bool rootHadSuites = !suites.empty();
+        if (!rootHadSuites) {
+            try {
+                for (const auto& entry : fs::directory_iterator(root)) {
+                    if (entry.is_directory()) {
+                        std::string dirName = entry.path().filename().string();
+                        if (dirName.rfind(".", 0) == 0 || dirName == "node_modules" || dirName == ".venv" || dirName == "venv" || dirName == "dist" || dirName == "build") {
+                            continue;
+                        }
+                        if (!IsSafePathToken(dirName)) continue;
 
-                    fs::path subPath = entry.path();
-                    if (fs::exists(subPath / "package.json") && suites.empty()) {
-                        std::string cmd = "npm --prefix " + dirName + " test";
-                        suites.push_back({"Frontend (" + dirName + ")", cmd, dirName});
-                    }
-                    if ((fs::exists(subPath / "requirements.txt") || fs::exists(subPath / "pyproject.toml")) && suites.empty()) {
-                        std::string cmd = "pytest -n auto -v " + dirName;
-                        suites.push_back({"Backend (" + dirName + ")", cmd, dirName});
+                        fs::path subPath = entry.path();
+                        if (fs::exists(subPath / "package.json")) {
+                            std::string cmd = "npm --prefix \"" + dirName + "\" test";
+                            suites.push_back({"Frontend (" + dirName + ")", cmd, dirName});
+                        }
+                        if (fs::exists(subPath / "requirements.txt") || fs::exists(subPath / "pyproject.toml")) {
+                            std::string cmd = "pytest -n auto -v \"" + dirName + "\"";
+                            suites.push_back({"Backend (" + dirName + ")", cmd, dirName});
+                        }
                     }
                 }
-            }
-        } catch (...) {}
+            } catch (...) {}
+        }
 
         return suites;
     }
@@ -106,7 +121,9 @@ public:
         ProjectEcosystem eco = DetectEcosystem(root);
         std::string fileList = "";
         for (const auto& f : files) {
-            fileList += " " + f;
+            if (IsSafePathToken(f)) {
+                fileList += " \"" + f + "\"";
+            }
         }
 
         switch (eco) {
@@ -148,29 +165,22 @@ public:
 
     static std::vector<std::string> GetChangedTestFiles() {
         std::vector<std::string> testFiles;
-        std::string gitCmd = "git status --porcelain 2>&1";
+        auto res = neuroshell::safe_exec::RunCapture({"git", "status", "--porcelain"});
+        if (!res.spawned || res.exit_code != 0) return testFiles;
 
-#if defined(_WIN32)
-        FILE* pipe = _popen(gitCmd.c_str(), "r");
-#else
-        FILE* pipe = popen(gitCmd.c_str(), "r");
-#endif
-        if (!pipe) return testFiles;
-
-        char buffer[512];
-        while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
-            std::string line(buffer);
+        std::istringstream iss(res.output);
+        std::string line;
+        while (std::getline(iss, line)) {
             size_t s = line.find_first_not_of(" \t\r\n");
             if (s != std::string::npos && line.length() > 3) {
                 std::string filePath = line.substr(3);
-                // trim
                 size_t fe = filePath.find_last_not_of(" \t\r\n\"");
                 if (fe != std::string::npos) filePath = filePath.substr(0, fe + 1);
-                
+                if (!IsSafePathToken(filePath)) continue;
+
                 if (filePath.find("test") != std::string::npos) {
                     testFiles.push_back(filePath);
                 } else {
-                    // Try to infer test file
                     fs::path p(filePath);
                     std::string stem = p.stem().string();
                     std::string ext = p.extension().string();
@@ -181,12 +191,6 @@ public:
                 }
             }
         }
-
-#if defined(_WIN32)
-        _pclose(pipe);
-#else
-        pclose(pipe);
-#endif
         return testFiles;
     }
 };

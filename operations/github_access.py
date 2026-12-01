@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """Production GitHub access helpers powered by GitHub CLI (gh)."""
 
 from __future__ import annotations
@@ -10,8 +10,9 @@ import platform
 import re
 import shutil
 import subprocess
+import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -26,9 +27,24 @@ class GitHubAccessManager:
     @staticmethod
     def _validate_repo(repo: str) -> str:
         value = repo.strip()
-        if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", value):
+        if (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", value)
+            or ".." in value
+        ):
             raise ValueError("Repository must be in owner/name format")
         return value
+
+    @staticmethod
+    def _validate_token(value: str, label: str, *, allow_slash: bool = False) -> str:
+        cleaned = value.strip()
+        pattern = (
+            r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)?"
+            if allow_slash
+            else r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+        )
+        if not cleaned or ".." in cleaned or not re.fullmatch(pattern, cleaned):
+            raise ValueError(f"Invalid GitHub {label}")
+        return cleaned
 
     def _load_default_repo(self) -> str | None:
         try:
@@ -74,6 +90,8 @@ class GitHubAccessManager:
         return None
 
     def _run_gh(self, args: list[str], timeout_s: int = 60) -> subprocess.CompletedProcess:
+        from core.scope_client import require_scope
+        require_scope('unconfined', 'GitHub CLI and its configured transports')
         gh = self._gh_path()
         if gh is None:
             raise RuntimeError("GitHub CLI (gh) not found. Install from https://cli.github.com/")
@@ -126,8 +144,8 @@ class GitHubAccessManager:
         """List GitHub repositories owned by authenticated user or any public user/org."""
         args = ["repo", "list"]
         if user_or_org:
-            args.append(user_or_org)
-        args += ["--limit", str(limit), "--json", "nameWithOwner,isPrivate,isFork,updatedAt,description"]
+            args.append(self._validate_token(user_or_org, "user or organization"))
+        args += ["--limit", str(max(1, int(limit))), "--json", "nameWithOwner,isPrivate,isFork,updatedAt,description"]
         cp = self._run_gh(args)
         if cp.returncode != 0:
             raise RuntimeError((cp.stderr or cp.stdout or "failed to list repositories").strip())
@@ -149,7 +167,8 @@ class GitHubAccessManager:
 
     def repo_create(self, name: str, private: bool = True, description: str = "") -> str:
         """Create a new GitHub repository."""
-        args = ["repo", "create", name]
+        validated_name = self._validate_token(name, "repository name", allow_slash=True)
+        args = ["repo", "create", validated_name]
         args.append("--private" if private else "--public")
         if description:
             args.extend(["--description", description])
@@ -325,13 +344,15 @@ class GitHubIdentityResolver:
     """Cached, zero-latency resolver for GitHub CLI status and user identity."""
     _cached_identity: GitHubIdentity | None = None
     _last_resolved: float = 0.0
+    _lock = threading.Lock()
     _CACHE_TTL_SECONDS: float = 300.0  # 5 minutes
 
     @classmethod
     def clear_cache(cls) -> None:
         """Clear cached identity."""
-        cls._cached_identity = None
-        cls._last_resolved = 0.0
+        with cls._lock:
+            cls._cached_identity = None
+            cls._last_resolved = 0.0
 
     @classmethod
     def get_install_command(cls) -> str:
@@ -352,13 +373,20 @@ class GitHubIdentityResolver:
 
     @classmethod
     def resolve(cls, workspace_root: Path | None = None, force_refresh: bool = False) -> GitHubIdentity:
-        now = time.time()
-        if not force_refresh and cls._cached_identity is not None and (now - cls._last_resolved) < cls._CACHE_TTL_SECONDS:
-            return cls._cached_identity
+        now = time.monotonic()
+        with cls._lock:
+            if (
+                not force_refresh
+                and cls._cached_identity is not None
+                and cls._last_resolved > 0
+                and (now - cls._last_resolved) < cls._CACHE_TTL_SECONDS
+            ):
+                return cls._cached_identity
 
         ws = workspace_root or Path.cwd()
         install_cmd = cls.get_install_command()
         identity = GitHubIdentity(install_command=install_cmd)
+        airgapped = os.environ.get("NEUROSHELL_AIRGAP", "").strip().lower() in {"1", "true", "yes", "on"}
 
         # 1. Detect gh executable
         gh_path = GitHubAccessManager._gh_path()
@@ -377,28 +405,33 @@ class GitHubIdentityResolver:
             except Exception:
                 pass
 
-            # Detect authenticated user via gh api user
-            try:
-                cp_user = subprocess.run(
-                    [gh_path, "api", "user", "--jq", "{login: .login, html_url: .html_url, name: .name, email: .email}"],
-                    cwd=str(ws),
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if cp_user.returncode == 0 and cp_user.stdout.strip():
-                    user_data = json.loads(cp_user.stdout)
-                    identity.authenticated = True
-                    identity.username = user_data.get("login")
-                    identity.profile_url = user_data.get("html_url")
-                    identity.display_name = user_data.get("name")
-                    identity.email = user_data.get("email")
-            except Exception:
-                pass
+            # Detect authenticated user via gh api user (skipped in airgapped sessions)
+            if not airgapped:
+                try:
+                    from core.scope_client import require_scope
+                    require_scope('unconfined', 'GitHub identity lookup')
+                    cp_user = subprocess.run(
+                        [gh_path, "api", "user", "--jq", "{login: .login, html_url: .html_url, name: .name, email: .email}"],
+                        cwd=str(ws),
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    if cp_user.returncode == 0 and cp_user.stdout.strip():
+                        user_data = json.loads(cp_user.stdout)
+                        identity.authenticated = True
+                        identity.username = user_data.get("login")
+                        identity.profile_url = user_data.get("html_url")
+                        identity.display_name = user_data.get("name")
+                        identity.email = user_data.get("email")
+                except Exception:
+                    pass
 
             # Fallback auth check via gh auth status if user API had transient error
-            if not identity.authenticated:
+            if not airgapped and not identity.authenticated:
                 try:
+                    from core.scope_client import require_scope
+                    require_scope('unconfined', 'GitHub authentication lookup')
                     cp_auth = subprocess.run(
                         [gh_path, "auth", "status", "-h", "github.com"],
                         cwd=str(ws),
@@ -446,8 +479,9 @@ class GitHubIdentityResolver:
         if identity.username and not identity.profile_url:
             identity.profile_url = f"https://github.com/{identity.username}"
 
-        cls._cached_identity = identity
-        cls._last_resolved = now
+        with cls._lock:
+            cls._cached_identity = identity
+            cls._last_resolved = time.monotonic()
         return identity
 
 
@@ -466,8 +500,10 @@ def get_github_install_command() -> str:
 
 def install_github_cli() -> subprocess.CompletedProcess:
     """Execute the platform package manager to install GitHub CLI."""
+    from core.scope_client import require_scope
+    require_scope('unconfined', 'GitHub CLI package installation')
     cmd = get_github_install_command()
-    shell = platform.system() == "Windows"
+    _shell = platform.system() == "Windows"
     res = subprocess.run(cmd, shell=True, capture_output=False, text=True)
     # Clear cache so next check sees newly installed binary
     GitHubIdentityResolver._cached_identity = None

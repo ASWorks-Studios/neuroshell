@@ -1,187 +1,175 @@
-name: Enterprise Release Pipeline
-
+name: Verified Windows/Linux release candidates
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version (e.g. 5.1.5)"
-        required: true
-        default: "5.1.5"
-
 permissions:
-  contents: write
-  packages: write
-
+  contents: read
 jobs:
-  # ═══════════════════════════════════════════════════════════
-  # 1. VS Code / Cursor Extension (.vsix)
-  # ═══════════════════════════════════════════════════════════
-  build-vscode-extension:
-    name: Package VS Code Extension (.vsix)
+  quality:
+    uses: ./.github/workflows/ci.yml
+  runtime:
+    needs: quality
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+          - os: ubuntu-latest
+            platform: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    env:
+      NEUROSHELL_MODEL_BUNDLE_URL: ${{ vars.NEUROSHELL_MODEL_BUNDLE_URL }}
+      NEUROSHELL_MODEL_BUNDLE_SHA256: ${{ vars.NEUROSHELL_MODEL_BUNDLE_SHA256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate source packaging templates (not channel certification)
+        run: python scripts/check_packaging_consistency.py check
+      - run: python -m pip install numpy onnxruntime tokenizers
+      - name: Build and test native host, then assemble verified runtime
+        run: python scripts/build_release.py --output bundle
+      - name: Clean offline installation smoke test
+        run: python bundle/install_runtime.py
+      - name: Qualify installed runtime in isolation (Windows/Linux)
+        shell: python
+        run: |
+          import os, subprocess
+          from pathlib import Path
+          root = Path.cwd()
+          python = root/'bundle'/'.venv'/('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+          report = root/'qualification.json'
+          subprocess.run([str(python), '-I', str(root/'scripts/qualify_supported_runtime.py'),
+                          '--require-installed', '--output', str(report)], cwd=root/'bundle', check=True)
+      - name: Preserve runtime qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualification-${{ matrix.platform }}
+          path: qualification.json
+          if-no-files-found: warn
+      - name: Model regression gate
+        run: python -m scripts.train.benchmark_inference --model-dir bundle/models/native_ai --output model-results.json
+      - name: Archive distributable files (exclude smoke-test venv)
+        run: python scripts/archive_release.py --bundle bundle --output NeuroShell-${{ matrix.platform }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-${{ matrix.platform }}
+          path: |
+            NeuroShell-${{ matrix.platform }}.zip
+            model-results.json
+  extension:
+    needs: quality
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 20
-
-      - name: Install dependencies & Compile TypeScript
-        working-directory: vscode-extension
+          node-version: 22
+      - working-directory: vscode-extension
         run: |
           npm ci
           npm run compile
-
-      - name: Package VSIX bundle
-        working-directory: vscode-extension
-        run: |
           npx @vscode/vsce package --no-git-tag-version --no-update-package-json
-
-      - name: Upload VSIX Artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: vsix-package
+          name: extension
           path: vscode-extension/*.vsix
-
-  # ═══════════════════════════════════════════════════════════
-  # 2. Windows Native Terminal Binary (.exe & .zip)
-  # ═══════════════════════════════════════════════════════════
-  build-windows:
-    name: Build Windows Native Terminal (MSVC x64)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup MSVC Developer Command Prompt
-        uses: ilammy/msvc-dev-cmd@v1
-
-      - name: Compile Resource & C++20 Executable
-        shell: cmd
-        run: |
-          if not exist dist mkdir dist
-          rc.exe /fo "dist\resource.res" "cpp_engine\launcher\resource.rc"
-          cl.exe /O2 /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE "cpp_engine\launcher\main.cpp" "dist\resource.res" /Fe:"dist\NeuroShell.exe" /link user32.lib shell32.lib advapi32.lib
-
-      - name: Create Windows Release Zip
-        shell: pwsh
-        run: |
-          Compress-Archive -Path "dist\NeuroShell.exe", "LICENSE.txt", "README.md" -DestinationPath "dist\NeuroShell-windows-x64.zip"
-
-      - name: Upload Windows Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-binaries
-          path: |
-            dist/NeuroShell.exe
-            dist/NeuroShell-windows-x64.zip
-
-  # ═══════════════════════════════════════════════════════════
-  # 3. macOS Native Terminal Binary (Universal arm64 + x86_64)
-  # ═══════════════════════════════════════════════════════════
-  build-macos:
-    name: Build macOS Native Terminal (Universal)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Compile Universal C++20 Binary
-        run: |
-          mkdir -p dist
-          clang++ -std=c++20 -O3 -arch arm64 -arch x86_64 \
-            -D_XOPEN_SOURCE=700 \
-            cpp_engine/launcher/main.cpp \
-            -o dist/neuroshell \
-            -lpthread -lutil
-
-          tar -czvf dist/NeuroShell-macos-universal.tar.gz -C dist neuroshell -C ../ LICENSE.txt README.md
-
-      - name: Upload macOS Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-binaries
-          path: |
-            dist/neuroshell
-            dist/NeuroShell-macos-universal.tar.gz
-
-  # ═══════════════════════════════════════════════════════════
-  # 4. Linux Native Terminal Binary (x86_64)
-  # ═══════════════════════════════════════════════════════════
-  build-linux:
-    name: Build Linux Native Terminal (GCC x86_64)
+  draft:
+    needs: [runtime, extension]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Compile Linux C++20 Binary
-        run: |
-          mkdir -p dist
-          g++ -std=c++20 -O3 \
-            -D_GNU_SOURCE \
-            cpp_engine/launcher/main.cpp \
-            -o dist/neuroshell \
-            -pthread -lutil
-
-          tar -czvf dist/NeuroShell-linux-x86_64.tar.gz -C dist neuroshell -C ../ LICENSE.txt README.md
-
-      - name: Upload Linux Artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          name: linux-binaries
-          path: |
-            dist/neuroshell
-            dist/NeuroShell-linux-x86_64.tar.gz
-
-  # ═══════════════════════════════════════════════════════════
-  # 5. Publish to GitHub Releases
-  # ═══════════════════════════════════════════════════════════
-  publish-release:
-    name: Publish GitHub Release & Checksums
-    needs: [build-vscode-extension, build-windows, build-macos, build-linux]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
         with:
-          python-version: "3.11"
-
-      - name: Download all built artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: downloaded-artifacts
-
-      - name: Consolidate distribution assets
-        run: |
-          mkdir -p dist
-          find downloaded-artifacts -type f -exec cp {} dist/ \;
-          ls -la dist/
-
-      - name: Generate Cryptographic SHA256SUMS
-        working-directory: dist
-        run: |
-          sha256sum * > SHA256SUMS
-          cat SHA256SUMS
-
-      - name: Publish to GitHub Releases
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-        with:
-          tag_name: ${{ github.ref_name || github.event.inputs.version }}
-          name: "NeuroShell ${{ github.ref_name || github.event.inputs.version }} — Autonomous AI Terminal"
-          draft: false
-          prerelease: false
-          generate_release_notes: true
-          files: |
-            dist/*
+          path: artifacts
+      - run: python -m pip install cryptography
+      - name: Sign bundle manifest (requires provisioned release key)
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SIGNING_KEY: ${{ secrets.NEUROSHELL_RELEASE_SIGNING_KEY }}
+          RELEASE_PUBLIC_KEY: ${{ vars.NEUROSHELL_RELEASE_PUBLIC_KEY }}
+        shell: python
+        run: |
+          import hashlib, json, os, shutil, subprocess, sys, tempfile
+          from pathlib import Path
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          from cryptography.hazmat.primitives import serialization
+          key = os.environ['RELEASE_SIGNING_KEY'].strip()
+          public = os.environ['RELEASE_PUBLIC_KEY'].strip()
+          if not key or not public:
+              raise SystemExit('Provision reviewed release signing keys before publishing')
+          actual = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(key)).public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+          if actual != public:
+              raise SystemExit('Signing key does not match release public key')
+          out = Path('dist'); out.mkdir()
+          assets = []
+          expected = {'NeuroShell-windows-x86_64.zip', 'NeuroShell-linux-x86_64.zip'}
+          seen = set()
+          for path in Path('artifacts').rglob('*'):
+              if path.suffix in ('.zip', '.vsix'):
+                  if (out/path.name).exists():
+                      raise SystemExit(f'Duplicate release asset: {path.name}')
+                  shutil.copy2(path, out/path.name)
+                  if path.suffix == '.zip':
+                      if path.name not in expected:
+                          raise SystemExit(f'Unsupported runtime release asset: {path.name}')
+                      seen.add(path.name)
+                      platform = path.stem.removeprefix('NeuroShell-')
+                      url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{os.environ['GITHUB_REF_NAME']}/{path.name}"
+                      assets += ['--artifact', f'{platform}:{out/path.name}:{url}']
+          if seen != expected:
+              raise SystemExit(f'Missing runtime release assets: {sorted(expected - seen)}')
+          checksum_file = out/'SHA256SUMS.txt'
+          checksum_lines = []
+          for name in sorted(p.name for p in out.iterdir() if p.is_file() and p.suffix in ('.zip', '.vsix')):
+              with (out/name).open('rb') as stream:
+                  checksum_lines.append(f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {name}\n')
+          checksum_file.write_text(''.join(checksum_lines), encoding='utf-8')
+          sbom_args = []
+          for name in sorted(expected):
+              sbom_args += ['--artifact', f'{name}:{out/name}']
+          sbom_out = out / 'neuroshell.cdx.json'
+          subprocess.run([sys.executable, 'scripts/generate_sbom.py', '--version',
+                          os.environ['GITHUB_REF_NAME'].removeprefix('v'),
+                          '--out', str(sbom_out), *sbom_args], check=True)
+          checksum_file.write_text(
+              checksum_file.read_text() + f'{hashlib.sha256(sbom_out.read_bytes()).hexdigest()}  {sbom_out.name}\n',
+              encoding='utf-8',
+          )
+          candidate_dir = Path('release-manifests-review-only')
+          gate = [sys.executable, 'scripts/check_packaging_consistency.py']
+          tag = os.environ['GITHUB_REF_NAME']
+          subprocess.run([*gate, 'render', '--sha256-file', str(checksum_file), '--tag', tag, '--out-dir', str(candidate_dir), '--artifacts-dir', str(out)], check=True)
+          subprocess.run([*gate, 'verify', '--sha256-file', str(checksum_file), '--tag', tag, '--manifest-dir', str(candidate_dir), '--artifacts-dir', str(out)], check=True)
+          candidate_archive = Path(shutil.make_archive(str(out/'package-channel-candidates-review-only'), 'zip', candidate_dir))
+          manifest = str(out/'bundle-manifest.json')
+          subprocess.run([sys.executable,'scripts/sign_release.py','manifest','--version',os.environ['GITHUB_REF_NAME'].removeprefix('v'),'--out',manifest,*assets],check=True)
+          # Sign review-only packaging bytes without treating them as an executable platform update.
+          document = json.loads(Path(manifest).read_text())
+          document['review_only_assets'] = [{
+              'name': candidate_archive.name,
+              'sha256': hashlib.sha256(candidate_archive.read_bytes()).hexdigest(),
+              'size': candidate_archive.stat().st_size,
+              'channel_certified': False,
+          }]
+          Path(manifest).write_text(json.dumps(document, indent=2) + '\n', encoding='utf-8')
+          checksum_file.write_text(checksum_file.read_text() + f'{hashlib.sha256(candidate_archive.read_bytes()).hexdigest()}  {candidate_archive.name}\n', encoding='utf-8')
+          with tempfile.TemporaryDirectory() as temporary:
+              private = Path(temporary)/'release.key'; private.write_text(key); private.chmod(0o600)
+              subprocess.run([sys.executable,'scripts/sign_release.py','sign','--key',str(private),'--manifest',manifest,'--out',manifest+'.sig'],check=True)
+          subprocess.run([sys.executable,'scripts/sign_release.py','verify','--pubkey',public,'--manifest',manifest,'--sig',manifest+'.sig'],check=True)
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: true
+          generate_release_notes: true
+          files: dist/*

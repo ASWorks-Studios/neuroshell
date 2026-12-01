@@ -2668,7 +2668,8 @@ public:
 
     std::string Lookup(std::string_view english_query, bool is_windows = true) const {
         std::string lower(english_query);
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         size_t s = lower.find_first_not_of(" \t\r\n");
         if (s == std::string::npos) return "";
         size_t e = lower.find_last_not_of(" \t\r\n");

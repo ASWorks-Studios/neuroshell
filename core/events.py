@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Event Bus
 A lightweight, thread-safe Pub/Sub system for streaming
@@ -14,6 +14,7 @@ from typing import Any
 _events_log = logging.getLogger("neuroshell.events")
 
 class EventBus:
+    _subscribers: dict[str, list[Callable[[Any], None]]]
     _instance = None
     _lock = threading.RLock()
 

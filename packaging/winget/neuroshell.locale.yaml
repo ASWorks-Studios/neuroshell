@@ -4,18 +4,18 @@ PackageIdentifier: epl-lang.NeuroShell
 PackageVersion: 5.18.0
 PackageLocale: en-US
 Publisher: Abneesh Singh (epl-lang)
-PublisherUrl: https://github.com/abneeshsingh21/neuroshell
-PublisherSupportUrl: https://github.com/abneeshsingh21/neuroshell/issues
+PublisherUrl: https://github.com/ASWorks-Studios/neuroshell
+PublisherSupportUrl: https://github.com/ASWorks-Studios/neuroshell/issues
 PackageName: NeuroShell
-PackageUrl: https://github.com/abneeshsingh21/neuroshell
+PackageUrl: https://github.com/ASWorks-Studios/neuroshell
 License: Apache-2.0
-LicenseUrl: https://github.com/abneeshsingh21/neuroshell/blob/main/LICENSE
-ShortDescription: AI-powered intelligent terminal — plain English to shell, zero-trust safety, native C++20 host
+LicenseUrl: https://github.com/ASWorks-Studios/neuroshell/blob/main/LICENSE
+ShortDescription: Local-first developer terminal with bounded on-device command assistance
 Description: |-
-  NeuroShell unites a high-performance native C++20 terminal host with an
-  intelligent Python AI daemon: natural-language command translation, 4-layer
-  zero-trust safety validation, blast-radius previews, universal undo,
-  kernel-level sandboxing, an MCP server mode, and verified signed self-updates.
+  Review-only candidate for the Windows local-first developer terminal.
+  This template is not a published or certified package-manager channel.
+  Requires Python 3.12 and manual install_runtime.py bootstrap from the
+  complete verified bundle. Natural-language support is bounded.
 Moniker: neuroshell
 Tags:
   - terminal
@@ -24,6 +24,6 @@ Tags:
   - cli
   - copilot
   - developer-tools
-ReleaseNotesUrl: https://github.com/abneeshsingh21/neuroshell/blob/main/CHANGELOG.md
+ReleaseNotesUrl: https://github.com/ASWorks-Studios/neuroshell/blob/main/CHANGELOG.md
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0

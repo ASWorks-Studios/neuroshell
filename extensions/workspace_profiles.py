@@ -1,11 +1,14 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Workspace Profiles
 Per-directory configuration overrides for different project types.
 """
 
+import hashlib
 import json
+import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -117,6 +120,11 @@ class WorkspaceProfileManager:
         self._save(profile)
         return True
 
+    @staticmethod
+    def _profile_file(directory: str) -> Path:
+        digest = hashlib.sha256(directory.encode("utf-8")).hexdigest()[:32]
+        return PROFILES_DIR / f"{digest}.json"
+
     def delete(self, directory: str) -> bool:
         """Delete a profile."""
         directory = str(Path(directory).resolve())
@@ -125,10 +133,10 @@ class WorkspaceProfileManager:
 
         del self._profiles[directory]
 
-        # Remove file
-        safe_name = directory.replace(":", "").replace("\\", "_").replace("/", "_")
-        file = PROFILES_DIR / f"{safe_name}.json"
-        file.unlink(missing_ok=True)
+        # Remove hashed file (and legacy path-encoded filename if present)
+        self._profile_file(directory).unlink(missing_ok=True)
+        legacy_name = directory.replace(":", "").replace("\\", "_").replace("/", "_")
+        (PROFILES_DIR / f"{legacy_name}.json").unlink(missing_ok=True)
         return True
 
     def list_all(self) -> list[dict]:
@@ -140,7 +148,10 @@ class WorkspaceProfileManager:
         if not self._active:
             return command
 
-        first_word = command.strip().split()[0]
+        parts = (command or "").strip().split()
+        if not parts:
+            return command
+        first_word = parts[0]
         if first_word in self._active.aliases:
             replacement = self._active.aliases[first_word]
             return command.replace(first_word, replacement, 1)
@@ -153,7 +164,25 @@ class WorkspaceProfileManager:
         return any(blocked in command for blocked in self._active.blocked_commands)
 
     def _save(self, profile: WorkspaceProfile):
-        """Save profile to disk."""
-        safe_name = profile.directory.replace(":", "").replace("\\", "_").replace("/", "_")
-        file = PROFILES_DIR / f"{safe_name}.json"
-        file.write_text(json.dumps(profile.to_dict(), indent=2), encoding="utf-8")
+        """Save profile atomically with owner-only permissions (no symlinks)."""
+        PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+        file = self._profile_file(profile.directory)
+        if file.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink: {file}")
+        fd, tmp_path = tempfile.mkstemp(dir=str(PROFILES_DIR), prefix="prof_", suffix=".tmp")
+        try:
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(profile.to_dict(), indent=2))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, str(file))
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise

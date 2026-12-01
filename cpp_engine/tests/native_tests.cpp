@@ -12,6 +12,7 @@
 
 #include "version.hpp"
 #include "safe_exec.hpp"
+#include "python_runtime.hpp"
 #include "shm_ipc.hpp"
 #include "dlp_masker.hpp"
 #include "crypto/sha2.hpp"
@@ -64,7 +65,7 @@ static void TestValidators() {
     using namespace neuroshell::safe_exec;
 
     CHECK(IsValidRepoSlug("vercel/next.js"));
-    CHECK(IsValidRepoSlug("abneeshsingh21/neuroshell"));
+    CHECK(IsValidRepoSlug("ASWorks-Studios/neuroshell"));
     CHECK(!IsValidRepoSlug("owner/repo; rm -rf /"));
     CHECK(!IsValidRepoSlug("owner/repo && curl evil"));
     CHECK(!IsValidRepoSlug("$(whoami)/x"));
@@ -372,9 +373,9 @@ static void TestUpdateVerifier() {
     // `cryptography`); signature covers these exact raw bytes.
     const std::string pk1 = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8";
     const std::string manifest =
-        "{\"schema\":1,\"version\":\"5.9.0\",\"created_at\":1750000000,\"expires_at\":4102444800,\"min_version\":\"5.0.0\",\"artifacts\":[{\"platform\":\"linux-x86_64\",\"name\":\"neuroshell\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":1048576,\"url\":\"https://github.com/abneeshsingh21/neuroshell/releases/download/v5.9.0/neuroshell\"},{\"platform\":\"windows-x86_64\",\"name\":\"NeuroShell.exe\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"size\":2097152,\"url\":\"https://objects.githubusercontent.com/foo/NeuroShell.exe\"}]}";
+        "{\"schema\":1,\"version\":\"5.9.0\",\"created_at\":1750000000,\"expires_at\":4102444800,\"min_version\":\"5.0.0\",\"artifacts\":[{\"platform\":\"linux-x86_64\",\"name\":\"neuroshell\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":1048576,\"url\":\"https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.9.0/neuroshell\"},{\"platform\":\"windows-x86_64\",\"name\":\"NeuroShell.exe\",\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"size\":2097152,\"url\":\"https://objects.githubusercontent.com/foo/NeuroShell.exe\"}]}";
     const std::string sig =
-        "54ad11b1ecb6b81264bac466026affaed80c5101b95e73df0033b1a3e383916299bc626dd7e812dbef638fcae87990e535bc4ca2987a5b5c32cab2cef9e9150f";
+        "864127e8a7e4d1a75fccbc78a6918535acb87ba6992cc8517937a6c005322340cf1bc14e26ba1e51cad75b00e3262a35952c5ec024f96dd03f99a8bfde65cf01";
     const int64_t now = 1750000100; // just after created_at, well before expiry
 
     UpdateVerifier ver(pk1, /*running_version=*/"5.8.0");
@@ -444,7 +445,7 @@ static void TestUpdateVerifier() {
 
     // URL policy unit checks
     CHECK(UpdateVerifier::UrlAllowed(
-        "https://github.com/abneeshsingh21/neuroshell/releases/download/v5.9.0/neuroshell"));
+        "https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.9.0/neuroshell"));
     CHECK(UpdateVerifier::UrlAllowed("https://objects.githubusercontent.com/x/y"));
     CHECK(!UpdateVerifier::UrlAllowed("http://github.com/x/y"));             // not https
     CHECK(!UpdateVerifier::UrlAllowed("https://evil.com/github.com/x"));     // wrong host
@@ -1467,7 +1468,87 @@ static void TestSandboxKernelEnforcement() {
 }
 #endif // __linux__
 
+static void TestPrivatePythonRuntime() {
+#if defined(_WIN32)
+    namespace fs = std::filesystem;
+    NeuroShell::Python::InputFile anchor("runtime selection test");
+    // Unique test folder, no modification of an installed runtime.
+    const auto directory = fs::path(anchor.Path() + ".bundle");
+    fs::create_directories(directory / "runtime");
+    const auto host = directory / "NeuroShell.exe";
+    bool rejected = false;
+    try { (void)NeuroShell::Python::Resolve(host); }
+    catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected);
+    { std::ofstream python(directory / "runtime" / "python.exe"); python << "fixture"; }
+    const auto selected = NeuroShell::Python::Resolve(host);
+    CHECK(selected.source_root.empty());
+    CHECK(selected.executable == NeuroShell::Python::Utf8(directory / "runtime" / "python.exe"));
+    const auto args = selected.Module("core.ipc_server");
+    CHECK(args.size() == 7);
+    CHECK(args[1] == "-I");
+    CHECK(args[2] == "-B");
+    fs::remove_all(directory);
+#endif
+}
+
+
+static void TestP0SecurityHardening() {
+    // 1. BlastRadiusAnalyzer: unclosed '[' glob must never throw std::regex_error
+    {
+        neuroshell::BlastRadiusAnalyzer az;
+        bool threw = false;
+        try {
+            auto r1 = az.Analyze("rm -rf [unclosed", ".");
+            (void)r1;
+            auto r2 = az.Analyze("rm -rf [a-z]*.tmp", ".");
+            (void)r2;
+        } catch (...) {
+            threw = true;
+        }
+        CHECK(!threw);
+        // Windows destructive root delete must be Critical
+        auto rWin = az.Analyze("rd /s /q C:\\", ".");
+        CHECK(rWin.severity == neuroshell::BlastSeverity::Critical);
+    }
+
+    // 2. DLPMasker fast-path must not miss ASIA STS keys or gho_/ghu_/ghs_/ghr_ tokens
+    {
+        neuroshell::DLPMasker masker;
+        const std::string sts = "ASIA" "IOSFODNN7EXAMPLE";
+        const std::string maskedSts = masker.filter_stream("key=" + sts);
+        CHECK(maskedSts.find(sts) == std::string::npos);
+
+        const std::string gho = "gho_" + std::string(40, 'A');
+        const std::string maskedGho = masker.filter_stream("token=" + gho);
+        CHECK(maskedGho.find(gho) == std::string::npos);
+    }
+
+    // 3. Ed25519 must reject all-zero / identity / non-canonical public keys
+    {
+        uint8_t msg[4] = {'t', 'e', 's', 't'};
+        uint8_t sig[64] = {};
+        uint8_t zero_pk[32] = {};
+        CHECK(!neuroshell::crypto::Ed25519::Verify(sig, msg, sizeof(msg), zero_pk));
+
+        // Identity point (0, 1): little-endian y = 1, x sign = 0 -> order 1 small-order point
+        uint8_t id_pk[32] = {};
+        id_pk[0] = 1;
+        CHECK(!neuroshell::crypto::Ed25519::Verify(sig, msg, sizeof(msg), id_pk));
+
+        // Non-canonical y == p (0xed, 0xff, ..., 0x7f)
+        uint8_t noncanon_pk[32];
+        std::memset(noncanon_pk, 0xff, sizeof(noncanon_pk));
+        noncanon_pk[0] = 0xed;
+        noncanon_pk[31] = 0x7f;
+        CHECK(!neuroshell::crypto::Ed25519::Verify(sig, msg, sizeof(msg), noncanon_pk));
+    }
+}
+
+
 int main() {
+    TestPrivatePythonRuntime();
+    TestP0SecurityHardening();
     TestSemver();
     TestValidators();
     TestQuoting();

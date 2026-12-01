@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell NLP — Embedding Utilities  (Production Grade)
 =========================================================
@@ -12,6 +12,7 @@ Provides a unified EmbeddingModel with:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
@@ -29,7 +30,8 @@ try:
         SentenceTransformer as _SentenceTransformer,  # type: ignore[import-not-found]
     )
     _HAS_ST = True
-except ImportError:
+except Exception as _st_exc:
+    _log.debug("sentence-transformers unavailable (%s); using TF-IDF fallback", _st_exc)
     _HAS_ST = False
 
 # ---------------------------------------------------------------------------
@@ -77,6 +79,17 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 # Main EmbeddingModel
 # ---------------------------------------------------------------------------
+
+def _stable_vector(tokens: list[str], vocab: dict[str, int]) -> np.ndarray:
+    if vocab:
+        return _tfidf_vector(tokens, vocab)
+    vector = np.zeros(512, dtype=np.float32)
+    for token in tokens:
+        digest = hashlib.sha256(token.encode()).digest()
+        vector[int.from_bytes(digest[:4], "little") % 512] += 1.0 if digest[4] & 1 else -1.0
+    norm = np.linalg.norm(vector)
+    return vector / norm if norm else vector
+
 
 class EmbeddingModel:
     """
@@ -143,17 +156,10 @@ class EmbeddingModel:
                         normalize_embeddings=True,
                     )
                     return result[0]
-                except Exception:
-                    pass  # fall through to TF-IDF
+                except Exception as exc:
+                    raise RuntimeError("Embedding backend failed; index remains in its original space") from exc
 
-            # TF-IDF fallback
-            tokens = _tokenise(text)
-            vocab = dict(self._tfidf_vocab)
-            # Add OOV tokens to vocab temporarily
-            for tok in tokens:
-                if tok not in vocab:
-                    vocab[tok] = len(vocab)
-            return _tfidf_vector(tokens, vocab)
+            return _stable_vector(_tokenise(text), self._tfidf_vocab)
 
     # ------------------------------------------------------------------
     # Batch embed
@@ -162,7 +168,7 @@ class EmbeddingModel:
     def embed_batch(self, texts: list[str]) -> np.ndarray:
         """Return a 2D array (N, D) of normalised embeddings."""
         if not texts:
-            return np.zeros((0, 1), dtype=np.float32)
+            return np.zeros((0, self.dimension), dtype=np.float32)
         if not self._loaded:
             self.initialize()
 
@@ -175,15 +181,10 @@ class EmbeddingModel:
                         normalize_embeddings=True,
                         batch_size=32,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    raise RuntimeError("Embedding backend failed; index remains in its original space") from exc
 
-            # TF-IDF batch fallback
-            all_tokens = [_tokenise(t) for t in texts]
-            # Build unified vocab from corpus + new texts
-            combined = list(self._tfidf_corpus_tokens) + all_tokens
-            vocab = _build_vocab(combined)
-            return np.stack([_tfidf_vector(tok, vocab) for tok in all_tokens])
+            return np.stack([_stable_vector(_tokenise(text), self._tfidf_vocab) for text in texts])
 
     # ------------------------------------------------------------------
     # Similarity helpers
@@ -241,7 +242,9 @@ class EmbeddingModel:
     @property
     def dimension(self) -> int:
         if self._backend == "sentence-transformers":
-            return 384  # MiniLM-L6-v2
+            if self._st_model is not None:
+                return int(self._st_model.get_sentence_embedding_dimension())
+            return 384
         return len(self._tfidf_vocab) or 512
 
     def __repr__(self) -> str:

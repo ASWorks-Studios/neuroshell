@@ -38,6 +38,7 @@ import os
 import struct
 import sys
 import threading
+from typing import Any
 
 SHM_RING_CAPACITY = 8 * 1024 * 1024  # 8 MB — must match C++ host
 SHM_MAGIC = 0x4E455552  # "NEUR"
@@ -70,6 +71,7 @@ class SHMClientBridge:
 
     def __init__(self, stream: bool = False):
         self._buf = None
+        self._posix_shm: Any = None
         self._is_connected = False
         self._lock = threading.Lock()
         self._win_name = SHM_STREAM_WIN_NAME if stream else SHM_WIN_NAME
@@ -80,6 +82,7 @@ class SHMClientBridge:
 
     def _connect(self) -> None:
         total = SHM_HEADER_SIZE + SHM_RING_CAPACITY
+        self._posix_shm = None
         try:
             import mmap
 
@@ -87,13 +90,18 @@ class SHMClientBridge:
                 self._buf = mmap.mmap(-1, total, tagname=self._win_name)
             else:
                 path = "/dev/shm" + self._posix_name
-                if not os.path.exists(path):
-                    return
-                fd = os.open(path, os.O_RDWR)
-                try:
-                    self._buf = mmap.mmap(fd, total)
-                finally:
-                    os.close(fd)
+                if os.path.exists(path):
+                    fd = os.open(path, os.O_RDWR)
+                    try:
+                        self._buf = mmap.mmap(fd, total)
+                    finally:
+                        os.close(fd)
+                else:
+                    # macOS / BSD POSIX shm_open fallback via stdlib multiprocessing.shared_memory
+                    from multiprocessing import shared_memory
+                    shm_name = self._posix_name.lstrip("/")
+                    self._posix_shm = shared_memory.SharedMemory(name=shm_name, create=False)
+                    self._buf = self._posix_shm.buf
 
             if not self._validate_header():
                 self.close()
@@ -101,12 +109,7 @@ class SHMClientBridge:
             self._is_connected = True
         except Exception:
             self._is_connected = False
-            if self._buf is not None:
-                try:
-                    self._buf.close()
-                except Exception:
-                    pass
-            self._buf = None
+            self.close()
 
     def _validate_header(self) -> bool:
         if self._buf is None:
@@ -157,6 +160,9 @@ class SHMClientBridge:
 
             with self._lock:
                 write_cursor, read_cursor = self._get_cursors()
+                if write_cursor < read_cursor:
+                    struct.pack_into("<Q", self._buf, _OFF_READ, write_cursor)
+                    read_cursor = write_cursor
                 if (write_cursor - read_cursor) + data_len + 4 > SHM_RING_CAPACITY:
                     return False  # Ring full — backpressure
 
@@ -229,6 +235,9 @@ class SHMClientBridge:
                 return False
             with self._lock:
                 write_cursor, read_cursor = self._get_cursors()
+                if write_cursor < read_cursor:
+                    struct.pack_into("<Q", self._buf, _OFF_READ, write_cursor)
+                    read_cursor = write_cursor
                 if (write_cursor - read_cursor) + data_len + 4 > SHM_RING_CAPACITY:
                     return False  # Ring full — backpressure
                 self._ring_write(write_cursor, struct.pack("<I", data_len))
@@ -275,6 +284,13 @@ class SHMClientBridge:
             except Exception:
                 pass
             self._buf = None
+        posix_shm = self._posix_shm
+        if posix_shm is not None:
+            try:
+                posix_shm.close()
+            except Exception:
+                pass
+            self._posix_shm = None
         self._is_connected = False
 
     def __enter__(self):

@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Semantic Workspace Graph Engine for NeuroShell.
 Discovers local repository manifests, build tools, package managers,
@@ -12,10 +12,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 
 @dataclass
@@ -58,24 +58,36 @@ class WorkspaceProjectGraph:
     """
 
     _CACHE: dict[str, tuple[float, ProjectManifest]] = {}
+    _CACHE_LOCK = threading.Lock()
     CACHE_TTL_SECONDS = 5.0
+    MAX_CACHE_ENTRIES = 128
 
     @classmethod
     def get_manifest(cls, directory: str | Path | None = None) -> ProjectManifest:
-        """Fetch or dynamically scan workspace manifest with short TTL cache."""
+        """Fetch or dynamically scan workspace manifest with bounded, thread-safe TTL cache."""
         target_dir = Path(directory or os.getcwd()).resolve()
         dir_key = str(target_dir)
 
-        # Check cache
-        import time
-        now = time.time()
-        if dir_key in cls._CACHE:
-            ts, cached = cls._CACHE[dir_key]
-            if (now - ts) < cls.CACHE_TTL_SECONDS:
-                return cached
+        now = time.monotonic()
+        with cls._CACHE_LOCK:
+            cached_entry = cls._CACHE.get(dir_key)
+            if cached_entry is not None:
+                ts, cached = cached_entry
+                if (now - ts) < cls.CACHE_TTL_SECONDS:
+                    return cached
 
         manifest = cls._scan(target_dir)
-        cls._CACHE[dir_key] = (now, manifest)
+        with cls._CACHE_LOCK:
+            now = time.monotonic()
+            cls._CACHE[dir_key] = (now, manifest)
+            if len(cls._CACHE) > cls.MAX_CACHE_ENTRIES:
+                # Evict expired entries first, then oldest entries
+                expired = [k for k, (ts, _) in cls._CACHE.items() if (now - ts) >= cls.CACHE_TTL_SECONDS]
+                for k in expired:
+                    cls._CACHE.pop(k, None)
+                while len(cls._CACHE) > cls.MAX_CACHE_ENTRIES:
+                    oldest_key = min(cls._CACHE.items(), key=lambda item: item[1][0])[0]
+                    cls._CACHE.pop(oldest_key, None)
         return manifest
 
     @classmethod
@@ -95,9 +107,15 @@ class WorkspaceProjectGraph:
                 manifest.package_manager = "bun"
 
             try:
-                with open(pkg_json, "r", encoding="utf-8") as f:
+                with open(pkg_json, encoding="utf-8") as f:
                     data = json.load(f)
-                    manifest.scripts = data.get("scripts", {})
+                    scripts = data.get("scripts", {})
+                    if isinstance(scripts, dict):
+                        manifest.scripts = {key: value for key, value in scripts.items()
+                            if isinstance(key, str) and isinstance(value, str)}
+                    declared = data.get("packageManager", "")
+                    if isinstance(declared, str) and re.fullmatch(r"(?:npm|pnpm|yarn|bun)@[^\s]+", declared):
+                        manifest.package_manager = declared.split("@", 1)[0]
                     deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
                     if "next" in deps:
                         manifest.framework = "next"
@@ -119,7 +137,8 @@ class WorkspaceProjectGraph:
         if pyproject.exists() or reqs.exists() or setup_py.exists():
             if manifest.project_type == "generic":
                 manifest.project_type = "python"
-            manifest.package_manager = "uv" if (root / "uv.lock").exists() else "pip"
+            if manifest.project_type == "python":
+                manifest.package_manager = "uv" if (root / "uv.lock").exists() else "pip"
 
             # Check virtual environment
             for vname in (".venv", "venv", "env", ".env"):
@@ -164,7 +183,10 @@ class WorkspaceProjectGraph:
             if cp.exists():
                 try:
                     text = cp.read_text(encoding="utf-8", errors="ignore")
-                    services = re.findall(r"^\s{2}([a-zA-Z0-9_-]+):\s*$", text, re.MULTILINE)
+                    # Parse the common block-style services section only.
+                    # Top-level volumes/networks must never become runnable services.
+                    section = re.search(r"^services:\s*(?:#.*)?\n((?:[ \t].*\n|\s*\n)*)", text + "\n", re.MULTILINE)
+                    services = re.findall(r"^ {2}([a-zA-Z0-9_-]+):\s*(?:#.*)?$", section[1], re.MULTILINE) if section else []
                     if services:
                         manifest.docker_services = services
                     # Extract exposed ports
@@ -192,21 +214,22 @@ class WorkspaceProjectGraph:
         return manifest
 
     @classmethod
-    def resolve_action(cls, natural_intent: str, directory: str | Path | None = None) -> str | None:
+    def resolve_action(cls, natural_intent: str, directory: str | Path | None = None, *, shell: str | None = None) -> str | None:
         """
         Map common developer natural intents directly to verified repository commands.
         Eliminates LLM latency and hallucination for common workspace workflows.
         """
         manifest = cls.get_manifest(directory)
         intent = natural_intent.lower().strip()
-        is_windows = os.name == "nt"
+        from core.shell_syntax import quote_argument, shell_name
+        dialect = shell_name(shell)
 
         # If the intent is explicitly targeting a specific file with extension, do not intercept as generic project command
         if re.search(r"\b(?:run|execute|compile)\s+\S+\.[a-zA-Z0-9]+\b", intent):
             return None
 
         # 1. Dev Server Start
-        if re.search(r"\b(?:start|run|launch)\s+(?:the\s+)?(?:dev|development|frontend|client|app|server)\b", intent):
+        if re.fullmatch(r"(?:start|run|launch)\s+(?:the\s+)?(?:dev(?:elopment)?(?:\s+server)?|frontend|client|app|server)", intent):
             if manifest.project_type == "node":
                 if "dev" in manifest.scripts:
                     return f"{manifest.package_manager} run dev"
@@ -227,49 +250,58 @@ class WorkspaceProjectGraph:
                 return "go run ."
 
         # 2. Test Suite Execution
-        if re.search(r"\b(?:run|execute)\s+(?:the\s+)?(?:tests?|test\s+suite|unit\s+tests?|spec)\b", intent):
+        if re.fullmatch(r"(?:run|execute)\s+(?:the\s+)?(?:tests?|test\s+suite|unit\s+tests?|spec)", intent):
             if manifest.project_type == "node":
                 if "test" in manifest.scripts:
                     return f"{manifest.package_manager} test"
             elif manifest.project_type == "python":
-                return "pytest"
+                return "python -m pytest"
             elif manifest.project_type == "rust":
                 return "cargo test"
             elif manifest.project_type == "go":
                 return "go test ./..."
 
         # 3. Project Build
-        if re.search(r"\b(?:build|compile)\s+(?:the\s+)?(?:project|app|code|release|bundle)\b", intent):
+        if re.fullmatch(r"(?:build|compile)\s+(?:the\s+)?(?:project|app|code|release|bundle)", intent):
             if manifest.project_type == "node" and "build" in manifest.scripts:
                 return f"{manifest.package_manager} run build"
             elif manifest.project_type == "rust":
-                return "cargo build --release"
+                return "cargo build --release" if intent.endswith("release") else "cargo build"
             elif manifest.project_type == "go":
                 return "go build -v ."
 
         # 4. Linter / Formatter
-        if re.search(r"\b(?:run|check)\s+(?:the\s+)?(?:linter|lint|formatting|typecheck)\b", intent):
+        check = re.fullmatch(r"(?:run|check)\s+(?:the\s+)?(linter|lint|formatting|formatter|format|typecheck|type\s+check)", intent)
+        if check:
+            action = check[1]
+            script = "lint" if action in {"lint", "linter"} else "typecheck" if action in {"typecheck", "type check"} else "format"
             if manifest.project_type == "node":
-                if "lint" in manifest.scripts:
-                    return f"{manifest.package_manager} run lint"
+                if script in manifest.scripts:
+                    return f"{manifest.package_manager} run {script}"
             elif manifest.project_type == "python":
-                return "ruff check ." if is_windows else "ruff check ."
+                return {"lint": "ruff check .", "format": "ruff format .", "typecheck": "mypy ."}[script]
 
         # 5. Database & Docker Services
-        if re.search(r"\b(?:start|up|launch)\s+(?:the\s+)?(?:database|db|postgres|redis|containers?|services?)\b", intent):
+        service = re.fullmatch(r"(?:start|up|launch)\s+(?:the\s+)?([\w-]+)(?:\s+(?:service|database))?", intent)
+        if service:
             if manifest.docker_services:
-                # Find matching service if specified
-                for s in manifest.docker_services:
-                    if s.lower() in intent:
-                        return f"docker compose up -d {s}"
-                return "docker compose up -d"
+                if service[1] in {"containers", "services"}:
+                    return "docker compose up -d"
+                names = {name.lower(): name for name in manifest.docker_services}
+                if service[1] in names:
+                    return f"docker compose up -d {quote_argument(names[service[1]], dialect)}"
 
         # 6. Virtual Environment Activation
-        if re.search(r"\b(?:activate)\s+(?:the\s+)?(?:venv|virtual\s*env)\b", intent):
+        if re.fullmatch(r"activate\s+(?:the\s+)?(?:venv|virtual\s*env(?:ironment)?)", intent):
             if manifest.venv_path:
                 vrel = manifest.venv_path.relative_to(manifest.root_dir)
-                if is_windows:
-                    return f"{vrel}\\Scripts\\activate"
-                return f"source {vrel}/bin/activate"
+                if dialect in {"powershell", "pwsh"}:
+                    path = vrel / ("Scripts" if os.name == "nt" else "bin") / "Activate.ps1"
+                    return f". {quote_argument(str(path), dialect)}"
+                if dialect == "cmd":
+                    return f"call {quote_argument(str(vrel / 'Scripts' / 'activate.bat'), dialect)}"
+                script = 'activate.fish' if dialect == 'fish' else 'activate'
+                path = vrel / ('Scripts' if os.name == 'nt' else 'bin') / script
+                return f". {quote_argument(path.as_posix(), dialect)}" if dialect != 'fish' else f"source {quote_argument(path.as_posix(), dialect)}"
 
         return None

@@ -1,0 +1,88 @@
+==================================================================
+🧠 NeuroShell Native AI Inference & Vector Search Benchmark
+==================================================================
+[*] Loading Tokenizer: tokenizer.json
+[*] Initializing ONNXRuntime Session: model_int8.onnx
+[+] Model Inputs:  ['input_ids', 'attention_mask']
+[+] Model Outputs: ['vector_256', 'embedding_768']
+[*] Loading Action Vectors DB: action_vectors.db
+[+] Loaded 80 canonical action vectors (dim=256).
+
+==================================================================
+🚀 RUNNING REAL-TIME INFERENCE & RETRIEVAL
+==================================================================
+
+Query: "undo last commit keeping changes" (Expected: [GIT]) [✅ MATCH]
+  Latency:    287.95 ms
+  Top Match:  git_undo_last_commit_keep_staged (Category: GIT, Similarity: 0.8346)
+  Command:    git reset --soft HEAD~1
+  Runner-up:  git_undo_last_commit_soft (Category: GIT, Similarity: 0.7532)
+
+Query: "compile modern c++ project with release flags" (Expected: [POLYGLOT_DEV]) [✅ MATCH]
+  Latency:    322.73 ms
+  Top Match:  polyglot_compile_cpp20 (Category: POLYGLOT_DEV, Similarity: 0.8912)
+  Command:    g++ -std=c++20 -O2 -Wall -Wextra {file} -o {out}
+  Runner-up:  sys_memory_usage (Category: SYSTEM, Similarity: 0.5139)
+
+Query: "docker remove all stopped containers" (Expected: [DOCKER]) [✅ MATCH]
+  Latency:    345.08 ms
+  Top Match:  docker_prune_containers_only (Category: DOCKER, Similarity: 0.9910)
+  Command:    docker container prune -f
+  Runner-up:  docker_exec_shell (Category: DOCKER, Similarity: 0.6014)
+
+Query: "show git reflog history" (Expected: [GIT]) [✅ MATCH]
+  Latency:    263.64 ms
+  Top Match:  git_reflog_inspect_history (Category: GIT, Similarity: 0.8794)
+  Command:    git reflog -n 15
+  Runner-up:  web_ffuf_parameter_fuzz (Category: WEB_SECURITY, Similarity: 0.2870)
+
+Query: "list top memory consuming processes" (Expected: [PROCESS]) [✅ MATCH]
+  Latency:    375.68 ms
+  Top Match:  proc_top_memory (Category: PROCESS, Similarity: 0.9951)
+  Command:    ps aux --sort=-%mem | head -n 6
+  Runner-up:  sys_memory_usage (Category: SYSTEM, Similarity: 0.5534)
+
+Query: "run stealth syn port scan without ping probe" (Expected: [RECON_SCANNING]) [✅ MATCH]
+  Latency:    231.60 ms
+  Top Match:  recon_nmap_syn_stealth (Category: RECON_SCANNING, Similarity: 0.7921)
+  Command:    nmap -sS -sV -sC -T4 -v {target}
+  Runner-up:  recon_nmap_ping_bypass_pn (Category: RECON_SCANNING, Similarity: 0.5729)
+
+Query: "find suid binaries for privilege escalation" (Expected: [PRIVESC]) [✅ MATCH]
+  Latency:    182.30 ms
+  Top Match:  privesc_find_suid_bins (Category: PRIVESC, Similarity: 0.9762)
+  Command:    find / -perm -4000 -type f -exec ls -la {} + 2>/dev/null
+  Runner-up:  recon_nmap_syn_stealth (Category: RECON_SCANNING, Similarity: 0.3255)
+
+Query: "fuzz hidden directories and files on target web server" (Expected: [WEB_SECURITY]) [✅ MATCH]
+  Latency:    234.59 ms
+  Top Match:  web_gobuster_dir_fuzz (Category: WEB_SECURITY, Similarity: 0.7488)
+  Command:    gobuster dir -u {url} -w /usr/share/wordlists/dirb/common.txt -x php,html,txt -t 30 -q
+  Runner-up:  sysadmin_disk_usage_top_folders (Category: SYSADMIN_CORE, Similarity: 0.4964)
+
+Query: "crack wpa2 handshake with rockyou wordlist" (Expected: [CRACKING]) [⚠️ MISMATCH]
+  Latency:    209.30 ms
+  Top Match:  web_wpscan_plugin_enum (Category: WEB_SECURITY, Similarity: 0.8779)
+  Command:    wpscan --url http://{target} --enumerate vp,vt,u
+  Runner-up:  docker_stop_all_containers (Category: DOCKER, Similarity: 0.2681)
+
+Query: "generate base64 encoded powershell reverse shell" (Expected: [ORCHESTRATION]) [⚠️ MISMATCH]
+  Latency:    220.71 ms
+  Top Match:  sys_memory_usage (Category: SYSTEM, Similarity: 0.7051)
+  Command:    free -h
+  Runner-up:  orchestration_stage_and_listen (Category: ORCHESTRATION, Similarity: 0.4336)
+
+Query: "execute automated reconnaissance scan on target host" (Expected: [RECON_SCANNING]) [⚠️ MISMATCH]
+  Latency:    398.88 ms
+  Top Match:  net_test_port_connectivity (Category: NETWORK, Similarity: 0.6781)
+  Command:    nc -zv {host} {port}
+  Runner-up:  recon_nmap_service_versions (Category: RECON, Similarity: 0.5549)
+
+==================================================================
+📊 BENCHMARK SUMMARY
+==================================================================
+Total Test Queries:      11
+Category Match Accuracy: 72.7% (8/11)
+Average Search Latency:  279.31 ms per query
+Target Threshold:        < 50.0 ms per query (Ultra-fast Native Terminal parity)
+==================================================================

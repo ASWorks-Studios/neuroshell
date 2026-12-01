@@ -1,9 +1,20 @@
-# Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
-# NeuroShell Core Engine
-from core.context import ContextManager
-from core.executor import ShellExecutor
-from core.history import CommandRecord, HistoryStore
-from core.output_parser import OutputParser
+"""Lazy core exports: migration/diagnostic imports must not load execution services."""
+from importlib import import_module
 
-__all__ = ["ShellExecutor", "ContextManager", "HistoryStore", "CommandRecord", "OutputParser"]
+_EXPORTS = {
+    "ShellExecutor": ("core.executor", "ShellExecutor"),
+    "ContextManager": ("core.context", "ContextManager"),
+    "HistoryStore": ("core.history", "HistoryStore"),
+    "CommandRecord": ("core.history", "CommandRecord"),
+    "OutputParser": ("core.output_parser", "OutputParser"),
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    module, attribute = _EXPORTS[name]
+    value = getattr(import_module(module), attribute)
+    globals()[name] = value
+    return value

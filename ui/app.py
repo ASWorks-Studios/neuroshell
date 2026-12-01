@@ -1,10 +1,12 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Terminal UI — Production Grade
 Spinners, syntax highlighting, pagination, responsive layout, notification toasts.
 """
 
+import csv
+import io
 import json
 import os
 import re
@@ -14,6 +16,7 @@ from contextlib import contextmanager
 try:
     from rich import box
     from rich.console import Console
+    from rich.markup import escape
     from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
     from rich.syntax import Syntax
     from rich.table import Table
@@ -171,7 +174,7 @@ class NeuroShellUI:
                 pass
         # Fallback to plain output
         if self.console:
-            self.console.print(output, end="")
+            self.console.print(output, end="", markup=False, highlight=False)
         else:
             print(output, end="")
 
@@ -187,7 +190,7 @@ class NeuroShellUI:
         lines = text.split("\n")
         if len(lines) <= page_size:
             if self.console:
-                self.console.print(text, end="")
+                self.console.print(text, end="", markup=False, highlight=False)
             else:
                 print(text, end="")
             return
@@ -195,7 +198,7 @@ class NeuroShellUI:
         for i in range(0, len(lines), page_size):
             chunk = "\n".join(lines[i:i + page_size])
             if self.console:
-                self.console.print(chunk)
+                self.console.print(chunk, markup=False, highlight=False)
             else:
                 print(chunk)
 
@@ -240,7 +243,7 @@ class NeuroShellUI:
                     self.console.print()
 
         if result.stderr and result.exit_code != 0:
-            self.console.print(f"\n[red]Error:[/red] {result.stderr.strip()}")
+            self.console.print(f"\nError: {result.stderr.strip()}", style="red", markup=False, highlight=False)
 
         # Status line
         status_parts = []
@@ -250,7 +253,7 @@ class NeuroShellUI:
             status_parts.append(f"[red]exit {result.exit_code}[/red]")
         if provenance:
             color = self.PROVENANCE_COLORS.get(provenance.source.value, "white")
-            status_parts.append(f"[{color}]{provenance.badge}[/{color}]")
+            status_parts.append(f"[{color}]{escape(provenance.badge)}[/{color}]")
         if status_parts:
             self.console.print(" ".join(status_parts))
 
@@ -267,7 +270,7 @@ class NeuroShellUI:
             return True
 
         if output_type in {"table", "csv"}:
-            return self._print_rich_table(raw_output)
+            return self._print_rich_table(raw_output, csv_output=output_type == "csv")
 
         if output_type == "key_value":
             data = getattr(parsed_output, "structured_data", None)
@@ -277,7 +280,7 @@ class NeuroShellUI:
             kv.add_column("Key", style="bold cyan")
             kv.add_column("Value", style="white")
             for key, value in data.items():
-                kv.add_row(str(key), str(value))
+                kv.add_row(Text(str(key)), Text(str(value)))
             self.console.print(kv)
             return True
 
@@ -286,14 +289,16 @@ class NeuroShellUI:
 
         return False
 
-    def _print_rich_table(self, raw_output: str) -> bool:
+    def _print_rich_table(self, raw_output: str, *, csv_output: bool = False) -> bool:
         """Best-effort conversion of plain text tabular output to a Rich table."""
         lines = [line.rstrip() for line in raw_output.splitlines() if line.strip()]
         if len(lines) < 2:
             return False
 
         # Try pipe-delimited first
-        if any("|" in line for line in lines[:3]):
+        if csv_output:
+            rows = list(csv.reader(io.StringIO(raw_output)))
+        elif any("|" in line for line in lines[:3]):
             rows = [[cell.strip() for cell in line.strip("|").split("|")] for line in lines]
         else:
             rows = [re.split(r"\s{2,}", line.strip()) for line in lines]
@@ -313,10 +318,10 @@ class NeuroShellUI:
         table = Table(box=box.SIMPLE_HEAVY, show_header=True)
         for idx, header in enumerate(headers):
             name = header if header else f"col_{idx + 1}"
-            table.add_column(name, overflow="fold")
+            table.add_column(Text(name), overflow="fold")
 
         for row in body:
-            table.add_row(*[str(cell) for cell in row])
+            table.add_row(*[Text(str(cell)) for cell in row])
 
         self.console.print(table)
         return True
@@ -345,7 +350,7 @@ class NeuroShellUI:
                 if level in upper:
                     style = level_style
                     break
-            self.console.print(line, style=style)
+            self.console.print(line, style=style, markup=False, highlight=False)
 
         return True
 
@@ -355,7 +360,7 @@ class NeuroShellUI:
             return
         colors = {"SAFE": "green", "CAUTION": "yellow", "DANGER": "red bold", "BLOCKED": "red bold reverse"}
         style = colors.get(safety_result.risk_level.value, "white")
-        self.console.print(f"[{style}]{safety_result.badge} {safety_result.reason}[/{style}]")
+        self.console.print(f"{safety_result.badge} {safety_result.reason}", style=style, markup=False, highlight=False)
 
     def print_translation(self, translation):
         if not self.console:
@@ -365,14 +370,14 @@ class NeuroShellUI:
         prov = ""
         if translation.provenance:
             color = self.PROVENANCE_COLORS.get(translation.provenance.source.value, "white")
-            prov = f" [{color}]{translation.provenance.badge}[/{color}]"
+            prov = f" [{color}]{escape(translation.provenance.badge)}[/{color}]"
 
         self.console.print(
-            f"  [bold cyan]→[/bold cyan] [bold white]{translation.command}[/bold white]"
+            f"  [bold cyan]→[/bold cyan] [bold white]{escape(translation.command)}[/bold white]"
             f"  [dim]({translation.confidence:.0%} confidence)[/dim]{prov}"
         )
         if translation.explanation:
-            self.console.print(f"  [dim]{translation.explanation}[/dim]")
+            self.console.print(f"  {translation.explanation}", style="dim", markup=False, highlight=False)
 
     def print_fix(self, fix_result):
         if not self.console:
@@ -381,26 +386,26 @@ class NeuroShellUI:
         prov = ""
         if fix_result.provenance:
             color = self.PROVENANCE_COLORS.get(fix_result.provenance.source.value, "white")
-            prov = f" [{color}]{fix_result.provenance.badge}[/{color}]"
-        self.console.print(f"\n  [bold green]🔧 Fix:[/bold green] [bold]{fix_result.fix_command}[/bold]{prov}")
-        self.console.print(f"  [dim]{fix_result.explanation}[/dim]")
+            prov = f" [{color}]{escape(fix_result.provenance.badge)}[/{color}]"
+        self.console.print(f"\n  [bold green]🔧 Fix:[/bold green] [bold]{escape(fix_result.fix_command)}[/bold]{prov}")
+        self.console.print(f"  {fix_result.explanation}", style="dim", markup=False, highlight=False)
 
     def print_explanation(self, explain_result):
         if not self.console:
             print(explain_result.summary)
             return
 
-        self.console.print(f"\n[bold cyan]📖 {explain_result.summary}[/bold cyan]")
+        self.console.print(f"\n📖 {explain_result.summary}", style="bold cyan", markup=False, highlight=False)
         if hasattr(explain_result, 'source') and explain_result.source:
-            self.console.print(f"  [dim]Source: {explain_result.source}[/dim]")
+            self.console.print(f"  Source: {explain_result.source}", style="dim", markup=False, highlight=False)
         for part in explain_result.breakdown:
-            self.console.print(f"  [bold]{part.get('part', '')}[/bold] → {part.get('meaning', '')}")
+            self.console.print(f"  [bold]{escape(part.get('part', ''))}[/bold] → {escape(part.get('meaning', ''))}")
         if explain_result.risks and explain_result.risks != ["none"] and explain_result.risks != ["No significant risks"]:
-            self.console.print(f"  [yellow]⚠️ Risks: {', '.join(explain_result.risks)}[/yellow]")
+            self.console.print(f"  ⚠️ Risks: {', '.join(explain_result.risks)}", style="yellow", markup=False, highlight=False)
         if hasattr(explain_result, 'examples') and explain_result.examples:
-            self.console.print(f"  [dim]Examples: {', '.join(explain_result.examples)}[/dim]")
+            self.console.print(f"  Examples: {', '.join(explain_result.examples)}", style="dim", markup=False, highlight=False)
         if explain_result.related_commands:
-            self.console.print(f"  [dim]Related: {', '.join(explain_result.related_commands)}[/dim]")
+            self.console.print(f"  Related: {', '.join(explain_result.related_commands)}", style="dim", markup=False, highlight=False)
 
     def print_pipeline(self, pipeline_result):
         """Print pipeline builder result."""
@@ -410,14 +415,14 @@ class NeuroShellUI:
 
         source = "[dim](template)[/dim]" if pipeline_result.from_template else "[dim](LLM)[/dim]"
         self.console.print(f"\n[bold cyan]🔗 Pipeline {source}[/bold cyan]")
-        self.console.print(f"  [bold white]{pipeline_result.pipeline}[/bold white]")
+        self.console.print(f"  {pipeline_result.pipeline}", style="bold white", markup=False, highlight=False)
         for i, step in enumerate(pipeline_result.steps, 1):
             cmd = step.get("command", "")
             purpose = step.get("purpose", "")
-            self.console.print(f"  [dim]{i}.[/dim] {cmd} — [dim]{purpose}[/dim]")
+            self.console.print(f"  [dim]{i}.[/dim] {escape(cmd)} — [dim]{escape(purpose)}[/dim]")
         if pipeline_result.validation_errors:
             for err in pipeline_result.validation_errors:
-                self.console.print(f"  [yellow]⚠ {err}[/yellow]")
+                self.console.print(f"  ⚠ {err}", style="yellow", markup=False, highlight=False)
 
     # ═══════════════════════════════════════════════════════
     # Notifications & Messages
@@ -430,49 +435,51 @@ class NeuroShellUI:
         color = styles.get(style, "white")
         icon = icons.get(style, "•")
         if self.console:
-            self.console.print(f"  [{color}]{icon} {message}[/{color}]")
+            self.console.print(f"  {icon} {message}", style=color, markup=False, highlight=False)
         else:
             print(f"  {icon} {message}")
 
     def print_hint(self, hint: str):
         if self.console:
-            self.console.print(f"[dim italic]{hint}[/dim italic]")
+            self.console.print(hint, style="dim italic", markup=False, highlight=False)
         else:
             print(hint)
 
     def print_error(self, message: str):
+        from core.request_context import record_command_error
+        record_command_error(message)
         if self.console:
-            self.console.print(f"[red]❌ {message}[/red]")
+            self.console.print(f"❌ {message}", style="red", markup=False, highlight=False)
         else:
             print(f"ERROR: {message}")
 
     def print_info(self, message: str):
         if self.console:
-            self.console.print(f"[cyan]{message}[/cyan]")
+            self.console.print(message, style="cyan", markup=False, highlight=False)
         else:
             print(message)
 
     def print_success(self, message: str):
         if self.console:
-            self.console.print(f"[green]✔ {message}[/green]")
+            self.console.print(f"✔ {message}", style="green", markup=False, highlight=False)
         else:
             print(f"OK: {message}")
 
     def confirm(self, message: str) -> bool:
-        """Ask for Y/n confirmation. Auto-approves in GUI/non-tty mode."""
+        """Require an explicit yes; absent or interrupted input is not consent."""
         import sys as _sys
-        # GUI mode: stdin is not a real tty — auto-confirm (user already pressed Run)
+        # GUI/API callers must provide their own approval UI, scoped to the action.
         if not hasattr(_sys.stdin, 'isatty') or not _sys.stdin.isatty():
-            return True  # silent auto-approve — no print to avoid polluting terminal
+            return False
         if self.console:
-            self.console.print(f"[yellow]{message}[/yellow] ", end="")
+            self.console.print(f"{message} ", style="yellow", markup=False, highlight=False, end="")
         else:
             print(f"{message} ", end="")
         try:
-            response = input("[Y/n] ").strip().lower()
-        except (EOFError, OSError, ValueError):
-            return True  # safe default — auto-approve
-        return response in ("y", "yes", "")
+            response = input("[y/N] ").strip().lower()
+        except (EOFError, OSError, ValueError, KeyboardInterrupt):
+            return False
+        return response in ("y", "yes")
 
     def get_prompt(self, cwd: str, git_branch: str = "", env_name: str = "", network: bool = True) -> str:
         """Build rich prompt with status indicators."""
@@ -484,7 +491,11 @@ class NeuroShellUI:
 
         # Shorten path
         home = str(os.path.expanduser("~"))
-        display_cwd = cwd.replace(home, "~")
+        display_cwd = cwd
+        if cwd == home:
+            display_cwd = "~"
+        elif cwd.startswith((home + "/", home + "\\")):
+            display_cwd = "~" + cwd[len(home):]
         parts.append(display_cwd)
 
         if git_branch:

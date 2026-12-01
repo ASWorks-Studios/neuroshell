@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Environment Variable Manager
 View, set, unset, and search environment variables from the REPL.
@@ -30,37 +30,72 @@ class EnvManager:
     - Format output for display
     """
 
+    _SENSITIVE_NAME_RE = re.compile(
+        r"(?:SECRET|TOKEN|PASSWORD|PASSWD|PWD|API[_-]?KEY|APIKEY|PRIVATE[_-]?KEY|CREDENTIAL|AUTH)",
+        re.IGNORECASE,
+    )
+    _VALID_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    _PROTECTED_LOADER_VARS = frozenset({
+        "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH", "COMSPEC", "NEUROSHELL_PYTHON", "PYTHONPATH",
+    })
+
     def __init__(self):
         self._session_vars: dict[str, str] = {}  # Vars set during this session
         self._unset_vars: set[str] = set()  # Vars unset during this session
 
+    @staticmethod
+    def _normalize_key(name: str) -> str:
+        cleaned = name.strip()
+        return cleaned.upper() if os.name == "nt" else cleaned
+
+    @classmethod
+    def _mask_display_value(cls, name: str, value: str) -> str:
+        if cls._SENSITIVE_NAME_RE.search(name):
+            return "[REDACTED]"
+        try:
+            from intelligence.pii_scrubber import scrub
+            return scrub(value)
+        except Exception:
+            return value
+
     def get(self, name: str) -> str | None:
         """Get an environment variable value."""
-        name = name.upper()
-        if name in self._unset_vars:
+        key = self._normalize_key(name)
+        if key in self._unset_vars:
             return None
-        if name in self._session_vars:
-            return self._session_vars[name]
-        return os.environ.get(name)
+        if key in self._session_vars:
+            return self._session_vars[key]
+        val = os.environ.get(key)
+        if val is None and os.name != "nt":
+            upper = key.upper()
+            if upper not in self._unset_vars:
+                val = self._session_vars.get(upper) or os.environ.get(upper)
+        return val
 
     def set_var(self, name: str, value: str) -> bool:
         """Set an environment variable for the current session."""
-        name = name.strip()
-        if not name:
+        key = self._normalize_key(name)
+        if (
+            not key
+            or not self._VALID_ENV_NAME_RE.fullmatch(key)
+            or key.upper() in self._PROTECTED_LOADER_VARS
+            or "\x00" in value
+        ):
             return False
 
-        os.environ[name] = value
-        self._session_vars[name] = value
-        self._unset_vars.discard(name)
+        os.environ[key] = value
+        self._session_vars[key] = value
+        self._unset_vars.discard(key)
         return True
 
     def unset_var(self, name: str) -> bool:
         """Unset an environment variable."""
-        name = name.strip()
-        if name in os.environ:
-            del os.environ[name]
-            self._unset_vars.add(name)
-            self._session_vars.pop(name, None)
+        key = self._normalize_key(name)
+        if key in os.environ:
+            del os.environ[key]
+            self._unset_vars.add(key)
+            self._session_vars.pop(key, None)
             return True
         return False
 
@@ -111,7 +146,7 @@ class EnvManager:
         lines = [f"\n🔧 Environment Variables ({len(env_vars)} total):\n"]
 
         for var in env_vars:
-            value_display = var.value
+            value_display = self._mask_display_value(var.name, var.value)
             if len(value_display) > max_value_len:
                 value_display = value_display[:max_value_len] + "..."
             marker = " 🔸" if var.source == "session" else ""
@@ -129,10 +164,12 @@ class EnvManager:
         if value is None:
             return f"❌ '{name}' is not set"
 
-        source = "session" if name in self._session_vars else "system"
+        key = self._normalize_key(name)
+        source = "session" if key in self._session_vars else "system"
+        masked = self._mask_display_value(name, value)
         lines = [
             f"\n🔧 {name}",
-            f"   Value:  {value}",
+            f"   Value:  {masked}",
             f"   Source: {source}",
         ]
 

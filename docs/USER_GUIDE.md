@@ -1,222 +1,184 @@
-# 📖 NeuroShell — Complete User Guide
+# NeuroShell — User Guide (`v5.18.0` Dual-Engine v2)
 
-Welcome to **NeuroShell**, the world's most advanced AI-powered intelligent terminal. NeuroShell bridges the gap between human language and low-level system commands, giving developers, system administrators, DevOps engineers, and students a blazing-fast, safe, and conversational command-line experience.
+Welcome to **NeuroShell** (*Powered by ASWorks*), a **local-first, zero-cloud AI developer terminal** written in native C++20 (`ConPTY` / POSIX PTY) backed by an on-device Python intelligence & safety daemon.
 
----
-
-## 📑 Table of Contents
-1. [What is NeuroShell?](#-what-is-neuroshell)
-2. [Why NeuroShell? (The Problems It Solves)](#-why-neuroshell-the-problems-it-solves)
-3. [How to Install & Launch](#-how-to-install--launch)
-4. [Your First 5 Minutes with NeuroShell](#-your-first-5-minutes-with-neuroshell)
-5. [Core Concepts in Simple Words](#-core-concepts-in-simple-words)
-6. [Everyday Developer Workflows](#-everyday-developer-workflows)
-7. [Visual Keyboard Shortcuts & Hotkeys](#-visual-keyboard-shortcuts--hotkeys)
+This guide explains how to use plain English, multi-step workflow planning, interactive command review, automatic error repair, safety previews, and productivity shortcuts in daily work.
 
 ---
 
-## 🌟 What is NeuroShell?
+## Table of Contents
 
-In traditional terminals (**Command Prompt, PowerShell, Bash, Zsh**), you must memorize hundreds of obscure flags and commands (e.g. `tar -xvf`, `netstat -ano | findstr :8080`, `lsof -i :8080`, `git log --graph --oneline`). If you make a typo or get the syntax wrong, the terminal gives you a cryptic error message or worse—accidentally deletes files.
-
-**NeuroShell replaces that complexity with natural intelligence**:
-- **You talk in plain English**: Type `"kill whatever is running on port 3000"` or `"create a postgres container with password secret"`, and NeuroShell instantly understands and runs the exact command.
-- **It is natively fast**: Built in **C++20**, NeuroShell boots in under **5 milliseconds** with 0ms keystroke latency.
-- **It guards your computer**: Every command passes through a **4-Layer Zero-Trust Safety Shield** that intercepts destructive operations before they touch your disk.
-- **It runs full-stack workflows**: Run frontend and backend concurrently in 1 command (`start frontend and backend`) with 0 orphaned zombie processes.
-
-```
-  ⌬ NeuroShell
-  Type plain English or press [F1] for Command Palette • /help for commands
-
-⌬ C:\Users\dev\my-project ❯ find all large mp4 files and sort by size
-  [AI:Groq] ❯ Get-ChildItem -Path . -Filter *.mp4 -Recurse | Sort-Object Length -Descending
-  Running command...
-```
+1. [Launching & First-Run Basics](#1-launching--first-run-basics)
+2. [How Dual-Engine v2 Works Behind Your Prompt](#2-how-dual-engine-v2-works-behind-your-prompt)
+3. [Plain-English Commands Across 5 Ecosystems](#3-plain-english-commands-across-5-ecosystems)
+4. [Provenance Badges, Latency & Spinner](#4-provenance-badges-latency--spinner)
+5. [Interactive Review Prompt: `[y]` `[e]` `[x]` `[n]`](#5-interactive-review-prompt-y-e-x-n)
+6. [Personal Semantic Cache (Learns Safely From You)](#6-personal-semantic-cache-learns-safely-from-you)
+7. [Safe Multi-Step English Pipeline Planner](#7-safe-multi-step-english-pipeline-planner)
+8. [Workspace Context Snapshot](#8-workspace-context-snapshot)
+9. [Smart Error Shield (Auto-Diagnosis & Fixer LoRA)](#9-smart-error-shield-auto-diagnosis--fixer-lora)
+10. [Safety Shield, Blast-Radius Preview & Universal Undo](#10-safety-shield-blast-radius-preview--universal-undo)
+11. [Navigation, Task Supervisor, DLP & Session Governance](#11-navigation-task-supervisor-dlp--session-governance)
 
 ---
 
-## 🎯 Why NeuroShell? (The Problems It Solves)
+## 1. Launching & First-Run Basics
 
-| Traditional Shells (PowerShell / Bash) | NeuroShell v5.6.0 |
-| :--- | :--- |
-| ❌ You must memorize hundreds of flags and syntax rules | ✅ Translates any natural English sentence to exact shell commands |
-| ❌ Cryptic stack traces when commands fail | ✅ Automatic root-cause diagnostics with 1-click `@fix` auto-repair |
-| ❌ Accidental destructive commands (`rm -rf`, `del *`) execute instantly | ✅ 4-Layer Safety Shield warns you of danger and file blast-radius |
-| ❌ Multi-service processes hang and leave ports locked (zombies) | ✅ Multi-process Task Supervisor with guaranteed 0-zombie cleanup |
-| ❌ Different commands on Windows, Mac, and Linux (`dir` vs `ls`, `type` vs `cat`) | ✅ Universal cross-platform syntax across Windows, macOS, and Linux |
-| ❌ API keys and passwords accidentally leaked on terminal screen | ✅ Real-time Viewport DLP automatically masks passwords and tokens |
+Start the native terminal (`NeuroShell.exe` on Windows, `./neuroshell` on Linux) or inspect health without launching an interactive shell:
 
----
+```powershell
+# Launch interactive terminal
+.\NeuroShell.exe
 
-## 🚀 How to Install & Launch
+# Bounded read-only daemon & model diagnostics
+.\NeuroShell.exe --status
 
-### 🪟 Windows Users
-- **1-Click Installer**: Download and run [**`NeuroShell-Setup-x64.msi`**](https://github.com/abneeshsingh21/neuroshell/releases/latest/download/NeuroShell-windows-x64-5.6.0.msi).
-- **1-Line PowerShell**:
-  ```powershell
-  irm https://raw.githubusercontent.com/abneeshsingh21/neuroshell/main/scripts/install.ps1 | iex
-  ```
-- **Standalone `.exe`**: Download [**`NeuroShell.exe`**](https://github.com/abneeshsingh21/neuroshell/releases/latest/download/NeuroShell.exe) and double-click to run!
-
----
-
-### 🍎 macOS Users (Apple Silicon M1/M2/M3/M4 & Intel)
-- **1-Line Terminal**:
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/abneeshsingh21/neuroshell/main/scripts/install.sh | bash
-  ```
-- **Homebrew**:
-  ```bash
-  brew tap abneeshsingh21/neuroshell && brew install neuroshell
-  ```
-
----
-
-### 🐧 Linux Users (Ubuntu, Debian, Fedora, Arch, WSL2)
-- **1-Line Shell**:
-  ```bash
-  curl -fsSL https://raw.githubusercontent.com/abneeshsingh21/neuroshell/main/scripts/install.sh | bash
-  ```
-- **Python / Pip**:
-  ```bash
-  pip install neuroshell && neuroshell
-  ```
-
----
-
-### 💻 Inside VS Code / Cursor / Windsurf
-1. Install [`neuroshell-vscode-5.6.0.vsix`](https://github.com/abneeshsingh21/neuroshell/releases/latest/download/neuroshell-vscode-5.6.0.vsix).
-2. Click **`⚡ Download & Setup NeuroShell`** in the notification popup.
-3. NeuroShell automatically becomes your default integrated terminal!
-
----
-
-## ⏱️ Your First 5 Minutes with NeuroShell
-
-### 1. Launch the App
-Open NeuroShell. You will be greeted by the minimalist header:
-```
-  ⌬ NeuroShell
-  Type plain English or press [F1] for Command Palette • /help for commands
-
-⌬ C:\Users\dev\projects ❯
+# Print native slash help without starting daemon or loading models
+.\NeuroShell.exe --help
 ```
 
-### 2. Try Natural Language
-Type plain English just like talking to a teammate:
-```bash
-show me all git commits from yesterday
-```
-NeuroShell will translate it to `git log --since="yesterday"` and execute it immediately.
+No API keys, cloud accounts, or Ollama installation are needed. NeuroShell detects your active shell (PowerShell on Windows, Bash on Linux, Zsh on macOS) and loads the verified on-device Tier-1 `BGE-Small INT8 ONNX` model immediately while keeping Tier-2 `Qwen2.5-Coder-0.5B` asleep at `0 MB` RAM until an open-ended request actually needs generative translation, error repair, or explanation.
 
-### 3. Try 1-Word Shortcuts
-```bash
-ports      # Instantly lists all active listening TCP ports & PID owners
-specs      # Shows your CPU, RAM, OS, and GPU hardware stats
-wifi       # Lists all saved Wi-Fi networks and passwords
-test       # Auto-detects project language and runs tests across all CPU cores
-```
-
-### 4. Configure Your AI Provider
-Type:
-```bash
-/api-key
-```
-Select your preferred provider (**Groq [Free/Fast]**, **OpenAI**, **Claude**, **Gemini**, or **Local Ollama**) and paste your API key. (Keys are encrypted locally with Fernet AES-128).
+Type `/status` inside the terminal anytime to verify model readiness and IPC status, or `/help` to view built-in shortcuts.
 
 ---
 
-## 🧠 Core Concepts in Simple Words
+## 2. How Dual-Engine v2 Works Behind Your Prompt
 
-### 1. Dual-Engine Intelligence (C++ + Python)
-NeuroShell combines **two engines working together**:
-1. **The Native C++20 Host**: Handles the keyboard, terminal rendering, ANSI colors, process pipes, and hotkeys in sub-millisecond C++ speed.
-2. **The Background AI Daemon**: Connects to LLMs (Groq, OpenAI, Ollama) and analyzes queries without freezing the user interface.
+Every line you enter is handled safely and predictably:
 
-### 2. The 4-Layer Zero-Trust Safety Shield
-Before any generated command runs on your machine, it is inspected by 4 security layers:
-- **Layer 1: Regex & Pattern Matcher** — Blocks dangerous commands (`rm -rf /`, `format c:`, fork bombs).
-- **Layer 2: Pipe Chain Analyzer** — Checks redirected output and sub-shells.
-- **Layer 3: Filesystem Scope Auditor** — Calculates how many files will be modified or deleted.
-- **Layer 4: AI Semantic Audit** — Evaluates intent and alerts you if a command carries high risk.
+1. **Literal Shell Commands Pass Straight Through:** If you type `git status`, `pytest -q`, `ls -la`, or `docker ps`, NeuroShell passes it directly through safety/scope checks without triggering any AI model.
+2. **Tier-0 Deterministic Rules (`< 1 ms`):** Built-in utilities and navigation (`z docs`, `..`, `ports`, `wifi`, `specs`, `undo`, `tasks`) resolve instantaneously.
+3. **Personal Semantic Cache (`< 5 ms`):** Exact matches or `>= 0.92` semantic matches against commands you previously verified and executed run in milliseconds.
+4. **Tier-1 `BGE-Small INT8 ONNX` Vector Router (`4.65 ms` median):** Matches **314** pre-verified recipes across 5 OS/shell ecosystems, fills extracted arguments cleanly (`slots-v2` with shell quoting), and serves as grounded RAG context for Tier-2.
+5. **Tier-2 Lazy `Qwen2.5-Coder-0.5B Q4_K_M` (`~1–3 s`):** On open-ended or multi-step English requests, launches `llama-server` on demand with your lightweight **Workspace Context Snapshot** (`< 60` tokens), enforces **GBNF grammar**, validates **Argument/Number Fidelity** (exact counts, ports, filenames, extensions) and target OS/shell syntax, and unloads cleanly after inactivity (`180 s` default -> `0 MB` RAM).
 
-### 3. Multi-Process Task Supervisor
-When building modern apps (React + FastAPI, Next.js + Go, Vue + Django), you usually need multiple terminal windows.
-In NeuroShell, you simply write:
-```bash
-start frontend and backend
-```
-Both services boot concurrently in the background. Type `tasks` to view CPU/RAM usage, `stop frontend` to stop one service, or `stop all` to shut everything down cleanly.
+Ambiguous or impossible requests (for example, bare `delete branch` with no branch name, or contradictory instructions) **fail closed** and ask for clarification instead of guessing a destructive command.
 
 ---
 
-## 💼 Everyday Developer Workflows
+## 3. Plain-English Commands Across 5 Ecosystems
 
-### 1. The Full-Stack Web Developer
-```bash
-# Jump straight into project folder
-z my-app
+NeuroShell translates requests specifically for the active shell environment across all 5 supported ecosystems:
 
-# Run frontend and backend concurrently
-start npm run dev and python -m uvicorn main:app --reload
+| Ecosystem | Plain-English Request | Translated Command |
+| --- | --- | --- |
+| **PowerShell 5.1 / 7 (Windows)** | `show my device ip address` | `Get-NetIPAddress -AddressFamily IPv4 \| Select-Object InterfaceAlias, IPAddress` |
+| **PowerShell 5.1 / 7 (Windows)** | `show top 10 cpu processes` | `Get-Process \| Sort-Object CPU -Descending \| Select-Object -First 10 Name, Id, CPU` |
+| **Windows CMD** | `show open listening ports` | `netstat -ano \| findstr LISTENING` |
+| **Linux Bash** | `find log files larger than 50MB` | `find . -type f -name '*.log' -size +50M` |
+| **macOS Zsh** | `compute sha256 hash of README.md` | `shasum -a 256 README.md` |
+| **Git + GitHub CLI (`gh`)** | `list open pull requests` | `gh pr list --state open` |
+| **Git + GitHub CLI (`gh`)** | `undo last commit keep staged` | `git reset --soft HEAD~1` |
 
-# Check task dashboard
-tasks
+> **Tip:** Numbers, ports, extensions, and file paths in your request are preserved faithfully (e.g., `top 7 cpu processes` preserves `-First 7` / `head -n 7` rather than defaulting to 10).
 
-# Run tests across modified files only
-test changed
+---
 
-# Stop backend only to restart it
-restart backend
+## 4. Provenance Badges, Latency & Spinner
+
+While translating or generating on a TTY, NeuroShell renders an animated terminal spinner (`Resolving...`) and labels every translation with its exact source and latency:
+
+- `[Rule · 0.4ms]` — Instant deterministic fast-path rule or built-in shortcut
+- `[Cached · 3.2ms]` — Matched from your Personal Semantic Cache in `~/.neuroshell/history.db`
+- `[BGE-Small · 4.7ms]` — Matched cleanly from the 314-action Tier-1 ONNX index
+- `[Coder-0.5B · 1.8s]` — Generated on-device by Tier-2 `Qwen2.5-Coder-0.5B Q4_K_M`
+- `[Coder-0.5B Plan · 3.0s]` — Multi-step `2–4` step pipeline generated and validated on-device
+
+These badges let you immediately tell deterministic hits apart from newly synthesized commands.
+
+---
+
+## 5. Interactive Review Prompt: `[y]` `[e]` `[x]` `[n]`
+
+When NeuroShell proposes a translated command (especially open-ended Tier-2 translations or commands requiring confirmation), it presents an interactive action prompt instead of blindly running shell code:
+
+```text
+  → Get-ChildItem -Recurse -Filter *.log | Measure-Object -Sum Length
+  [SAFE]  [Coder-0.5B · 1.6s]
+  [y] Run   [e] Edit   [x] Explain   [n] Cancel :
 ```
 
-### 3. Remote Repository Exploration & Security Audits
-```bash
-# View your repositories in a numbered enterprise table
-my repos
+- **`y` (Run):** Approves execution through the Safety Shield, policy/scope gates, and (if mutating) Blast-Radius Preview + Undo snapshot. On success, safe non-destructive commands are saved to your Personal Semantic Cache.
+- **`e` (Edit):** Lets you edit the command inline. Before execution, NeuroShell sends your edited command to `assess_command` (Python 4-Layer Safety Shield + RBAC PolicyEngine) so modified commands can never bypass safety checks.
+- **`x` (Explain):** Hot-swaps the **Explainer LoRA** (`neuroshell-explain-lora.gguf`, `0 ms` adapter switch) to explain what each flag, pipe stage, and target does in plain English — then brings back `[y] Run  [e] Edit  [x] Explain  [n] Cancel` so you can decide safely.
+- **`n` (Cancel) / `Esc`:** Cancels with nothing executed and nothing cached.
 
-# Read README of repository #1 in formatted markdown (no cloning required!)
-read 1
+---
 
-# Audit repository #1 for secrets, dependency CVEs, and code posture
-audit 1
+## 6. Personal Semantic Cache (Learns Safely From You)
 
-# Explore any public repository or organization on GitHub
-repos vercel
-read 1                  # Reads vercel/next.js README
-tree 1                  # Shows remote file tree
-audit 1                 # Runs Zero-Trust security scan
+Once you approve (`[y]`) or edit-and-approve (`[e]`) a translated command and it succeeds with exit code `0`, NeuroShell calls `record_translation` to save `(normalized English, active shell, verified command, 384-d vector)` into `learned_translations` inside `~/.neuroshell/history.db`.
 
-# Ask AI questions about any repository's architecture
-read vercel/next.js | @ai explain how App Router works in 3 bullet points
+Safety guards prevent unsafe cache reuse:
+- Destructive commands (deletes, force kills, disk wipes, prunes) are **never** stored by default.
+- Semantic cache hits require cosine similarity **`>= 0.92`** AND exact alignment of numbers/counts/ports (`5` vs `10`) and explicit filenames/extensions (`.log` vs `.py`).
+- Cache entries are scoped per target shell (`powershell`, `cmd`, `bash`, `zsh`), so switching shells never replays incompatible syntax.
+
+---
+
+## 7. Safe Multi-Step English Pipeline Planner
+
+For sequential workflows that clearly express multiple steps, NeuroShell switches automatically into its **Safe Multi-Step Planner** (`2–4` steps maximum):
+
+```text
+> create directory logs and check git status
+  Plan  [Coder-0.5B Plan · 3.0s]  (2 steps)
+    1. [SAFE] New-Item -ItemType Directory -Path logs -Force
+    2. [SAFE] git status -s
+  [y] Run plan   [x] Explain steps   [n] Cancel :
+```
+
+Built-in safeguards on every multi-step plan:
+- Every individual step must pass OS/shell syntax validation, Argument Fidelity, and Safety assessment.
+- Multi-step plans **always** require explicit confirmation (`needs_confirmation = true`) — never auto-run.
+- Pre-flight Blast-Radius Preview and Session Scope checks inspect all steps before step 1 begins.
+- Execution **stops immediately on the first failed step** (non-zero exit code) so later steps do not mutate an inconsistent workspace.
+- `[x]` explains each step using the `0 ms` Explainer LoRA before you choose `[y]` or `[n]`.
+
+---
+
+## 8. Workspace Context Snapshot
+
+When Tier-2 SLM handles an open-ended prompt, NeuroShell gathers a compact (`< 60` tokens, `<= 240` chars) zero-subprocess context snapshot in Python (`intelligence/workspace_snapshot.py`):
+- **Project stack markers:** `python`, `node`, `rust`, `go`, `cpp`, `docker`
+- **Active Git branch:** Read directly from `.git/HEAD` without spawning `git`
+- **Visible directory entries:** Up to 8 non-secret file/folder names (automatically skipping `.env`, `.key`, `.pem`, `.pfx`, `.p12`, `.master.key`, `secret`, `token`, `credential`)
+- **Last failed command:** Command text and non-zero exit code from your session if the previous command failed
+
+This helps Tier-2 pick repo-appropriate tooling (for example, `pytest` vs `npm test` vs `cargo test`) with minimal prompt overhead and zero secret leakage.
+
+---
+
+## 9. Smart Error Shield (Auto-Diagnosis & Fixer LoRA)
+
+When a command exits with a non-zero status code, NeuroShell's **Smart Error Shield** diagnoses the stderr output:
+1. Pattern heuristics classify common failures (missing module, port in use, permission denied, wrong Git flag, missing binary) in milliseconds.
+2. If heuristics have no fix and Tier-2 SLM is enabled, NeuroShell hot-swaps the **`r=8` Fixer LoRA** (`neuroshell-fixer-lora.gguf`, `0 ms` adapter swap under the existing `llama-server` process) to propose a single concrete repair command, which is itself checked against the Safety Shield (`RiskLevel.BLOCKED` repairs are suppressed).
+
+---
+
+## 10. Safety Shield, Blast-Radius Preview & Universal Undo
+
+- **4-Layer Safety Shield:** Blocks catastrophic commands (`rm -rf /`, disk formatting, raw block overwrites, fork bombs), flags destructive commands (`DANGER` / `CAUTION`) for explicit approval, checks filesystem blast radius, and validates policy rules.
+- **Blast-Radius Preview:** Before destructive file operations, walks target paths (bounded at `50,000` inodes / `500 ms`) to preview exact file count, size in MB, and files outside Git tracking.
+- **Universal CoW Undo:** Pre-execution copy/reflink snapshots (`<= 512 MB` cap, stored in `~/.neuroshell/undo/<txn>`) let you restore modified or deleted workspace files cleanly even outside Git:
+
+```text
+undo list     # Inspect recent undo transactions
+undo          # Restore files from the most recent transaction
 ```
 
 ---
 
-# Network & Server diagnostics
-ports
-show top 5 memory consuming processes
-```
+## 11. Navigation, Task Supervisor, DLP & Session Governance
 
-### 3. The Git Power User
-```bash
-undo my last commit but keep the files
-stash everything including untracked files
-create and checkout branch feature/user-auth
-show visual branch history graph
-```
-
----
-
-## ⌨️ Visual Keyboard Shortcuts & Hotkeys
-
-| Hotkey | Action | Description |
-| :--- | :--- | :--- |
-| **`[F1]`** / **`[Ctrl+P]`** | **Command Palette** | Interactive searchable menu of all 50+ actions |
-| **`[Ctrl+R]`** | **History Fuzzy Search** | Search past executed commands interactively |
-| **`[Ctrl+T]`** | **New Tab** | Open a new terminal tab in current folder |
-| **`[Ctrl+W]`** | **Close Tab** | Close active terminal tab |
-| **`[Ctrl+U]`** | **Toggle DLP Masking** | Temporarily unmask/reveal sensitive tokens |
-| **`[Tab]`** | **Accept Autocomplete** | Accept grey ghost-text prediction |
-| **`[Ctrl+C]`** | **Cancel / Interrupt** | Cancel current running command or prompt |
+| Feature | Usage | Behavior |
+| --- | --- | --- |
+| **Deep Jump (`z`)** | `z api`, `..`, `...`, `cd -` | Frecency-ranked directory jump and parent shortcuts |
+| **Background Tasks** | `start ...`, `tasks`, `stop <name\|all>` | Tracks concurrent workers inside Win32 Job Objects / POSIX PGIDs (`0` orphans) |
+| **Parallel Tests** | `test`, `test changed` | Auto-detects project test runner (`pytest`, `npm test`, `cargo test`, etc.) |
+| **Viewport DLP** | `Ctrl+U` / `/dlp` | Redacts API keys, JWTs, AWS keys, PEM secrets in output; `Ctrl+U` temporarily reveals |
+| **Plan Mode (Read-Only)** | `/plan start` / `/plan finish` | Locks out command execution while reviewing plans |
+| **Policy & Scope** | `/mode`, `/scope`, `policy`, `scope show` | Inspect active RBAC role, profile (`dev`/`staging`/`production`), and allowed targets |
+| **Local Config Transfer** | `sync export [file]`, `sync import "file"` | Offline settings/profile transfer with masked diff preview & backup retention |

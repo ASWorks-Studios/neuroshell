@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 Interactive Terminal Viewport Pager & AI Line Inspector for NeuroShell.
 Allows developers to freeze, navigate, search, and inspect terminal outputs:
@@ -15,9 +15,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 import sys
-import time
-from typing import Sequence
+from collections.abc import Sequence
 
 # Ensure neuroshell root is on sys.path regardless of execution CWD
 _NEUROSHELL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,7 +25,6 @@ if _NEUROSHELL_ROOT not in sys.path:
     sys.path.insert(0, _NEUROSHELL_ROOT)
 
 from ui.table_formatter import strip_ansi, visual_len
-
 
 # ANSI Escape Codes
 C_RESET = "\033[0m"
@@ -71,7 +70,6 @@ class TerminalPager:
 
         # Enable raw console input on Windows or POSIX
         if is_windows:
-            import msvcrt
             self._run_windows_loop()
         else:
             self._run_posix_loop()
@@ -108,7 +106,7 @@ class TerminalPager:
 
             if is_cursor:
                 # Highlight active selected line
-                clean = strip_ansi(line)
+                _clean = strip_ansi(line)
                 padded = f" ❯ {line_no}{display_line}"
                 sys.stdout.write(f"{C_REVERSE}{padded[:cols]}{C_RESET}\n")
             else:
@@ -156,22 +154,8 @@ class TerminalPager:
                     elif special == b'Q':  # PageDown
                         self._page_down(viewport_height)
                 else:
-                    char = ch.decode("utf-8", errors="ignore").lower()
-                    if char in ('q', '\x1b'):  # Quit or Esc
-                        self.is_running = False
-                    elif char == 'j':
-                        self._move_cursor(1, viewport_height)
-                    elif char == 'k':
-                        self._move_cursor(-1, viewport_height)
-                    elif char == 'g':
-                        self.selected_line = 0
-                        self.top_line = 0
-                    elif char == 'c':
-                        self._copy_to_clipboard()
-                    elif char in ('?', 'a'):
-                        self._inspect_current_line()
-                    elif char == '/':
-                        self._prompt_search(cols, rows)
+                    char = ch.decode("utf-8", errors="ignore")
+                    self._handle_key(char, viewport_height, cols, rows)
         finally:
             # Restore cursor and clear screen
             sys.stdout.write("\033[2J\033[H")
@@ -179,6 +163,8 @@ class TerminalPager:
 
     def _run_posix_loop(self) -> None:
         """POSIX termios input loop."""
+        if sys.platform == 'win32':
+            raise RuntimeError('POSIX terminal input is unavailable on Windows')
         import termios
         import tty
 
@@ -191,19 +177,59 @@ class TerminalPager:
                 viewport_height = max(5, rows - (9 if self.ai_insight else 4))
                 self._render(cols, rows)
 
-                char = sys.stdin.read(1)
-                if char in ('q', '\x1b'):
-                    self.is_running = False
-                elif char == 'j':
-                    self._move_cursor(1, viewport_height)
-                elif char == 'k':
-                    self._move_cursor(-1, viewport_height)
-                elif char in ('?', 'a'):
-                    self._inspect_current_line()
+                char = self._read_posix_key(fd)
+                if char == '/':
+                    # Search input needs canonical mode and echo while the user
+                    # types; restore raw input before resuming navigation.
+                    termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+                    try:
+                        self._prompt_search(cols, rows)
+                    finally:
+                        tty.setraw(fd)
+                else:
+                    self._handle_key(char, viewport_height, cols, rows)
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
             sys.stdout.write("\033[2J\033[H")
             sys.stdout.flush()
+
+    @staticmethod
+    def _read_posix_key(fd: int) -> str:
+        import select
+        first = os.read(fd, 1).decode('utf-8', errors='replace')
+        if first != '\x1b':
+            return first
+        key = first
+        # An isolated Escape exits; escape sequences are navigation keys.
+        while len(key) < 6 and select.select([fd], [], [], 0.05)[0]:
+            key += os.read(fd, 1).decode('ascii', errors='replace')
+            if key[-1].isalpha() or key[-1] == '~':
+                break
+        return key
+
+    def _handle_key(self, key: str, viewport_height: int, cols: int, rows: int) -> None:
+        if key in ('q', '\x1b', ''):
+            self.is_running = False
+        elif key in ('j', '\x1b[B'):
+            self._move_cursor(1, viewport_height)
+        elif key in ('k', '\x1b[A'):
+            self._move_cursor(-1, viewport_height)
+        elif key == '\x1b[5~':
+            self._page_up(viewport_height)
+        elif key == '\x1b[6~':
+            self._page_down(viewport_height)
+        elif key in ('g', '\x1b[H', '\x1b[1~'):
+            self.selected_line = self.top_line = 0
+        elif key in ('G', '\x1b[F', '\x1b[4~'):
+            self._move_cursor(len(self.raw_lines), viewport_height)
+        elif key == 'c':
+            self._copy_to_clipboard()
+        elif key in ('?', 'a'):
+            self._inspect_current_line()
+        elif key == '/':
+            self._prompt_search(cols, rows)
+        elif key == 'n':
+            self._find_match(self.selected_line + 1)
 
     def _move_cursor(self, delta: int, viewport_height: int) -> None:
         new_sel = max(0, min(len(self.raw_lines) - 1, self.selected_line + delta))
@@ -215,7 +241,7 @@ class TerminalPager:
 
     def _page_down(self, viewport_height: int) -> None:
         self.top_line = min(max(0, len(self.raw_lines) - viewport_height), self.top_line + viewport_height)
-        self.selected_line = min(len(self.raw_lines) - 1, self.selected_line + viewport_height)
+        self.selected_line = max(0, min(len(self.raw_lines) - 1, self.selected_line + viewport_height))
 
     def _page_up(self, viewport_height: int) -> None:
         self.top_line = max(0, self.top_line - viewport_height)
@@ -224,10 +250,25 @@ class TerminalPager:
     def _copy_to_clipboard(self) -> None:
         clean_text = "\n".join(strip_ansi(line) for line in self.raw_lines)
         try:
+            candidates: list[tuple[str, list[str]]]
             if os.name == "nt":
-                import subprocess
-                p = subprocess.Popen(["clip"], stdin=subprocess.PIPE, text=True)
-                p.communicate(clean_text)
+                candidates = [('clip', [])]
+            elif sys.platform == 'darwin':
+                candidates = [('pbcopy', [])]
+            else:
+                candidates = [('wl-copy', []), ('xclip', ['-selection', 'clipboard']), ('xsel', ['--clipboard', '--input'])]
+            for name, args in candidates:
+                binary = shutil.which(name)
+                if binary:
+                    command = [binary, *args]
+                    break
+            else:
+                self.ai_insight = 'Clipboard unavailable: no supported clipboard tool is installed.'
+                return
+            result = subprocess.run(command, input=clean_text.encode('utf-16' if os.name == 'nt' else 'utf-8'),
+                                    capture_output=True, timeout=10)
+            if result.returncode:
+                raise OSError(f'Clipboard tool exited with status {result.returncode}')
             self.ai_insight = f"{C_GREEN}✔ Entire output copied to clipboard without ANSI codes.{C_RESET}"
         except Exception as e:
             self.ai_insight = f"{C_RED}Failed to copy to clipboard: {e}{C_RESET}"
@@ -252,12 +293,17 @@ class TerminalPager:
         term = sys.stdin.readline().strip()
         if term:
             self.search_term = term
-            # Find next match
-            for i, line in enumerate(self.raw_lines):
-                if term.lower() in strip_ansi(line).lower():
-                    self.selected_line = i
-                    self.top_line = max(0, i - 2)
-                    break
+            self._find_match(0)
+
+    def _find_match(self, start: int) -> None:
+        if not self.search_term:
+            return
+        for offset in range(len(self.raw_lines)):
+            index = (start + offset) % len(self.raw_lines)
+            if self.search_term.lower() in strip_ansi(self.raw_lines[index]).lower():
+                self.selected_line = index
+                self.top_line = max(0, index - 2)
+                return
 
 
 def inspect_output(content: str | Sequence[str], title: str = "Output Inspector") -> None:
@@ -266,11 +312,28 @@ def inspect_output(content: str | Sequence[str], title: str = "Output Inspector"
     pager.run()
 
 
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    parser = argparse.ArgumentParser(description="Inspect a file or piped command output")
+    parser.add_argument("target", nargs="?", help="File path, or '-' for stdin")
+    args = parser.parse_args(argv)
+    try:
+        if args.target == "-" or (args.target is None and not sys.stdin.isatty()):
+            content, title = sys.stdin.read(), "Command output"
+        elif args.target is not None:
+            with open(args.target, encoding="utf-8", errors="replace") as source:
+                content = source.read()
+            title = args.target
+        else:
+            parser.print_usage(sys.stderr)
+            return 2
+        if content:
+            inspect_output(content, title=title)
+        return 0
+    except OSError as error:
+        print(f"inspect: {error}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
-        with open(sys.argv[1], "r", encoding="utf-8", errors="ignore") as f:
-            inspect_output(f.read(), title=sys.argv[1])
-    else:
-        # Sample inspection
-        sample = "\n".join([f"Log event #{i}: Executing pipeline step with status ok" for i in range(1, 100)])
-        inspect_output(sample, title="Sample Inspection Buffer")
+    raise SystemExit(main())

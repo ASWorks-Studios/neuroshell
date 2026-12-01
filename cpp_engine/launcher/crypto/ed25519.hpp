@@ -285,11 +285,45 @@ inline void point_scalarbase(gf p[4], const u8* s) {
     point_scalarmult(p, q, s);
 }
 
+// Check that encoded y-coordinate (255-bit little-endian, MSB cleared) is
+// strictly below p = 2^255 - 19 (RFC 8032 canonical field element encoding).
+inline bool y_is_canonical(const u8 p[32]) {
+    // p = 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed
+    static constexpr u8 kPrime[32] = {
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f
+    };
+    int cmp = 0;
+    for (int i = 31; i >= 0; --i) {
+        u8 v = (i == 31) ? static_cast<u8>(p[i] & 0x7f) : p[i];
+        if (cmp == 0) {
+            if (v < kPrime[i]) cmp = -1;
+            else if (v > kPrime[i]) cmp = 1;
+        }
+    }
+    return cmp < 0;
+}
+
+// Reject all 8 small-order torsion points (order 1, 2, 4, 8): [8]P == identity iff order(P) | 8.
+inline bool is_small_order(const gf p_in[4]) {
+    const CurveConsts& C = consts();
+    gf acc[4];
+    for (int j = 0; j < 4; ++j) set25519(acc[j], p_in[j]);
+    point_add(acc, acc); // 2P
+    point_add(acc, acc); // 4P
+    point_add(acc, acc); // 8P
+    // Identity in extended coordinates satisfies X == 0 and Y == Z (mod p).
+    return neq25519(acc[0], C.gf0) == 0 && neq25519(acc[1], acc[2]) == 0;
+}
+
 // Decompress a public key into the NEGATED point (-A), as the verification
 // equation computes R' = sB - hA. Returns false for invalid encodings
-// (x-coordinate not on the curve).
+// (non-canonical y, x-coordinate not on the curve, or small-order point).
 inline bool unpack_neg(gf r[4], const u8 p[32]) {
     const CurveConsts& C = consts();
+    if (!y_is_canonical(p)) return false;
     gf t, chk, num, den, den2, den4, den6;
     set25519(r[2], C.gf1);
     unpack25519(r[1], p);
@@ -318,6 +352,9 @@ inline bool unpack_neg(gf r[4], const u8 p[32]) {
     fmul(chk, chk, den);
     if (neq25519(chk, num)) return false;
 
+    // RFC 8032: reject non-canonical negative zero (x == 0 with sign bit 1).
+    if (neq25519(r[0], C.gf0) == 0 && (p[31] >> 7) != 0) return false;
+
     if (par25519(r[0]) == (p[31] >> 7)) {
         fsub(r[0], C.gf0, r[0]);
         car25519(r[0]);
@@ -325,6 +362,7 @@ inline bool unpack_neg(gf r[4], const u8 p[32]) {
     }
 
     fmul(r[3], r[0], r[1]);
+    if (is_small_order(r)) return false;
     return true;
 }
 

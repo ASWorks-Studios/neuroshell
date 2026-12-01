@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from typing import Any
@@ -42,7 +42,7 @@ class BaseTool(ABC):
         return True
 
     @abstractmethod
-    async def call(self, **kwargs) -> AsyncGenerator[dict[str, Any], None]:
+    def call(self, **kwargs) -> AsyncGenerator[dict[str, Any], None]:
         """
         Execute the tool asynchronously and yield status updates.
 

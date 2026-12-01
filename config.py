@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Configuration System — Production Grade
 TOML config with environment variable overrides, encrypted secrets,
@@ -18,8 +18,10 @@ import json
 import logging
 import os
 import platform
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 # Optional strong encryption via cryptography.fernet (AES-128-CBC + HMAC)
 try:
@@ -37,12 +39,18 @@ try:
 except ImportError:
     toml = None
 
+_tomllib: Any
+try:
+    import tomllib as _tomllib
+except ImportError:
+    _tomllib = None
+
 
 # ═══════════════════════════════════════════════════════════
 # Paths
 # ═══════════════════════════════════════════════════════════
 
-NEUROSHELL_DIR = Path.home() / ".neuroshell"
+NEUROSHELL_DIR = Path(os.environ.get("NEUROSHELL_DATA_DIR", str(Path.home() / ".neuroshell"))).expanduser()
 CONFIG_FILE = NEUROSHELL_DIR / "config.toml"
 DB_FILE = NEUROSHELL_DIR / "history.db"
 LOG_DIR = NEUROSHELL_DIR / "logs"
@@ -67,7 +75,6 @@ ENV_OVERRIDES = {
     "NEUROSHELL_SHELL": "default_shell",
     "NEUROSHELL_LOG_LEVEL": "log_level",
     "NEUROSHELL_THEME": "ui.theme",
-    "NEUROSHELL_SAFETY": ("safety.enabled", lambda v: v.lower() in ("true", "1", "yes")),
     "NEUROSHELL_HISTORY_MAX": ("max_history", int),
     "NEUROSHELL_PROFILE": "_active_profile",
 }
@@ -79,10 +86,10 @@ ENV_OVERRIDES = {
 
 @dataclass
 class LLMConfig:
-    """LLM settings supporting multiple providers with Native On-Device Core as default."""
-    provider: str = "native"  # native (default on-device EmbeddingGemma 2), ollama, groq, openai, anthropic, gemini
-    model: str = "embeddinggemma-2-270m"
-    base_url: str = "http://localhost:11434"
+    """LLM settings for the local-first Dual-Engine SLM + ONNX runtime."""
+    provider: str = "native"  # native (default on-device BGE-Small INT8 + Qwen2.5-Coder-0.5B Q4_K_M)
+    model: str = "neuroshell-coder-0.5b"
+    base_url: str = ""
     timeout: int = 30
     max_tokens: int = 512
     temperature: float = 0.3
@@ -91,6 +98,11 @@ class LLMConfig:
     cache_ttl: int = 3600
     streaming: bool = True
     airgap_mode: bool = False
+    allow_cloud_fallback: bool = False
+    slm_enabled: bool = True
+    slm_backend: str = "cpu"  # "cpu" (<500 MB RAM default), "vulkan", or "auto"
+    slm_ctx_size: int = 512
+    slm_idle_timeout_s: int = 180
 
 
 @dataclass
@@ -107,7 +119,7 @@ class SafetyConfig:
         r":\(\)\{.*:\|:.*\}",
     ])
     danger_keywords: list = field(default_factory=lambda: [
-        "rm -rf", "format", "del /s", "rmdir /s",
+        "rm -rf", "format c:", "del /s", "rmdir /s",
         "drop database", "truncate", "shutdown",
     ])
     audit_log_enabled: bool = True
@@ -217,7 +229,7 @@ class Config:
         # 2. Load profile override if specified
         active_profile = profile or os.environ.get("NEUROSHELL_PROFILE", "")
         if active_profile:
-            profile_file = PROFILES_DIR / f"{active_profile}.toml"
+            profile_file = _profile_path(active_profile)
             if profile_file.exists():
                 config._load_toml(profile_file)
                 config._active_profile = active_profile
@@ -238,13 +250,21 @@ class Config:
         return config
 
     def _load_toml(self, path: Path):
-        """Load and apply a TOML config file."""
-        if path.exists() and toml is not None:
-            try:
+        """Load and apply a TOML config file (supports third-party toml and stdlib tomllib)."""
+        if not path.exists():
+            return
+        try:
+            if toml is not None:
                 data = toml.load(path)
+            elif _tomllib is not None:
+                with open(path, "rb") as f:
+                    data = _tomllib.load(f)
+            else:
+                return
+            if isinstance(data, dict):
                 _apply_dict(self, data)
-            except Exception as exc:
-                _config_log.warning("Failed to load TOML config %s: %s", path, exc)
+        except Exception as exc:
+            _config_log.warning("Failed to load TOML config %s: %s", path, exc)
 
     def _apply_env_overrides(self):
         """Apply NEUROSHELL_* environment variables."""
@@ -279,28 +299,48 @@ class Config:
 
             enc_version = envelope.get("_enc_version", 0)
 
-            if enc_version == 2 and HAS_FERNET:
+            if enc_version == 2:
+                if not HAS_FERNET:
+                    # Never fall through and overwrite Fernet-encrypted secrets when cryptography is absent.
+                    _config_log.error(
+                        "Cannot decrypt Fernet (v2) secrets without the 'cryptography' package; "
+                        "preserving existing secrets file intact."
+                    )
+                    self._secrets = {}
+                    return
+                if not isinstance(envelope.get("data"), str):
+                    self._secrets = {}
+                    return
                 # Current format: Fernet AES-128
                 token = base64.b64decode(envelope["data"])
                 try:
-                    self._secrets = json.loads(_fernet_decrypt(token).decode("utf-8"))
+                    loaded = json.loads(_fernet_decrypt(token).decode("utf-8"))
+                    self._secrets = loaded if isinstance(loaded, dict) else {}
                 except Exception:
                     # Fallback to legacy deterministic derivation if master key was rotated
                     try:
                         legacy_f = Fernet(base64.urlsafe_b64encode(hashlib.sha256(_get_machine_identity().encode("utf-8")).digest()))
-                        self._secrets = json.loads(legacy_f.decrypt(token).decode("utf-8"))
+                        loaded = json.loads(legacy_f.decrypt(token).decode("utf-8"))
+                        self._secrets = loaded if isinstance(loaded, dict) else {}
                         self._persist_secrets()
                     except Exception:
                         self._secrets = {}
 
+            elif enc_version:
+                # Unknown future encryption format — fail closed without corrupting on disk.
+                _config_log.error("Unsupported secrets encryption version: %r", enc_version)
+                self._secrets = {}
+                return
+
             elif envelope.get("_encrypted"):
-                # Legacy v1 format: XOR — read and immediately re-encrypt with Fernet
+                # Legacy v1 format: XOR — read and re-encrypt with Fernet when available
                 payload = base64.b64decode(envelope["data"])
                 legacy_key = _derive_machine_key()
-                self._secrets = json.loads(_xor_crypt(payload, legacy_key).decode("utf-8"))
-                _config_log.info("Migrating secrets from XOR (v1) → Fernet (v2)")
-                # Re-save with Fernet immediately
-                self._persist_secrets()
+                loaded = json.loads(_xor_crypt(payload, legacy_key).decode("utf-8"))
+                self._secrets = loaded if isinstance(loaded, dict) else {}
+                if HAS_FERNET:
+                    _config_log.info("Migrating secrets from XOR (v1) → Fernet (v2)")
+                    self._persist_secrets()
 
             else:
                 # Plaintext legacy — load and auto-upgrade
@@ -314,41 +354,62 @@ class Config:
 
     def _validate(self):
         """Validate config values."""
-        # Clamp temperature
-        self.llm.temperature = max(0.0, min(2.0, self.llm.temperature))
-        # Clamp max_tokens
-        self.llm.max_tokens = max(64, min(32768, self.llm.max_tokens))
-        # Clamp timeout
-        self.llm.timeout = max(5, min(300, self.llm.timeout))
+        if self.llm.provider != 'native':
+            _config_log.warning('Retired AI provider ignored; using the installed local model')
+            self.llm.model = LLMConfig().model
+        self.llm.provider = 'native'
+        self.llm.allow_cloud_fallback = False
+        self.llm.base_url = ''
+        if isinstance(self.llm.model, str) and "gemma" in self.llm.model.lower():
+            self.llm.model = LLMConfig().model
+        if isinstance(self.nlp.spacy_model, str) and "gemma" in self.nlp.spacy_model.lower():
+            self.nlp.spacy_model = NLPConfig().spacy_model
+        if isinstance(self.nlp.embedding_model, str) and "gemma" in self.nlp.embedding_model.lower():
+            self.nlp.embedding_model = "bge-small-en-v1.5"
+        # Clamp temperature, max_tokens, timeout safely against malformed config types
+        defaults = LLMConfig()
+        try:
+            temp = float(self.llm.temperature)
+        except (TypeError, ValueError):
+            temp = defaults.temperature
+        self.llm.temperature = max(0.0, min(2.0, temp))
+
+        try:
+            max_tok = int(self.llm.max_tokens)
+        except (TypeError, ValueError):
+            max_tok = defaults.max_tokens
+        self.llm.max_tokens = max(64, min(32768, max_tok))
+
+        try:
+            timeout = int(self.llm.timeout)
+        except (TypeError, ValueError):
+            timeout = defaults.timeout
+        self.llm.timeout = max(5, min(300, timeout))
+
         # Ensure log level is valid
         valid_levels = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
-        if self.log_level.upper() not in valid_levels:
+        if not isinstance(self.log_level, str) or self.log_level.upper() not in valid_levels:
             self.log_level = "INFO"
 
     def save(self):
         """Save current config to TOML file."""
         if toml is None:
-            return
-        NEUROSHELL_DIR.mkdir(parents=True, exist_ok=True)
-        data = _to_dict(self)
-        # Remove internal fields
-        data.pop("_active_profile", None)
-        data.pop("_config_file_mtime", None)
-        data.pop("_secrets", None)
-        with open(CONFIG_FILE, "w") as f:
-            toml.dump(data, f)
+            raise RuntimeError('TOML support is required to save configuration')
+        # Preserve extension sections unknown to this version of the application.
+        data = toml.loads(CONFIG_FILE.read_text(encoding='utf-8')) if CONFIG_FILE.exists() else {}
+        for name, value in self.to_dict().items():
+            if isinstance(value, dict) and isinstance(data.get(name), dict):
+                data[name].update(value)
+            else:
+                data[name] = value
+        _atomic_write(CONFIG_FILE, toml.dumps(data).encode('utf-8'))
 
     def save_profile(self, profile_name: str):
         """Save current config as a named profile."""
+        path = _profile_path(profile_name)
         if toml is None:
-            return
-        PROFILES_DIR.mkdir(parents=True, exist_ok=True)
-        data = _to_dict(self)
-        data.pop("_active_profile", None)
-        data.pop("_config_file_mtime", None)
-        data.pop("_secrets", None)
-        with open(PROFILES_DIR / f"{profile_name}.toml", "w") as f:
-            toml.dump(data, f)
+            raise RuntimeError('TOML support is required to save configuration')
+        _atomic_write(path, toml.dumps(self.to_dict()).encode('utf-8'))
 
     def hot_reload(self) -> bool:
         """Reload config if file changed. Returns True if reloaded."""
@@ -369,8 +430,13 @@ class Config:
 
     def set_secret(self, key: str, value: str):
         """Set and persist a secret with Fernet encryption."""
-        self._secrets[key] = value
-        self._persist_secrets()
+        previous = self._secrets
+        self._secrets = {**previous, key: value}
+        try:
+            self._persist_secrets()
+        except Exception:
+            self._secrets = previous
+            raise
 
     def save_secret(self, key: str, value: str):
         """Set and persist a secret (alias for set_secret)."""
@@ -408,14 +474,10 @@ class Config:
                     pass
 
             data_bytes = json.dumps(envelope, indent=2).encode("utf-8")
-            if platform.system() != "Windows":
-                fd = os.open(str(SECRETS_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with open(fd, "wb") as f:
-                    f.write(data_bytes)
-            else:
-                SECRETS_FILE.write_bytes(data_bytes)
+            _atomic_write(SECRETS_FILE, data_bytes)
         except Exception as exc:
             _config_log.error("Failed to save secrets: %s", exc)
+            raise
 
     def list_profiles(self) -> list[str]:
         """List available config profiles."""
@@ -502,34 +564,32 @@ def _get_master_seed() -> bytes:
     """Retrieve or generate a cryptographically secure random master key seed."""
     key_file = NEUROSHELL_DIR / ".master.key"
     try:
-        if key_file.exists():
-            return key_file.read_bytes().strip()
-    except Exception:
-        pass
-
-    # Generate 32 bytes of secure random material
-    raw_seed = base64.urlsafe_b64encode(os.urandom(32))
-    try:
-        NEUROSHELL_DIR.mkdir(parents=True, exist_ok=True)
-        if platform.system() != "Windows":
-            fd = os.open(str(key_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with open(fd, "wb") as f:
-                f.write(raw_seed)
-        else:
-            key_file.write_bytes(raw_seed)
+        raw_seed = key_file.read_bytes().strip()
+    except FileNotFoundError:
+        raw_seed = base64.urlsafe_b64encode(os.urandom(32))
+        try:
+            # Publish a complete key without overwriting another process's key.
+            _atomic_write(key_file, raw_seed, overwrite=False)
+        except FileExistsError:
+            raw_seed = key_file.read_bytes().strip()
+        if platform.system() == "Windows":
             try:
                 username = os.environ.get("USERNAME", "")
                 if username:
                     import subprocess
                     subprocess.run(
-                        ["icacls", str(key_file), "/inheritance:r", "/grant:r", f'"{username}":(R,W)'],
+                        ["icacls", str(key_file), "/inheritance:r", "/grant:r", f'{username}:(R,W)'],
                         capture_output=True,
                         creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
                     )
             except Exception:
                 pass
-    except Exception as exc:
-        _config_log.warning("Could not persist .master.key with restricted permissions: %s", exc)
+    try:
+        decoded = base64.b64decode(raw_seed, altchars=b'-_', validate=True)
+    except ValueError as exc:
+        raise ValueError('Invalid stored master key; restore the original key before saving secrets') from exc
+    if len(decoded) != 32:
+        raise ValueError('Invalid stored master key; expected 32 bytes')
     return raw_seed
 
 
@@ -574,15 +634,70 @@ def _xor_crypt(data: bytes, key: bytes) -> bytes:
 # Helpers
 # ═══════════════════════════════════════════════════════════
 
+def _atomic_write(path: Path, payload: bytes, *, overwrite: bool = True) -> None:
+    """Publish a complete file only after serialization and writing succeed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if overwrite:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _profile_path(name: str) -> Path:
+    """Keep profile names portable and confined to the profiles directory."""
+    if (not isinstance(name, str) or not name or name in {'.', '..'}
+            or name != name.strip() or name.endswith('.')
+            or any(char in name for char in '<>:"/\\|?*\x00')
+            or any(ord(char) < 32 for char in name)
+            or name.split('.')[0].upper() in {'CON', 'PRN', 'AUX', 'NUL',
+                                            *(f'COM{i}' for i in range(1, 10)),
+                                            *(f'LPT{i}' for i in range(1, 10))}):
+        raise ValueError('Profile name must be a single portable filename')
+    return PROFILES_DIR / f'{name}.toml'
+
+
 def _apply_dict(obj, data: dict):
-    """Recursively apply dict values to dataclass."""
+    """Recursively apply dict values to declared dataclass fields with type validation."""
+    fields = getattr(obj, "__dataclass_fields__", None)
+    if not isinstance(fields, dict):
+        return
     for key, value in data.items():
-        if hasattr(obj, key):
-            attr = getattr(obj, key)
-            if hasattr(attr, "__dataclass_fields__") and isinstance(value, dict):
+        if not isinstance(key, str) or key.startswith("_") or key not in fields:
+            continue
+        attr = getattr(obj, key)
+        if hasattr(attr, "__dataclass_fields__"):
+            if isinstance(value, dict):
                 _apply_dict(attr, value)
-            else:
+            continue
+        # Validate scalar/container type compatibility against the field's default value.
+        if isinstance(attr, bool):
+            if type(value) is bool:
                 setattr(obj, key, value)
+        elif isinstance(attr, int):
+            if type(value) is int:
+                setattr(obj, key, value)
+        elif isinstance(attr, float):
+            if type(value) in (int, float):
+                setattr(obj, key, float(value))
+        elif isinstance(attr, str):
+            if isinstance(value, str):
+                setattr(obj, key, value)
+        elif isinstance(attr, list):
+            if isinstance(value, list):
+                setattr(obj, key, value)
+        elif isinstance(attr, dict):
+            if isinstance(value, dict):
+                setattr(obj, key, value)
+        else:
+            setattr(obj, key, value)
 
 
 def _set_nested(obj, path: str, value):

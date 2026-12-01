@@ -1,5 +1,5 @@
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
-# Proprietary and Confidential - see LICENSE.txt
+# SPDX-License-Identifier: Apache-2.0
 """
 NeuroShell Enhanced TUI Dashboard
 Rich live display with panels for recent commands, system metrics,
@@ -17,6 +17,7 @@ try:
     from rich.columns import Columns
     from rich.console import Console
     from rich.panel import Panel
+    from rich.text import Text
     HAS_RICH = True
 except ImportError:
     HAS_RICH = False
@@ -53,24 +54,24 @@ class Dashboard:
 
         # System metrics panel
         sys_table = self._system_metrics_panel()
-        panels.append(Panel(sys_table, title="⚡ System", border_style="green", width=38))
+        panels.append(Panel(Text(sys_table), title="⚡ System", border_style="green", width=38))
 
         # Recent commands panel
         cmd_table = self._recent_commands_panel()
-        panels.append(Panel(cmd_table, title="📜 Recent Commands", border_style="blue", width=42))
+        panels.append(Panel(Text(cmd_table), title="📜 Recent Commands", border_style="blue", width=42))
 
         self.console.print(Columns(panels, padding=(0, 1)))
         self.console.print()
 
         # Session stats panel
         stats_table = self._session_stats_panel()
-        self.console.print(Panel(stats_table, title="📊 Session Stats", border_style="yellow"))
+        self.console.print(Panel(Text(stats_table), title="📊 Session Stats", border_style="yellow"))
 
         # Project info panel
         if self.project_detector:
             project_info = self.project_detector.get_startup_message()
             if project_info:
-                self.console.print(Panel(project_info, title="📁 Project", border_style="magenta"))
+                self.console.print(Panel(Text(project_info), title="📁 Project", border_style="magenta"))
 
         self.console.print()
         self.console.print("[dim]Press Enter to return to shell...[/dim]")
@@ -80,15 +81,19 @@ class Dashboard:
         lines = []
 
         if psutil:
-            cpu = psutil.cpu_percent(interval=0.1)
-            mem = psutil.virtual_memory()
-            disk = psutil.disk_usage(os.getcwd())
+            try:
+                cpu = psutil.cpu_percent(interval=0.1)
+                mem = psutil.virtual_memory()
+                disk = psutil.disk_usage(os.getcwd())
+                processes = len(psutil.pids())
+            except (OSError, psutil.Error):
+                return "  System metrics unavailable"
 
             lines.append(f"  CPU:  {'█' * int(cpu / 5)}{'░' * (20 - int(cpu / 5))} {cpu:.0f}%")
             mem_pct = mem.percent
             lines.append(f"  RAM:  {'█' * int(mem_pct / 5)}{'░' * (20 - int(mem_pct / 5))} {mem_pct:.0f}%")
             lines.append(f"  Disk: {disk.free / (1024**3):.1f} GB free")
-            lines.append(f"  Procs: {len(psutil.pids())} running")
+            lines.append(f"  Procs: {processes} running")
         else:
             lines.append("  (psutil not available)")
 
@@ -138,10 +143,7 @@ class Dashboard:
         print("  🧠 NeuroShell Dashboard")
         print("=" * 60)
 
-        if psutil:
-            cpu = psutil.cpu_percent()
-            mem = psutil.virtual_memory()
-            print(f"  CPU: {cpu}% | RAM: {mem.percent}% | Free: {mem.available / (1024**3):.1f} GB")
+        print(self._system_metrics_panel())
 
         if self.history:
             try:
