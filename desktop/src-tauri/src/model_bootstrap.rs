@@ -4,20 +4,20 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter};
 
 const DEFAULT_RELEASE_BASE: &str =
-    "https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.18.0";
+    "https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.19.0";
 
-const TIER1_ASSET: &str = "neuroshell-models-tier1-v5.18.0.zip";
-const TIER2_ASSET: &str = "neuroshell-models-tier2-v5.18.0.zip";
+const TIER1_ASSET: &str = "neuroshell-models-tier1-v5.19.0.zip";
+const TIER2_ASSET: &str = "neuroshell-models-tier2-v5.19.0.zip";
 const LLAMA_ASSET: &str = "neuroshell-llama-runtime-win-x64.zip";
 
-const TIER1_BYTES: u64 = 37_318_028;
-const TIER2_BYTES: u64 = 402_160_448;
-const LLAMA_BYTES: u64 = 24_000_000;
+const TIER1_BYTES: u64 = 24_756_366;
+const TIER2_BYTES: u64 = 402_162_017;
+const LLAMA_BYTES: u64 = 21_293_780;
 const TOTAL_SETUP_BYTES: u64 = TIER1_BYTES + TIER2_BYTES + LLAMA_BYTES;
 
 pub const TIER1_FILES: &[(&str, &str, u64)] = &[
@@ -485,10 +485,20 @@ fn move_tree_contents(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run_curl_download<F>(url: &str, dest_zip: &Path, resume: bool, mut on_bytes: F) -> Result<(), i32>
+fn run_curl_download<F>(
+    url: &str,
+    dest_zip: &Path,
+    resume: bool,
+    active_pid: &AtomicU32,
+    cancel_requested: &AtomicBool,
+    mut on_bytes: F,
+) -> Result<(), i32>
 where
     F: FnMut(u64),
 {
+    if cancel_requested.load(Ordering::Relaxed) {
+        return Err(-3);
+    }
     let part = dest_zip.with_extension("zip.part");
     if !resume && part.exists() {
         let _ = fs::remove_file(&part);
@@ -522,7 +532,13 @@ where
     }
 
     let mut child = cmd.spawn().map_err(|_| -1)?;
-    loop {
+    active_pid.store(child.id(), Ordering::SeqCst);
+    let result = loop {
+        if cancel_requested.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err(-3);
+        }
         if let Ok(meta) = fs::metadata(&part) {
             on_bytes(meta.len());
         }
@@ -535,26 +551,34 @@ where
                     if dest_zip.exists() {
                         let _ = fs::remove_file(dest_zip);
                     }
-                    fs::rename(&part, dest_zip).map_err(|_| -2)?;
-                    return Ok(());
+                    break fs::rename(&part, dest_zip).map_err(|_| -2);
                 }
-                return Err(status.code().unwrap_or(1));
+                break Err(status.code().unwrap_or(1));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(250)),
-            Err(_) => return Err(-1),
+            Err(_) => break Err(-1),
         }
-    }
+    };
+    active_pid.store(0, Ordering::SeqCst);
+    result
 }
 
-fn download_with_progress<F>(url: &str, dest_zip: &Path, on_bytes: &mut F) -> Result<(), String>
+fn download_with_progress<F>(
+    url: &str,
+    dest_zip: &Path,
+    active_pid: &AtomicU32,
+    cancel_requested: &AtomicBool,
+    on_bytes: &mut F,
+) -> Result<(), String>
 where
     F: FnMut(u64),
 {
-    match run_curl_download(url, dest_zip, true, |b| on_bytes(b)) {
+    match run_curl_download(url, dest_zip, true, active_pid, cancel_requested, |b| on_bytes(b)) {
         Ok(()) => Ok(()),
+        Err(-3) => Err("Download cancelled on application exit".into()),
         Err(33) | Err(22) => {
             // Stale partial range; restart cleanly once without -C -
-            run_curl_download(url, dest_zip, false, |b| on_bytes(b))
+            run_curl_download(url, dest_zip, false, active_pid, cancel_requested, |b| on_bytes(b))
                 .map_err(|code| format!("Download failed from {url} (exit {code})"))
         }
         Err(code) => Err(format!("Download failed from {url} (exit {code})")),
@@ -597,6 +621,8 @@ fn extract_zip_to(zip_path: &Path, staging: &Path) -> Result<(), String> {
 pub struct ModelBootstrapManager {
     state: Mutex<ModelBootstrapState>,
     running: AtomicBool,
+    cancel_requested: AtomicBool,
+    active_dl_pid: AtomicU32,
 }
 
 impl Default for ModelBootstrapManager {
@@ -604,11 +630,21 @@ impl Default for ModelBootstrapManager {
         Self {
             state: Mutex::new(ModelBootstrapState::default()),
             running: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            active_dl_pid: AtomicU32::new(0),
         }
     }
 }
 
 impl ModelBootstrapManager {
+    pub fn cancel_active_download(&self) {
+        self.cancel_requested.store(true, Ordering::SeqCst);
+        let pid = self.active_dl_pid.swap(0, Ordering::SeqCst);
+        if pid != 0 {
+            let _ = crate::telemetry::kill_process_by_pid(pid);
+        }
+    }
+
     pub fn current(&self) -> ModelBootstrapState {
         self.state
             .lock()
@@ -623,6 +659,7 @@ impl ModelBootstrapManager {
         {
             return;
         }
+        self.cancel_requested.store(false, Ordering::SeqCst);
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -646,6 +683,9 @@ impl ModelBootstrapManager {
 
     fn wait_for_ipc_model_ready(&self) -> (bool, bool) {
         for _ in 0..90 {
+            if self.cancel_requested.load(Ordering::Relaxed) {
+                break;
+            }
             let st = ipc_bridge::get_status();
             if st.connected && (st.tier1_ready || st.model_state == "ready" || st.model_state == "tier1_only") {
                 return (st.tier1_ready, st.tier2_ready);
@@ -657,6 +697,9 @@ impl ModelBootstrapManager {
 
     fn trigger_ipc_reload_best_effort(&self) {
         for _ in 0..8 {
+            if self.cancel_requested.load(Ordering::Relaxed) {
+                return;
+            }
             if ipc_bridge::reload_models().is_ok() {
                 return;
             }
@@ -684,6 +727,10 @@ impl ModelBootstrapManager {
                     can_retry: false,
                 },
             );
+            let probe = ipc_bridge::get_status();
+            if probe.connected && probe.model_state == "missing" {
+                self.trigger_ipc_reload_best_effort();
+            }
             let (t1_live, t2_live) = self.wait_for_ipc_model_ready();
             self.publish(
                 app,
@@ -738,13 +785,18 @@ impl ModelBootstrapManager {
                     downloaded_mb: 0.0,
                     total_mb,
                     headline: "Setting up Local AI".into(),
-                    detail: "Downloading Tier-1 Neural Router (35.6 MB)...".into(),
+                    detail: "Downloading Tier-1 Neural Router (23.6 MB)...".into(),
                     error: None,
                     can_retry: false,
                 },
             );
 
-            let dl_res = download_with_progress(&url, &zip_path, &mut |bytes| {
+            let dl_res = download_with_progress(
+                &url,
+                &zip_path,
+                &self.active_dl_pid,
+                &self.cancel_requested,
+                &mut |bytes| {
                 if last_emit.elapsed().as_millis() >= 250 {
                     last_emit = std::time::Instant::now();
                     let cur = base_done + bytes.min(TIER1_BYTES);
@@ -816,33 +868,39 @@ impl ModelBootstrapManager {
                 .checked_sub(std::time::Duration::from_secs(1))
                 .unwrap_or_else(std::time::Instant::now);
 
-            let dl_res = download_with_progress(&url, &zip_path, &mut |bytes| {
-                if last_emit.elapsed().as_millis() >= 250 {
-                    last_emit = std::time::Instant::now();
-                    let cur = base_done + bytes.min(TIER2_BYTES);
-                    let pct = (((cur as f64 / needed_bytes.max(1) as f64) * 90.0) as u8).clamp(5, 90);
-                    self.publish(
-                        app,
-                        ModelBootstrapState {
-                            phase: "downloading_tier2".into(),
-                            is_first_setup: true,
-                            tier1_ready: t1_done,
-                            tier2_ready: false,
-                            percent: pct,
-                            downloaded_mb: round1(cur as f64 / (1024.0 * 1024.0)),
-                            total_mb,
-                            headline: "Downloading Local AI Model".into(),
-                            detail: format!(
-                                "Coder-0.5B + LoRAs ({:.1} / {:.1} MB)",
-                                bytes as f64 / (1024.0 * 1024.0),
-                                TIER2_BYTES as f64 / (1024.0 * 1024.0)
-                            ),
-                            error: None,
-                            can_retry: false,
-                        },
-                    );
-                }
-            });
+            let dl_res = download_with_progress(
+                &url,
+                &zip_path,
+                &self.active_dl_pid,
+                &self.cancel_requested,
+                &mut |bytes| {
+                    if last_emit.elapsed().as_millis() >= 250 {
+                        last_emit = std::time::Instant::now();
+                        let cur = base_done + bytes.min(TIER2_BYTES);
+                        let pct = (((cur as f64 / needed_bytes.max(1) as f64) * 90.0) as u8).clamp(5, 90);
+                        self.publish(
+                            app,
+                            ModelBootstrapState {
+                                phase: "downloading_tier2".into(),
+                                is_first_setup: true,
+                                tier1_ready: t1_done,
+                                tier2_ready: false,
+                                percent: pct,
+                                downloaded_mb: round1(cur as f64 / (1024.0 * 1024.0)),
+                                total_mb,
+                                headline: "Downloading Local AI Model".into(),
+                                detail: format!(
+                                    "Coder-0.5B + LoRAs ({:.1} / {:.1} MB)",
+                                    bytes as f64 / (1024.0 * 1024.0),
+                                    TIER2_BYTES as f64 / (1024.0 * 1024.0)
+                                ),
+                                error: None,
+                                can_retry: false,
+                            },
+                        );
+                    }
+                },
+            );
             if let Err(err) = dl_res {
                 self.publish_error(app, t1_done, t2_done, total_mb, base_done, err);
                 return;
@@ -887,32 +945,38 @@ impl ModelBootstrapManager {
                 .checked_sub(std::time::Duration::from_secs(1))
                 .unwrap_or_else(std::time::Instant::now);
 
-            let dl_res = download_with_progress(&url, &zip_path, &mut |bytes| {
-                if last_emit.elapsed().as_millis() >= 250 {
-                    last_emit = std::time::Instant::now();
-                    let cur = base_done + bytes.min(LLAMA_BYTES);
-                    let pct = (((cur as f64 / needed_bytes.max(1) as f64) * 90.0) as u8).clamp(80, 94);
-                    self.publish(
-                        app,
-                        ModelBootstrapState {
-                            phase: "downloading_runtime".into(),
-                            is_first_setup: true,
-                            tier1_ready: t1_done,
-                            tier2_ready: t2_done,
-                            percent: pct,
-                            downloaded_mb: round1(cur as f64 / (1024.0 * 1024.0)),
-                            total_mb,
-                            headline: "Installing Local Inference Engine".into(),
-                            detail: format!(
-                                "Downloading llama.cpp runtime ({:.1} MB)",
-                                bytes as f64 / (1024.0 * 1024.0)
-                            ),
-                            error: None,
-                            can_retry: false,
-                        },
-                    );
-                }
-            });
+            let dl_res = download_with_progress(
+                &url,
+                &zip_path,
+                &self.active_dl_pid,
+                &self.cancel_requested,
+                &mut |bytes| {
+                    if last_emit.elapsed().as_millis() >= 250 {
+                        last_emit = std::time::Instant::now();
+                        let cur = base_done + bytes.min(LLAMA_BYTES);
+                        let pct = (((cur as f64 / needed_bytes.max(1) as f64) * 90.0) as u8).clamp(80, 94);
+                        self.publish(
+                            app,
+                            ModelBootstrapState {
+                                phase: "downloading_runtime".into(),
+                                is_first_setup: true,
+                                tier1_ready: t1_done,
+                                tier2_ready: t2_done,
+                                percent: pct,
+                                downloaded_mb: round1(cur as f64 / (1024.0 * 1024.0)),
+                                total_mb,
+                                headline: "Installing Local Inference Engine".into(),
+                                detail: format!(
+                                    "Downloading llama.cpp runtime ({:.1} MB)",
+                                    bytes as f64 / (1024.0 * 1024.0)
+                                ),
+                                error: None,
+                                can_retry: false,
+                            },
+                        );
+                    }
+                },
+            );
             if let Err(err) = dl_res {
                 self.publish_error(app, t1_done, t2_done, total_mb, base_done, err);
                 return;
@@ -983,6 +1047,9 @@ impl ModelBootstrapManager {
         base_done: u64,
         err: String,
     ) {
+        if self.cancel_requested.load(Ordering::Relaxed) {
+            return;
+        }
         self.publish(
             app,
             ModelBootstrapState {

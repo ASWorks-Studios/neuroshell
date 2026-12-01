@@ -175,7 +175,8 @@ export const StatusFooter: React.FC<StatusFooterProps> = ({
             phase === "loading" ||
             phase === "checking" ||
             !ipcStatus.connected ||
-            ipcStatus.model_state === "loading";
+            ipcStatus.model_state === "loading" ||
+            (phase !== "ready" && (ipcStatus.model_state === "missing" || ipcStatus.tier1_ready === false));
           const showToastOnClick = isDl || isVerify || isErr || (isLoading && modelStatus?.is_first_setup);
 
           let label = "AI: Local Ready";

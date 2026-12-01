@@ -1156,7 +1156,7 @@ fn format_flush_command(raw_cmd: &str, shell_id: &str, out_path: &Path) -> Strin
 
 fn render_help_card() -> String {
     to_crlf(
-        "\x1b[1;36mNeuroShell Terminal v5.18.0 — Built-in Command Reference\x1b[0m\n\
+        "\x1b[1;36mNeuroShell Terminal v5.19.0 — Built-in Command Reference\x1b[0m\n\
 \x1b[1mNavigation & Bookmarks\x1b[0m\n\
   \x1b[36mz <query>\x1b[0m        Smart jump (e.g. \x1b[90mz desk\x1b[0m)\n\
   \x1b[36mgoto / go to\x1b[0m     Jump to folder (e.g. \x1b[90mgo to desktop directory\x1b[0m)\n\

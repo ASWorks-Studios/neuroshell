@@ -1,7 +1,7 @@
 // Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 /**
- * NeuroShell VS Code Integration Extension v5.18.0
+ * NeuroShell VS Code Integration Extension v5.19.0
  * Features:
  * - Verified SHA-256 Binary Downloader & Opt-In Profile Setup (Windows, macOS, Linux)
  * - Native Terminal Profile Provider
@@ -611,7 +611,7 @@ async function checkRemoteUpdates(context: vscode.ExtensionContext, silent: bool
                         // Read our own version from package.json (single source
                         // of truth) and compare numerically — string comparison
                         // would treat "10.0.0" as older than "5.8.0".
-                        const currentVer: string = (context.extension?.packageJSON?.version) || '5.18.0';
+                        const currentVer: string = (context.extension?.packageJSON?.version) || '5.19.0';
                         const isNewer = (a: string, b: string): boolean => {
                             const pa = a.split('.').map((x) => parseInt(x, 10) || 0);
                             const pb = b.split('.').map((x) => parseInt(x, 10) || 0);

@@ -278,7 +278,9 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit) {
-            app_handle.state::<AppState>().pty.kill_all();
+            let state = app_handle.state::<AppState>();
+            state.bootstrap.cancel_active_download();
+            state.pty.kill_all();
         }
     });
 }

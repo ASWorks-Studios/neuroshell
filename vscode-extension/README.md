@@ -1,8 +1,8 @@
-# NeuroShell for Visual Studio Code & Cursor (`v5.18.0` Candidate)
+# NeuroShell for Visual Studio Code & Cursor (`v5.19.0` Candidate)
 
 ### **Local-First Developer Terminal & Offline AI Command Assistance**
 
-[![Version](https://img.shields.io/badge/Version-v5.18.0-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/Version-v5.19.0-blue.svg)](package.json)
 [![Publisher](https://img.shields.io/badge/Publisher-epl--lang-purple.svg)](package.json)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](../LICENSE)
 
@@ -29,7 +29,7 @@ Seamlessly integrates **NeuroShell** into Visual Studio Code, Antigravity IDE, C
 
 ## Getting Started
 
-1. Build or point `neuroshell.executablePath` to your verified local `NeuroShell.exe` / `neuroshell` runtime bundle (`v5.18.0`).
+1. Build or point `neuroshell.executablePath` to your verified local `NeuroShell.exe` / `neuroshell` runtime bundle (`v5.19.0`).
 2. Open the Integrated Terminal dropdown (`+`) and select **`NeuroShell`**.
 3. Type plain English (for example, `show my device ip address`, `find log files larger than 50MB`, `list open pull requests`) or open QuickPick with **`Ctrl+Alt+N`**.
 

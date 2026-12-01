@@ -9,7 +9,7 @@
 # refuse to build against a sentinel — that is the fail-closed behaviour.
 
 pkgname=neuroshell
-pkgver=5.18.0
+pkgver=5.19.0
 pkgrel=1
 pkgdesc="Candidate local-first developer terminal; manual Python 3.12 bootstrap required"
 arch=(x86_64)
@@ -17,7 +17,7 @@ url="https://github.com/ASWorks-Studios/neuroshell"
 license=(Apache-2.0)
 depends=()
 makedepends=()
-source_x86_64=("NeuroShell-linux-x86_64.zip::https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.18.0/NeuroShell-linux-x86_64.zip")
+source_x86_64=("NeuroShell-linux-x86_64.zip::https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.19.0/NeuroShell-linux-x86_64.zip")
 sha256sums_x86_64=('REPLACE_AT_RELEASE')
 
 package() {

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Build NeuroShell Terminal v5.18.0 one-click Windows installer & model release assets.
+"""Build NeuroShell Terminal v5.19.0 one-click Windows installer & model release assets.
 
 Produces in ``dist/release_assets/``:
-  1. ``NeuroShell-Terminal-Setup-5.18.0-x64.exe``  (self-contained Inno Setup installer)
-  2. ``NeuroShellTerminal-5.18.0-win-x64-portable.zip``
-  3. ``neuroshell-models-tier1-v5.18.0.zip``       (BGE-Small INT8 + index + recipes + vocab + manifest)
-  4. ``neuroshell-models-tier2-v5.18.0.zip``       (Qwen2.5-Coder-0.5B Q4_K_M + Fixer/Explainer LoRAs + manifest)
+  1. ``NeuroShell-Terminal-Setup-5.19.0-x64.exe``  (self-contained Inno Setup installer)
+  2. ``NeuroShellTerminal-5.19.0-win-x64-portable.zip``
+  3. ``neuroshell-models-tier1-v5.19.0.zip``       (BGE-Small INT8 + index + recipes + vocab + manifest)
+  4. ``neuroshell-models-tier2-v5.19.0.zip``       (Qwen2.5-Coder-0.5B Q4_K_M + Fixer/Explainer LoRAs + manifest)
   5. ``neuroshell-llama-runtime-win-x64.zip``      (llama-server.exe + GGML CPU backends)
   6. ``models-manifest.json``
   7. ``SHA256SUMS.txt``
@@ -37,7 +37,6 @@ ISCC_DEFAULT = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Inno Set
 
 RUNTIME_PACKAGES = (
     "onnxruntime>=1.20,<2",
-    "tokenizers>=0.22,<0.24",
     "numpy>=1.24,<3",
     "rich>=13.0",
     "psutil>=5.9",
@@ -249,7 +248,7 @@ def smoke_staged_runtime(stage: Path, py_exe: Path) -> None:
     }
     code = (
         "import sys, os; "
-        "import onnxruntime, numpy, rich, psutil, toml, cryptography, tokenizers; "
+        "import onnxruntime, numpy, rich, psutil, toml, cryptography, colorama; "
         "import core.ipc_server, intelligence.native_engine, intelligence.local_slm; "
         "from main import NeuroShell; "
         "app = NeuroShell(start_ipc=False); "
@@ -320,6 +319,9 @@ AppVerName={{#MyAppName}} {{#MyAppVersion}}
 AppPublisher={{#MyAppPublisher}}
 AppPublisherURL={{#MyAppURL}}
 AppSupportURL={{#MyAppURL}}/issues
+VersionInfoVersion={__version__}.0
+VersionInfoCompany={{#MyAppPublisher}}
+VersionInfoDescription=NeuroShell Terminal Installer
 DefaultDirName={{localappdata}}\\Programs\\NeuroShell Terminal
 DefaultGroupName=NeuroShell Terminal
 DisableProgramGroupPage=yes
@@ -335,6 +337,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
+CloseApplicationsFilter=*.exe
 ChangesEnvironment=yes
 
 [Languages]
@@ -357,6 +360,10 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 
 [Run]
 Filename: "{{app}}\\{{#MyAppExeName}}"; Description: "Launch NeuroShell Terminal (automatically installs local AI models in background)"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{{app}}\\python_runtime\\__pycache__"
+Type: files; Name: "{{app}}\\*.pyc"
 
 [Code]
 function NeedsAddPath(Param: string): boolean;

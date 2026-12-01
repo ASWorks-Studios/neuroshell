@@ -9,8 +9,8 @@ hot-reload, validation, and profile support.
 try:
     from __version__ import __version__, __version_info__
 except ImportError:
-    __version__ = "5.18.0"
-    __version_info__ = (5, 18, 0)
+    __version__ = "5.19.0"
+    __version_info__ = (5, 19, 0)
 
 import base64
 import hashlib

@@ -62,7 +62,7 @@ def install_llama_runtime(dest: Path = DEFAULT_DEST, *, prefer_vulkan: bool = Fa
 
     req = urllib.request.Request(
         GITHUB_RELEASES_API,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "NeuroShell-Installer/5.18.0"},
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "NeuroShell-Installer/5.19.0"},
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         releases = json.loads(resp.read().decode("utf-8"))
@@ -73,7 +73,7 @@ def install_llama_runtime(dest: Path = DEFAULT_DEST, *, prefer_vulkan: bool = Fa
     with tempfile.TemporaryDirectory(prefix="neuroshell_llama_") as tmp:
         tmp_dir = Path(tmp)
         archive_path = tmp_dir / asset_name
-        dl_req = urllib.request.Request(url, headers={"User-Agent": "NeuroShell-Installer/5.18.0"})
+        dl_req = urllib.request.Request(url, headers={"User-Agent": "NeuroShell-Installer/5.19.0"})
         with urllib.request.urlopen(dl_req, timeout=300) as resp:
             if not resp.geturl().startswith("https://"):
                 raise ValueError("Download redirected away from HTTPS")

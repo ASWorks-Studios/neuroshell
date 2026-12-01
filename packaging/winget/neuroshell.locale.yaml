@@ -1,7 +1,7 @@
 # winget manifest — default locale (metadata)
 # Submission: https://github.com/microsoft/winget-pkgs (manifests/e/pl-lang/NeuroShell/)
 PackageIdentifier: epl-lang.NeuroShell
-PackageVersion: 5.18.0
+PackageVersion: 5.19.0
 PackageLocale: en-US
 Publisher: Abneesh Singh (epl-lang)
 PublisherUrl: https://github.com/ASWorks-Studios/neuroshell

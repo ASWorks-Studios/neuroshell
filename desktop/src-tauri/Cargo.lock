@@ -2047,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "neuroshell-terminal"
-version = "5.18.0"
+version = "5.19.0"
 dependencies = [
  "portable-pty",
  "serde",

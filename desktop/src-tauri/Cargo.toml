@@ -1,6 +1,6 @@
 [package]
 name = "neuroshell-terminal"
-version = "5.18.0"
+version = "5.19.0"
 description = "NeuroShell Standalone Real-Time Terminal"
 authors = ["Abneesh Singh"]
 edition = "2021"

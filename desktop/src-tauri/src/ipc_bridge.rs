@@ -79,6 +79,13 @@ fn find_neuroshell_root() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc.join("core").join("ipc_server.py").is_file() {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
     if let Ok(cwd) = std::env::current_dir() {
         for anc in cwd.ancestors() {
             if anc.join("core").join("ipc_server.py").is_file() {
@@ -87,13 +94,6 @@ fn find_neuroshell_root() -> Option<PathBuf> {
             let sub = anc.join("neuroshell");
             if sub.join("core").join("ipc_server.py").is_file() {
                 return Some(sub);
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            if anc.join("core").join("ipc_server.py").is_file() {
-                return Some(anc.to_path_buf());
             }
         }
     }
@@ -306,6 +306,17 @@ pub fn ensure_daemon_started_async() {
             return;
         };
         let py = find_python_executable(&root);
+        let stderr_cfg = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok()
+            .and_then(|home| {
+                let log_dir = PathBuf::from(home).join(".neuroshell").join("logs");
+                std::fs::create_dir_all(&log_dir).ok()?;
+                std::fs::File::create(log_dir.join("ipc_daemon.log"))
+                    .ok()
+                    .map(Stdio::from)
+            })
+            .unwrap_or_else(Stdio::null);
         let mut cmd = std::process::Command::new(py);
         cmd.arg("-X")
             .arg("utf8")
@@ -314,7 +325,7 @@ pub fn ensure_daemon_started_async() {
             .current_dir(&root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_cfg);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

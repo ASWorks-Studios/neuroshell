@@ -1,6 +1,6 @@
 # Security Policy
 
-NeuroShell 5.18.0 is a release candidate under qualification, not a certified
+NeuroShell 5.19.0 is a release candidate under qualification, not a certified
 production release. Neither publication nor passing unit tests guarantees safety.
 
 ## Reporting a vulnerability

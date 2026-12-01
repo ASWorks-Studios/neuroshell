@@ -8,8 +8,8 @@ IDI_NEUROSHELL ICON "../../assets/icon.ico"
 
 // Windows Version Manifest
 1 VERSIONINFO
-FILEVERSION 5,18,0,0
-PRODUCTVERSION 5,18,0,0
+FILEVERSION 5,19,0,0
+PRODUCTVERSION 5,19,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -22,12 +22,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ASWorks\0"
             VALUE "FileDescription", "NeuroShell - Powered by ASWorks\0"
-            VALUE "FileVersion", "5.18.0.0\0"
+            VALUE "FileVersion", "5.19.0.0\0"
             VALUE "InternalName", "neuroshell\0"
             VALUE "LegalCopyright", "Copyright (C) 2024-2026 Abneesh Singh. All rights reserved.\0"
             VALUE "OriginalFilename", "neuroshell.exe\0"
             VALUE "ProductName", "NeuroShell\0"
-            VALUE "ProductVersion", "5.18.0\0"
+            VALUE "ProductVersion", "5.19.0\0"
         END
     END
     BLOCK "VarFileInfo"

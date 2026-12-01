@@ -7,7 +7,7 @@
 class Neuroshell < Formula
   desc "Candidate local-first developer terminal; manual Python 3.12 bootstrap required"
   homepage "https://github.com/ASWorks-Studios/neuroshell"
-  version "5.18.0"
+  version "5.19.0"
   license "Apache-2.0"
 
   # Review-only Linux template, not a certified Homebrew channel.
@@ -15,7 +15,7 @@ class Neuroshell < Formula
   depends_on :linux
 
   on_linux do
-    url "https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.18.0/NeuroShell-linux-x86_64.zip"
+    url "https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.19.0/NeuroShell-linux-x86_64.zip"
     sha256 "REPLACE_AT_RELEASE" # resolved by scripts/check_packaging_consistency.py render
   end
 

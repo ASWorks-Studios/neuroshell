@@ -15,7 +15,7 @@ import time
 try:
     from __version__ import __version__
 except ImportError:
-    __version__ = "5.18.0"
+    __version__ = "5.19.0"
 
 BANNER_DEFAULT = r"""
   _   _                      ____  _          _ _

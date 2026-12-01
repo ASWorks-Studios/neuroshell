@@ -209,13 +209,20 @@ export const App: React.FC = () => {
       if (st.phase === "error") {
         setModelToastMinimized(false);
       }
-      if (st.phase === "ready" && st.is_first_setup) {
-        setModelToastMinimized(false);
-        setReadyFadeVisible(true);
-        if (readyHideTimer) clearTimeout(readyHideTimer);
-        readyHideTimer = setTimeout(() => {
-          if (mounted) setReadyFadeVisible(false);
-        }, 4500);
+      if (st.phase === "ready") {
+        void invoke<IpcStatusResponse>("ipc_status")
+          .then((ipc) => {
+            if (mounted) setIpcStatus(ipc);
+          })
+          .catch(() => {});
+        if (st.is_first_setup) {
+          setModelToastMinimized(false);
+          setReadyFadeVisible(true);
+          if (readyHideTimer) clearTimeout(readyHideTimer);
+          readyHideTimer = setTimeout(() => {
+            if (mounted) setReadyFadeVisible(false);
+          }, 4500);
+        }
       }
     });
 

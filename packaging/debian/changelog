@@ -1,3 +1,12 @@
+neuroshell (5.19.0-1) stable; urgency=medium
+
+  * NeuroShell Terminal desktop application (Tauri v2 + xterm.js WebGL + ConPTY).
+  * One-click Windows x64 installer with bundled isolated Python 3.12 runtime.
+  * Automatic first-launch resumable background AI model setup with SHA-256 verification.
+  * ConPTY line-edit, dropfile hook sync, and workspace-grounded NL command resolution.
+
+ -- Abneesh Singh <abneesh@neuroshell.dev>  Tue, 01 Dec 2026 21:00:00 +0530
+
 neuroshell (5.18.0-1) stable; urgency=medium
 
   * Phase 10 — Distribution & Supply Chain: CycloneDX SBOM, SLSA v1

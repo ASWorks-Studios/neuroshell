@@ -6,10 +6,15 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [Unreleased] — local-first release candidate
+## [5.19.0] — 2026-12-01
 
-This section describes the current source candidate, not a published version or
-marketplace approval. The version remains 5.18.0 pending a deliberate release.
+### Added
+- **NeuroShell Terminal Desktop App (`NeuroShellTerminal.exe`):** Tauri v2 + `xterm.js` WebGL GPU-accelerated terminal with multi-tab / split-pane ConPTY sessions, live telemetry drawer (per-core CPU, RAM, network, open ports), PowerShell 5.1/7, CMD, Git Bash, and multi-distro WSL profiles.
+- **One-Click Windows Installer (`NeuroShell-Terminal-Setup-5.19.0-x64.exe`):** Self-contained per-user installer bundling a private isolated Python 3.12 runtime (`onnxruntime`, `numpy`, `rich`, `psutil`, `toml`, `cryptography`, `colorama`) and VC++ CRT DLLs with zero external Python setup.
+- **Automatic First-Run Background Model Bootstrap (`desktop/src-tauri/src/model_bootstrap.rs`):** Resumably downloads Tier-1 (`BGE-Small INT8`), Tier-2 (`Qwen2.5-Coder-0.5B Q4_K_M` + LoRAs), and `llama.cpp` runtime from GitHub Releases into `~/.neuroshell/`, validates strict FIPS 180-4 SHA-256 checksums, displays non-blocking pop-up & `"Model Loading..."` HUD progress, and hot-reloads into the live IPC daemon cleanly.
+- **Workspace-Grounded NL Translation & ConPTY Hardening:** Zero-subprocess local Git/GitHub/filesystem entity grounding, polyglot `run <file>`, safe `if ($?)` PowerShell chaining, `Ctrl+U` / `ESC` ConPTY input replacement, and dropfile cwd/output synchronization hooks.
+
+## [Unreleased] — Dual-Engine v2 notes (5.18.0 base)
 Historical entries below record earlier claims and may describe retired paths;
 [the current launch assessment](docs/GLOBAL_LAUNCH_READINESS_2026_11_11.md)
 supersedes availability, certification and performance claims.
