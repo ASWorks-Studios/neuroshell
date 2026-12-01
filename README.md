@@ -1,46 +1,38 @@
 <div align="center">
 
 # ⌬ NeuroShell v5.18.0
-### **The Tier-1 Enterprise Flagship AI Terminal**
-*High-Performance Native C++20 Host • Sub-Millisecond JSON-RPC IPC • True ConPTY Fidelity • 4-Layer Zero-Trust Safety Shield • Multi-LLM Routing • Autonomous Agent Swarms*
+### **AI-Native Terminal Platform — Native C++20 Host • On-Device EmbeddingGemma 2 Core • Dual RAG • Standard & Cyber Editions**
 
-[![Release](https://img.shields.io/badge/GitHub%20Release-v5.18.0-blue.svg?logo=github)](https://github.com/abneeshsingh21/neuroshell/releases/latest)
-[![VS Code Marketplace](https://img.shields.io/badge/VS%20Code%20Extension-v5.18.0-blue.svg?logo=visual-studio-code)](https://github.com/abneeshsingh21/neuroshell/releases/latest/download/neuroshell-vscode-5.18.0.vsix)
+[![Release](https://img.shields.io/badge/GitHub%20Release-v5.18.0-blue.svg?logo=github)](https://github.com/ASWorks-Studios/neuroshell/releases/latest)
+[![VS Code Extension](https://img.shields.io/badge/VS%20Code%20Extension-v5.18.0-blue.svg?logo=visual-studio-code)](https://github.com/ASWorks-Studios/neuroshell/releases/latest/download/neuroshell-vscode-5.18.0.vsix)
+[![AI Core](https://img.shields.io/badge/On--Device%20AI-EmbeddingGemma%202%20INT8-purple.svg)](intelligence/native_engine.py)
+[![Native Host](https://img.shields.io/badge/Terminal%20Host-C%2B%2B20%20ConPTY%2FPTY-orange.svg)](cpp_engine/launcher/main.cpp)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
-[![Python Tests](https://img.shields.io/badge/Python%20Tests-695%20Passed%20(100%25)-brightgreen.svg)](tests/)
-[![Native C++ Checks](https://img.shields.io/badge/Native%20C%2B%2B%20Checks-654%20Passed%20(100%25)-brightgreen.svg)](cpp_engine/tests/)
-[![Linter](https://img.shields.io/badge/Ruff-0%20Errors-brightgreen.svg)](pyproject.toml)
 [![SLSA v1](https://img.shields.io/badge/SLSA-Level%201%20Provenance-blue.svg)](docs/SUPPLY_CHAIN.md)
 
----
-
-### 📦 Install with your package manager (sha256-pinned, verified channels)
-
-| Platform | Package manager | One-liner |
-| :--- | :--- | :--- |
-| 🪟 **Windows** | **winget** | `winget install epl-lang.NeuroShell` |
-| 🪟 **Windows** | **scoop** | `scoop bucket add neuroshell https://github.com/abneeshsingh21/neuroshell` → `scoop install neuroshell` |
-| 🍎 **macOS** | **Homebrew** | `brew install https://raw.githubusercontent.com/abneeshsingh21/neuroshell/main/Formula/neuroshell.rb` |
-| 🐧 **Arch** | **AUR** | `yay -S neuroshell` |
-| 🐧 **Debian/Ubuntu** | **apt (.deb)** | download the pinned `.deb` from the [release assets](https://github.com/abneeshsingh21/neuroshell/releases) → `sudo apt install ./neuroshell_*.deb` |
-| 🌍 **Any (Python)** | **pip** | `pip install neuroshell` |
-| 💻 **VS Code / Cursor** | Marketplace | Search **`NeuroShell`** (publisher `epl-lang`) or `code --install-extension epl-lang.neuroshell-vscode` |
-
-Every manifest above pins an **exact version + SHA-256** — no floating
-`latest` downloads. See
-**[docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md)** to verify a release before
-running it: checksums, Ed25519-signed update manifest, SLSA v1 provenance,
-and a CycloneDX SBOM ship with every release.
-
----
+[Overview](#-overview) •
+[Architecture](#%EF%B8%8F-system-architecture) •
+[Standard vs Cyber Edition](#%EF%B8%8F-editions-standard--cyber---cyber) •
+[Capabilities](#-key-capabilities) •
+[Installation](#-installation--setup) •
+[Usage](#-interactive-usage--command-reference) •
+[Security & Supply Chain](#%EF%B8%8F-enterprise-security-privacy--supply-chain) •
+[Docs](#-documentation)
 
 </div>
 
+---
+
 ## 🌟 Overview
 
-**NeuroShell** is an industry-defining, enterprise-grade AI terminal uniting a high-performance **Native C++20 Terminal Host** with an intelligent **Python AI Daemon** over zero-latency IPC (Windows Named Pipes & POSIX Domain Sockets).
+**NeuroShell** pairs a **Native C++20 Terminal Host** (`CreatePseudoConsole` / POSIX PTY) with an **Autonomous Python Intelligence Daemon** over zero-latency JSON-RPC 2.0 IPC and an 8 MB lock-free shared-memory ring buffer (`SHM ABI v3`).
 
-Whether you type in plain English, pipe live compiler errors into AI, orchestrate autonomous multi-step agent swarms, or run full-screen curses applications (`vim`, `htop`, `tmux`, `ssh`), NeuroShell delivers sub-millisecond responsiveness with 4-layer cryptographic safety validation.
+Instead of relying solely on external cloud APIs or static phrase tables, NeuroShell runs an **on-device EmbeddingGemma 2 (270M, INT8 ONNX)** neural core with 256-dimensional Matryoshka embeddings, **Dual RAG** semantic retrieval across developer and security corpora, and **Recursive Learning (`AutoDream`)** that diagnoses failed executions and consolidates verified fixes in SQLite WAL memory.
+
+NeuroShell ships with two specialized operating modes and multiple surfaces:
+- **Standard Edition** (`editions/standard/`) — Polyglot code runner (9 languages), Git/GitHub lifecycle tools, streaming downloader & multi-site web scraper/harvester, smart project scaffolding (`mk`), and executive Markdown/table rendering.
+- **Cyber Edition** (`--cyber`, `editions/cyber/`) — Authorized security orchestration with transparent **WSL2 Kali Linux** bridging on Windows, CIDR `ScopeGuard`, persistent `TargetGraph` topology, `Nmap` / `Nuclei` / `Gobuster` / `SQLmap` / `Nikto` / `Hashcat` output cards, payload crafting, and staging/listener automation.
+- **Multi-Surface Ecosystem** — Native C++20 terminal, Python REPL (`main.py`), CustomTkinter Desktop Cockpit (`desktop_app.py`), FastAPI/WebSocket server (`server.py`), MCP stdio server (`neuroshell-mcp`), built-in SSH client (`nsh`), WASM/WASI plugin runtime (`neuroshell-plugin`), and VS Code / Cursor extension.
 
 ---
 
@@ -49,251 +41,227 @@ Whether you type in plain English, pipe live compiler errors into AI, orchestrat
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │                        NEUROSHELL NATIVE C++20 TERMINAL HOST                           │
-│  • True Windows ConPTY API (`CreatePseudoConsole`) & POSIX `openpty`/`forkpty`         │
-│  • Raw Console VT100 Engine • Ghost-Text Predictions • Reverse History (Ctrl+R)        │
-│  • Interactive Arrow-Key Menu GUI • Deep Jumper (`z <dir>`) • Multi-Tabs (Ctrl+T)      │
-└───────────────────────────────────────────┬────────────────────────────────────────────┘
-                                            │
-                                            │ High-Speed JSON-RPC 2.0 IPC
-                                            │ Windows: \\.\pipe\neuroshell_ipc
-                                            │ Unix:    ~/.neuroshell/ipc.sock
-                                            ▼
+│  • Win32 ConPTY (`CreatePseudoConsole`) & POSIX `openpty`/`forkpty` (vim/htop/tmux)   │
+│  • Ghost-Text Predictions • `Ctrl+R` Frecency History • Deep Jumper (`z`) • Multi-Tabs │
+│  • Concurrent TaskSupervisor (0-Zombie PGID/Job Objects) • Parallel TestOrchestrator   │
+│  • Real-Time Viewport DLP Masker (`Ctrl+U`) • Native Crash Guards & Split Panes        │
+└──────────────────────────┬──────────────────────────────────┬──────────────────────────┘
+                           │ JSON-RPC 2.0 IPC                 │ 8 MB SPSC Ring Buffer
+                           │ Win: \\.\pipe\neuroshell_ipc     │ SHM ABI v3 Streaming
+                           │ Unix: ~/.neuroshell/ipc.sock     │
+                           ▼                                  ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                        PYTHON INTELLIGENCE & SAFETY DAEMON                             │
-├───────────────────────────┬────────────────────────────┬───────────────────────────────┤
-│  🧠 Multi-LLM Router      │  🛡️ 4-Layer Safety Shield  │  🤖 Autonomous Swarm Planner  │
-│  • Groq (LLaMA 3.3 70B)   │  1. AST & Pattern Regex    │  • Multi-step decomposition   │
-│  • OpenAI (GPT-4o)        │  2. Pipeline Chain Guard   │  • Interactive step approval  │
-│  • Anthropic (Claude 3.5) │  3. Filesystem Scope Audit │  • GitSandbox safe worktrees  │
-│  • Google Gemini 1.5 Pro  │  4. Semantic LLM Audit     │  • Auto-rollback on failure   │
-│  • Ollama (Local/Air-Gap) │  • SHA-256 SOC2 Hash Chain │                               │
-├───────────────────────────┴────────────────────────────┴───────────────────────────────┤
-│  ⚡ 2,554+ Enhanced Modern Offline Phrases (<0.5ms Instant Translation)                │
-│  • Docker, K8s, Git, Systemd, Ollama, UV, Bun, PNPM, GitHub CLI (gh), Homebrew, Winget │
+│                     PYTHON INTELLIGENCE, SAFETY & OPERATIONS DAEMON                    │
+├─────────────────────────────┬───────────────────────────────┬──────────────────────────┤
+│ 🧠 On-Device Neural & RAG   │ 🛡️ Zero-Trust Safety & Undo   │ ⚡ Universal Operations   │
+│ • EmbeddingGemma 2 INT8     │ • 4-Layer Safety Shield       │ • Polyglot Code Runner   │
+│ • 256d Matryoshka Vectors   │ • Blast-Radius Impact Preview │ • Streaming Downloader   │
+│ • Dual RAG (BM25 + Vector)  │ • CoW/Reflink Undo Snapshots  │ • Multi-Site Web Scraper │
+│ • Recursive AutoDream WAL   │ • Landlock / seccomp Sandbox  │ • Safe Trash Deleter     │
+│ • Workspace ProjectGraph    │ • SHA-256 SOC2 Audit Chain    │ • Cross-OS App Uninstaller│
+│ • Optional Multi-LLM Router │ • Outbound PII Scrubber       │ • Executive MD/Table UI  │
+├─────────────────────────────┴───────────────────────────────┴──────────────────────────┤
+│ ⚔️ Editions & Surfaces: Standard • Cyber (`--cyber`, WSL2 Kali, ScopeGuard, TargetGraph)│
+│ • Built-in `nsh` SSH • MCP Server (`neuroshell-mcp`) • WASM Plugins • Desktop & REST   │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
+## ⚔️ Editions: Standard & Cyber (`--cyber`)
+
+| Area | Standard Edition (Default) | Cyber Edition (`python main.py --cyber` / `neuroshell-cyber`) |
+| :--- | :--- | :--- |
+| **Target Workflow** | Software development, DevOps, polyglot builds, Git & cloud ops | Authorized penetration testing, recon, red/blue team orchestration |
+| **AI & RAG Corpora** | EmbeddingGemma 2 core + `dev_polyglot` & `git_lifecycle` RAG | EmbeddingGemma 2 core + `gtfobins`, `lolbas`, `kali_tools`, `web_security` RAG |
+| **OS & Tool Routing** | Native Windows / macOS / Linux shells + `ProjectGraph` context | Transparent **WSL2 Kali Linux Bridge** on Windows for `nmap`, `gobuster`, `ffuf`, `nuclei`, `sqlmap`, `nikto`, `hashcat`, `hydra`, `msfconsole`, etc. |
+| **Safety Controls** | 4-Layer Safety Shield, Blast-Radius Preview, CoW `undo`, Landlock | **Engagement `ScopeGuard`** (CIDR/domain whitelist) + all core safety layers |
+| **Telemetry & UI** | Executive Markdown viewer (`read`), adaptive Unicode tables | Persistent SQLite WAL **`TargetGraph`** (hosts/ports/services) + **`CyberFormatter`** ANSI cards & auto `-Pn` stealth retry |
+| **Automation** | Polyglot `code_runner`, `downloader`, `harvester`, `mk`, `git_ops` | `NmapRunner`, `NucleiScanner`, `WebFuzzer`, `PayloadGenerator`, `StagingServerManager`, `ListenerManager` + `TTYStabilizer` |
+
+---
+
 ## ⚡ Key Capabilities
 
-| Capability | Description | Example / Shortcut |
-| :--- | :--- | :--- |
-| **🗣️ Plain English Translation** | Translates natural language into platform-specific commands. | `find all large mp4 files and sort by size` |
-| **🌊 First-Class AI Pipings** | Pipe stdout/stderr directly into streaming LLM reasoning. | `pytest 2>&1 \| @fix` or `git diff \| @ai "write commit"` |
-| **🤖 Autonomous Agent Swarms** | Multi-step task execution with step-by-step TUI approval cards. | `@agent "Setup PostgreSQL 16 docker-compose & run migrations"` |
-| **🛡️ 4-Layer Zero-Trust Safety** | Blocks dangerous commands before execution with cryptographic logs. | Catches `rm -rf /`, fork bombs, unauthorized drops |
-| **💥 Blast-Radius Impact Preview** | Dry-run recursive file/byte analysis with danger severity grading. | `/security policy`, destructive command confirmation |
-| **⏪ Universal Undo Engine** | Pre-execution CoW/reflink snapshotting with 1-command rollback. | `undo` or `/snapshots undo` |
-| **🔒 Kernel Sandboxing (Landlock)** | Kernel-level syscall & path confinement for AI-translated commands. | `/sandbox project\|strict\|off` |
-| **🌐 Remote SSH Execution (`nsh`)** | Remote execution over SSH with local-first safety vetting & DLP. | `nsh user@host "tail -f /var/log/syslog"` |
-| **🔌 WASM/WASI Plugin Runtime** | Capability-scoped WebAssembly plugins with CPU fuel & memory caps. | `neuroshell-plugin install plugin.wasm` |
-| **🤖 Model Context Protocol (MCP)** | JSON-RPC 2.0 stdio server mode exposing translation & execution. | `neuroshell-mcp` |
-| **💻 ConPTY Console Fidelity** | 100% interactive terminal fidelity for full-screen curses apps. | `vim`, `nano`, `htop`, `fzf`, `tmux`, `ssh`, `docker exec` |
-| **⌨️ Ghost-Text Autocomplete** | Real-time predictive inline suggestions from Markov learning. | Press `Right Arrow` or `Tab` to accept |
-| **⚙️ Interactive Slash Menus** | TrueColor arrow-key configuration for models, keys, and themes. | `/model`, `/api-key`, `/theme`, `/update`, `/repos` |
-| **📦 Supply Chain Provenance** | CycloneDX 1.5 SBOM + SLSA v1 in-toto tamper-evident build attestations. | `verify_provenance.py --dsse ...` |
+### 🧠 On-Device AI, Dual RAG & Recursive Learning
+- **Autonomous EmbeddingGemma 2 Core (`intelligence/native_engine.py`)**: Quantized 270M INT8 ONNX model + HuggingFace tokenizer (`models/native_ai/`) running 256d Matryoshka dot-product retrieval against `action_vectors.db` with dynamic slot filling and `<10ms` CPU inference — offline and cloud-free.
+- **Dual RAG Knowledge Engine (`intelligence/rag_engine.py`)**: Hybrid BM25 + Matryoshka semantic search over 6 built-in corpora (`gtfobins`, `lolbas`, `kali_tools`, `web_security`, `dev_polyglot`, `git_lifecycle`).
+- **Recursive Learner & AutoDream (`intelligence/recursive_learner.py`, `intelligence/memory/auto_dream.py`)**: Classifies failures (network filtering, WAF rate limits, port timeouts, git conflicts, missing tools, compilation errors), synthesizes 1-key corrected commands, and caches verified fixes in SQLite WAL memory.
+- **Workspace Semantic Graph (`intelligence/project_graph.py`)**: Discovers repo manifests, build systems, Docker files, and Git state in `<2ms` to ground translations and agent plans.
+- **Optional Multi-LLM Routing (`llm/client.py`)**: Supports **Ollama** (local), **Groq**, **OpenAI**, **Anthropic**, **Google Gemini**, and **OpenRouter** with circuit breakers, LRU response caching, and automatic offline fallback.
+
+### 🚀 Universal Terminal Operations & Presentation
+- **Polyglot Code Runner (`operations/code_runner.py`)**: Auto-detects toolchains, compiles when required, and streams execution for **Python, C, C++, Java, Rust, Go, TypeScript, JavaScript, and C#**.
+- **Universal Downloader & Harvester (`operations/downloader.py`, `operations/scraper.py`, `operations/harvester.py`)**: Installs apps via `winget`/`brew`/`apt`, clones via `git`/`gh`, downloads files over HTTP/HTTPS with `Range` resume and SHA-256 verification, and scrapes multi-site web content & HTML tables (with Playwright SPA fallback).
+- **Safe Deleter & Cross-OS Uninstaller (`operations/deleter.py`, `operations/uninstaller.py`)**: Trash/Recycle Bin-protected deletion by path, wildcard, or semantic category (with CoW snapshot tracking) and unified uninstall across `winget`, Windows Registry, `scoop`, `choco`, `brew`, `apt`, `dnf`, `pacman`, `snap`, and `flatpak`.
+- **Executive Terminal Presentation (`ui/markdown_renderer.py`, `ui/table_formatter.py`)**: Renders Markdown/README files (`read <file>`) with Unicode frames and pill badges, and formats structured outputs into terminal-width-aware box tables with red `stderr` highlighting.
+- **GitHub & Smart Scaffolder (`operations/github_access.py`, `main.py`)**: Lists repositories (`repos`), manages PRs/issues/workflows, scaffolds projects (`mk`), and opens files/URLs/apps (`intelligence/smart_open.py`).
+
+### 🌐 Remoting, Agents, Plugins & Multi-Surface Access
+- **Built-In Remote SSH Execution (`nsh`, `core/remote_executor.py`)**: Available both standalone (`nsh user@host "cmd"`) and directly inside the main REPL, applying local safety validation and DLP scrubbing before remote execution.
+- **Autonomous Swarm & Agent Modes (`intelligence/agent.py`, `intelligence/swarm.py`)**: Multi-step task decomposition with step-by-step approval cards, `GitSandbox` isolated worktree testing, and automatic rollback on failure.
+- **Model Context Protocol Server (`neuroshell-mcp`, `core/mcp_server.py`)**: Exposes `neuroshell_execute`, `neuroshell_translate`, `neuroshell_explain`, and `neuroshell_safety_check` over JSON-RPC 2.0 stdio for Claude Desktop, Cursor, and other MCP clients.
+- **WASM/WASI Plugin Runtime (`neuroshell-plugin`, `core/plugin_runtime.py`)**: Executes capability-scoped WebAssembly plugins via Wasmtime with preopened paths, env allowlists, CPU fuel metering, and memory caps.
+- **Desktop GUI & REST/WebSocket API (`desktop_app.py`, `server.py`)**: CustomTkinter Mission Control cockpit plus FastAPI server (`/api/dashboard`, `/ws/terminal`, `/ws/telemetry`, `/ws/sysmon`).
 
 ---
 
 ## 🚀 Installation & Setup
 
-### ✅ Recommended — package managers (sha256-pinned)
+### ✅ Package Managers (SHA-256 Pinned)
 
-Package-manager installs verify the artifact digest for you and track a
-pinned release version — no piping network content into a shell.
+| Platform | Channel | Command |
+| :--- | :--- | :--- |
+| 🪟 **Windows** | **winget** | `winget install epl-lang.NeuroShell` |
+| 🪟 **Windows** | **scoop** | `scoop bucket add neuroshell https://github.com/ASWorks-Studios/neuroshell` → `scoop install neuroshell` |
+| 🍎 **macOS** | **Homebrew** | `brew install https://raw.githubusercontent.com/ASWorks-Studios/neuroshell/main/Formula/neuroshell.rb` |
+| 🐧 **Arch Linux** | **AUR** | `yay -S neuroshell` |
+| 🐧 **Debian / Ubuntu** | **apt (`.deb`)** | Download `neuroshell_5.18.0_<arch>.deb` from [Releases](https://github.com/ASWorks-Studios/neuroshell/releases) → `sudo apt install ./neuroshell_*.deb` |
+| 🐉 **Kali Linux** | **Cyber `.deb`** | Build via `bash packaging/debian_kali/build_deb.sh` (`neuroshell-cyber`) |
+| 🌍 **Any (Python 3.10+)** | **pip** | `pip install neuroshell` |
+| 💻 **VS Code / Cursor** | Marketplace | `code --install-extension epl-lang.neuroshell-vscode` |
 
-#### 🪟 1. Windows
-```powershell
-winget install epl-lang.NeuroShell
-# or with scoop:
-scoop bucket add neuroshell https://github.com/abneeshsingh21/neuroshell
-scoop install neuroshell
-```
+### 🔐 Verified Standalone Binary Install
 
-#### 🍎 2. macOS
-```bash
-brew install https://raw.githubusercontent.com/abneeshsingh21/neuroshell/main/Formula/neuroshell.rb
-```
-
-#### 🐧 3. Linux
-```bash
-# Arch (AUR):
-yay -S neuroshell
-# Debian/Ubuntu (pinned .deb from the release assets):
-sudo apt install ./neuroshell_5.18.0_amd64.deb
-# Any distro (Python package):
-pip install neuroshell
-```
-
-#### 🧩 4. Visual Studio Code & Cursor Extension
-
-1. Open VS Code or Cursor $\rightarrow$ Extensions tab (`Ctrl+Shift+X`).
-2. Search for **`NeuroShell`** (Publisher: `epl-lang`) and click **Install**.
-3. *Alternatively*, install via command line:
-   ```bash
-   code --install-extension epl-lang.neuroshell-vscode
-   ```
-4. **Auto-Installer**: If the native engine is not found, the extension will display a 1-click installer with a **live progress bar** (`XX MB / YY MB %`) that automatically configures NeuroShell as your default integrated terminal!
-
----
-
-### 🔐 Verified install (standalone binaries)
-
-If you install a standalone binary, verify it first — every release ships
-with `checksums.txt`, an Ed25519-signed `manifest.json`, SLSA v1
-`provenance.intoto.json`, and a CycloneDX SBOM. Full walkthrough:
-**[docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md)**. The short version:
+Every release ships with `checksums.txt`, an Ed25519-signed `manifest.json`, SLSA v1 `provenance.intoto.json`, and a CycloneDX 1.5 SBOM. See **[docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md)** for full verification steps:
 
 ```bash
 TAG=v5.18.0
-BASE=https://github.com/abneeshsingh21/neuroshell/releases/download/$TAG
+BASE=https://github.com/ASWorks-Studios/neuroshell/releases/download/$TAG
 curl -fsSL -O "$BASE/checksums.txt" -O "$BASE/NeuroShell-linux-x86_64.tar.gz"
-sha256sum -c checksums.txt --ignore-missing        # digest gate
+sha256sum -c checksums.txt --ignore-missing
 tar -xzf NeuroShell-linux-x86_64.tar.gz && sudo ./install.sh
 ```
 
----
-
-### ⚠️ Fallback — 1-line install scripts (not recommended)
-
-> **These pipe remote content straight into a shell.** They predate the
-> verified-install tooling above and are kept only as a documented fallback
-> for automated environments. If you use them, use the checksum-verified
-> variant shown here — never the blind `curl … | bash` form.
+### 🛠️ Run from Source (Python + Optional C++20 Host)
 
 ```bash
-# POSIX — download, verify against the published checksums, THEN run:
-curl -fsSL -O https://raw.githubusercontent.com/abneeshsingh21/neuroshell/main/scripts/install.sh
-curl -fsSL -O https://github.com/abneeshsingh21/neuroshell/releases/latest/download/checksums.txt
-# verify the installer itself is the published one before executing:
-grep " install.sh" checksums.txt || echo "checksum entry missing — stop here"
-shasum -a 256 -c --ignore-missing <(grep " install.sh" checksums.txt)
-bash install.sh
+git clone https://github.com/ASWorks-Studios/neuroshell.git
+cd neuroshell
+pip install -r requirements.txt
+
+# Launch Standard Edition REPL
+python main.py
+
+# Launch Cyber Edition REPL
+python main.py --cyber
+
+# Launch Desktop Cockpit GUI or FastAPI Server
+python desktop_app.py
+python server.py
+
+# (Optional) Build the Native C++20 Terminal Host
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
 ```
 
-```powershell
-# Windows PowerShell fallback — download, verify, then run:
-irm https://raw.githubusercontent.com/abneeshsingh21/neuroshell/main/scripts/install.ps1 `
-  -OutFile install.ps1
-# compare the hash against the published checksums before executing:
-Get-FileHash install.ps1 -Algorithm SHA256
-powershell -ExecutionPolicy Bypass -File install.ps1
-```
+### 🐚 Inline Shell Integration Hooks
+
+Add inline AI translation (`Ctrl+Space` / `Alt+E` on POSIX, `Alt+Space` on PowerShell) to your existing shell:
+- **Zsh (`~/.zshrc`)**: `source /path/to/neuroshell/integrations/neuroshell.zsh`
+- **Bash (`~/.bashrc`)**: `source /path/to/neuroshell/integrations/neuroshell.bash`
+- **Fish (`~/.config/fish/config.fish`)**: `source /path/to/neuroshell/integrations/neuroshell.fish`
+- **PowerShell (`$PROFILE`)**: `. "C:\path\to\neuroshell\integrations\neuroshell.ps1"`
 
 ---
 
-### 🐚 Native Shell Integration Hooks
+## 🎮 Interactive Usage & Command Reference
 
-If you prefer using your existing default shell (`zsh`, `bash`, `fish`, `powershell`) with inline NeuroShell AI translation:
-
-- **macOS Zsh (`~/.zshrc`)**:
-  ```bash
-  source /path/to/neuroshell/integrations/neuroshell.zsh
-  ```
-  *(Press `Ctrl+Space` or `Alt+E` on any line to translate English to shell commands inline!)*
-- **Linux Bash (`~/.bashrc`)**:
-  ```bash
-  source /path/to/neuroshell/integrations/neuroshell.bash
-  ```
-- **Fish Shell (`~/.config/fish/config.fish`)**:
-  ```fish
-  source /path/to/neuroshell/integrations/neuroshell.fish
-  ```
-- **PowerShell 7 / Windows Terminal (`$PROFILE`)**:
-  ```powershell
-  . "C:\path\to\neuroshell\integrations\neuroshell.ps1"
-  ```
-  *(Press `Alt+Space` to trigger instant AI translation)*
-
----
-
-## 🎮 Interactive Usage Guide
-
-### 1. Plain English Translation
-Simply type what you want to achieve. Offline phrases execute in $<0.5\text{ms}$; complex tasks route to your active LLM:
-```text
+### 1. Natural Language & AI Pipes
+```bash
+# On-device neural translation (works offline)
 ⌬ C:\workspace\app (main) ❯ convert all png files to webp with 85 quality
-  ✔ Transformed → for %f in (*.png) do magick "%f" -quality 85 "%~nf.webp"
-```
 
-### 2. First-Class AI Command Pipings
-Pipe real-time terminal output into AI directives:
-```bash
-# Analyze runtime log files
-cat /var/log/nginx/error.log | @ai "explain the cause of 502 bad gateway"
-
-# Automatically fix compiler or test failures
+# Pipe live stdout/stderr into AI reasoning or auto-fix
 cargo build 2>&1 | @fix
-
-# Generate commit messages from live diffs
 git diff | @ai "write a conventional commit message"
+
+# Autonomous multi-step task orchestration with approval cards
+@agent "Set up PostgreSQL 16 in docker-compose, configure .env, and run migrations"
 ```
 
-### 3. Autonomous Multi-Agent Swarms
-Let NeuroShell orchestrate complex, multi-step engineering tasks:
-```text
-⌬ C:\workspace (main) ❯ @agent "Setup PostgreSQL 16 docker-compose, configure .env, and run migrations"
+### 2. Built-In Productivity Shortcuts, Task Supervisor & Remoting
+| Command | Action |
+| :--- | :--- |
+| `ports` / `specs` / `wifi` / `repos` | Inspect listening TCP ports, system hardware, Wi-Fi profiles, or GitHub repos |
+| `test` / `test changed` | Auto-detect ecosystem and run parallel tests (or only Git-changed targets) |
+| `start <svc1> and <svc2>` / `stop all` | Concurrent background process supervisor with 0-zombie cleanup |
+| `read <file.md>` | Render Markdown/README cleanly inside the terminal |
+| `mk <spec>` | Smart file & directory scaffolder |
+| `z <dir>` | Fuzzy deep directory jumper |
+| `undo` / `/snapshots undo` | Roll back destructive file changes from pre-execution CoW snapshots |
+| `nsh user@host "<cmd>"` | Execute vetted remote SSH commands directly from the REPL or CLI |
+| `/model`, `/api-key`, `/theme`, `/sandbox`, `/help` | Interactive configuration menus and kernel sandboxing controls |
 
-  ╭── ⌬ Swarm Orchestration Plan (3 Steps) ─────────────────────────╮
-  │ 1. [⬜ PENDING] Generate docker-compose.yml with postgres:16     │
-  │    ❯ cat << 'EOF' > docker-compose.yml ...                      │
-  │ 2. [⬜ PENDING] Start database container in detached mode       │
-  │    ❯ docker compose up -d                                       │
-  │ 3. [⬜ PENDING] Run database migrations                         │
-  │    ❯ python manage.py migrate                                   │
-  ╰──────────────────────────────────────────────────────────────────╯
+### 3. Hotkeys (Native C++20 Host)
+- `F1` / `Ctrl+Shift+P` — Command Palette
+- `Ctrl+R` — Frecency + CWD Ranked History Search
+- `Ctrl+T` / `Ctrl+W` — New / Close Tab
+- `Ctrl+U` — Toggle Viewport DLP Secret Unmasking
+- `Tab` / `Right Arrow` — Accept Ghost-Text Prediction
 
-  [y] Approve & Run   [n] Skip   [a] Auto-Approve All   [q] Abort:
+### 4. MCP Server & WASM Plugins
+```bash
+# Start MCP JSON-RPC 2.0 stdio server
+neuroshell-mcp
+
+# Manage capability-scoped WASM/WASI plugins
+neuroshell-plugin install ./formatter.wasm --yes
+neuroshell-plugin list
+neuroshell-plugin run formatter -- file.py
 ```
-
-### 4. Interactive Configuration & Help
-- **`?` or `/help`**: Interactive TrueColor documentation directory.
-- **`/model`**: Switch LLM providers with arrow keys (Groq, OpenAI, Anthropic, Gemini, OpenRouter, Ollama).
-- **`/api-key`**: Encrypted credential manager using PBKDF2 + Fernet AES-128.
-- **`/theme`**: Live theme picker (Cyberpunk Neon, Nord Frost, Dracula, Monokai, Synthwave, Solarized).
-- **`/snapshots undo` or `undo`**: Roll back filesystem changes via pre-execution CoW/reflink snapshots.
-- **`/sandbox project|strict|off`**: Configure kernel-level Landlock/seccomp confinement.
 
 ---
 
-## 🛡️ Enterprise Security & SOC2 Compliance
+## 🛡️ Enterprise Security, Privacy & Supply Chain
 
-- **Zero-Trust 4-Layer Safety Shield**:
-  1. *Layer 1 (Regex AST)*: Blocks catastrophic operations (`rm -rf /`, fork bombs, volume format).
-  2. *Layer 2 (Pipeline Chain Guard)*: Inspects dangerous piping and redirection targets.
-  3. *Layer 3 (Scope Estimator)*: Evaluates file impact counts and disk space consequences.
-  4. *Layer 4 (Semantic LLM Audit)*: Performs semantic intent verification for elevated actions.
-- **Tamper-Evident Cryptographic Audit Logging**:
-  All executions are chained via SHA-256 hashes in `~/.neuroshell/audit/audit_YYYY-MM-DD.jsonl`:
-  $$\text{entry\_hash} = \text{SHA256}(\text{prev\_hash} : \text{timestamp} : \text{user} : \text{role} : \text{command} : \text{risk} : \text{action} : \text{cwd} : \text{exit\_code})$$
-- **Automatic PII Scrubbing**: Strips passwords, authorization bearer tokens, API keys, and IP addresses before cloud LLM transmission.
-- **Air-Gapped Privacy**: Works 100% offline with local Ollama or pure offline phrase dictionary ($2,554+$ patterns).
+- **4-Layer Zero-Trust Safety Shield (`intelligence/safety.py`)**:
+  1. **Pattern & AST Guard** — blocks catastrophic commands (`rm -rf /`, fork bombs, disk formats).
+  2. **Pipeline Chain Guard** — inspects dangerous pipes and shell redirections.
+  3. **Filesystem Scope & Blast-Radius Preview** — estimates affected files and byte impact before confirmation.
+  4. **Semantic LLM Audit** — verifies intent for elevated operations.
+- **Cryptographic Audit Chain**: Every execution is hash-chained in `~/.neuroshell/audit/audit_YYYY-MM-DD.jsonl` (`SHA256(prev_hash : timestamp : user : role : command : risk : action : cwd : exit_code)`).
+- **Viewport DLP & PII Scrubbing**: Redacts API keys, JWTs, bearer tokens, and passwords both in terminal output (`DLPMasker`) and prior to any cloud LLM request (`PIIScrubber`).
+- **Kernel Sandboxing**: Linux Landlock LSM + seccomp-BPF confinement (`/sandbox project|strict|off`).
+- **Supply Chain Integrity (`scripts/`)**: Deterministic CycloneDX 1.5 SBOM (`generate_sbom.py`), SLSA v1 provenance (`provenance.py`, `verify_provenance.py`), Ed25519 signed update manifests (`sign_release.py`), and cross-manifest version/digest consistency gate (`check_packaging_consistency.py`).
 
 ---
 
-## 🧪 Test Suite & Verification
+## 📚 Documentation
 
-NeuroShell includes an exhaustive, multi-tier automated test suite covering core execution, intelligence routing, resilience circuit breakers, IPC protocols, WASM plugins, supply chain, and native C++20 acceleration:
+| Guide | Contents |
+| :--- | :--- |
+| [**User Guide**](docs/USER_GUIDE.md) | Getting started, installation, and daily developer workflows |
+| [**Command & Syntax Reference**](docs/COMMAND_REFERENCE.md) | Natural language prompts, 1-word shortcuts, `@` directives, `nsh`, MCP & hotkeys |
+| [**Full Feature Catalog**](docs/FULL_FEATURE_CATALOG.md) | Module-by-module architecture breakdown across all subsystems |
+| [**Architecture & Safety**](docs/ARCHITECTURE_AND_SAFETY.md) | C++20 ConPTY host, JSON-RPC / SHM IPC, 4-Layer Shield, and DLP internals |
+| [**AI Agent Integration**](docs/AI_AGENT_INTEGRATION.md) | Connecting Claude, Cursor, Windsurf, and coding agents via MCP |
+| [**Supply Chain Security**](docs/SUPPLY_CHAIN.md) | Checksums, Ed25519 signing, SLSA v1 provenance, and SBOM verification |
+| [**Threat Model**](docs/THREAT_MODEL.md) | Security boundaries, non-goals, and incident response |
+
+---
+
+## 🧪 Running Verification Locally
 
 ```bash
-# Run full Python test suite
+# Python test suite
 pytest tests/ -v
 
-# Run Native C++20 test suite (MSVC / Clang / GCC)
-./dist/native_tests.exe
-```
+# Packaging & version pin consistency gate
+python scripts/check_packaging_consistency.py check
 
-```text
-====================== 695 passed, 66 skipped in 39.27s (100% Pass Rate) =======================
-654 checks, 0 failures (Native C++20 Test Suite)
-All checks passed! (Ruff static analysis)
+# Linter
+ruff check .
+
+# Native C++20 tests (after CMake build)
+ctest --test-dir build --output-on-failure
 ```
 
 ---
 
-## 📄 License & Terms
+## 📄 License & Credits
 
 - **Founder & Lead Developer**: Abneesh Singh ([@abneeshsingh21](https://github.com/abneeshsingh21))
+- **Organization**: [ASWorks-Studios](https://github.com/ASWorks-Studios/neuroshell)
 - **Copyright**: © 2024-2026 Abneesh Singh. All rights reserved.
-- **License**: Licensed under the **Apache License, Version 2.0** (the "License"). You may obtain a copy of the License at [LICENSE](LICENSE) or [http://www.apache.org/licenses/LICENSE-2.0](http://www.apache.org/licenses/LICENSE-2.0).
+- **License**: Licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for full terms.
