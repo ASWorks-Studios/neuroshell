@@ -136,10 +136,12 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({
 
     const onMove = (mv: MouseEvent) => {
       if (drawerSide === "right") {
-        const next = Math.min(720, Math.max(300, startSize + (startX - mv.clientX)));
+        const maxRight = Math.max(300, Math.min(720, window.innerWidth - 280));
+        const next = Math.min(maxRight, Math.max(300, startSize + (startX - mv.clientX)));
         onResizeDrawer(next);
       } else {
-        const next = Math.min(520, Math.max(200, startSize + (startY - mv.clientY)));
+        const maxBottom = Math.max(200, Math.min(520, window.innerHeight - 200));
+        const next = Math.min(maxBottom, Math.max(200, startSize + (startY - mv.clientY)));
         onResizeDrawer(next);
       }
     };

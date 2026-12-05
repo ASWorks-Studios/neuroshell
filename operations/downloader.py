@@ -939,10 +939,15 @@ def main(argv: list[str] | None = None) -> int:
             target = kind + ":" + " ".join(args.targets[1:])
             destination = args.output
         else:
-            if len(args.targets) > 2:
-                parser.error("A direct target accepts at most one destination")
-            target = args.targets[0]
-            destination = args.output or (args.targets[1] if len(args.targets) == 2 else None)
+            joined = " ".join(args.targets).strip()
+            if len(args.targets) >= 2 and joined.lower() in UniversalDownloader.APP_ALIASES:
+                target = joined
+                destination = args.output
+            else:
+                if len(args.targets) > 2:
+                    parser.error("A direct target accepts at most one destination")
+                target = args.targets[0]
+                destination = args.output or (args.targets[1] if len(args.targets) == 2 else None)
     result = UniversalDownloader().download(target, destination=destination,
         custom_filename=args.filename, resume=not args.no_resume, expected_sha256=args.sha256)
     print(result.summary())

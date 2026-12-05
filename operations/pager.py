@@ -132,9 +132,12 @@ class TerminalPager:
         sys.stdout.flush()
 
     def _run_windows_loop(self) -> None:
-        """Win32 input event processor."""
+        """Win32 input event processor (handles both legacy scancodes and ConPTY ANSI keys)."""
         import msvcrt
+        import time
 
+        sys.stdout.write("\033[?1049h")
+        sys.stdout.flush()
         try:
             while self.is_running:
                 cols, rows = shutil.get_terminal_size(fallback=(80, 24))
@@ -143,22 +146,40 @@ class TerminalPager:
 
                 ch = msvcrt.getch()
                 if ch in (b'\x00', b'\xe0'):
-                    # Special key prefix
                     special = msvcrt.getch()
-                    if special == b'H':  # Up
+                    if special == b'H':
                         self._move_cursor(-1, viewport_height)
-                    elif special == b'P':  # Down
+                    elif special == b'P':
                         self._move_cursor(1, viewport_height)
-                    elif special == b'I':  # PageUp
+                    elif special == b'I':
                         self._page_up(viewport_height)
-                    elif special == b'Q':  # PageDown
+                    elif special == b'Q':
                         self._page_down(viewport_height)
+                    elif special == b'G':
+                        self.selected_line = self.top_line = 0
+                    elif special == b'O':
+                        self._move_cursor(len(self.raw_lines), viewport_height)
+                elif ch == b'\x1b':
+                    # Distinguish isolated Esc press from VT/ANSI escape sequences (\x1b[A, etc.)
+                    seq = "\x1b"
+                    deadline = time.monotonic() + 0.03
+                    while len(seq) < 8:
+                        if msvcrt.kbhit():
+                            nxt = msvcrt.getch().decode("ascii", errors="ignore")
+                            seq += nxt
+                            if nxt.isalpha() or nxt == "~":
+                                break
+                            deadline = time.monotonic() + 0.015
+                        elif time.monotonic() < deadline:
+                            time.sleep(0.005)
+                        else:
+                            break
+                    self._handle_key(seq, viewport_height, cols, rows)
                 else:
                     char = ch.decode("utf-8", errors="ignore")
                     self._handle_key(char, viewport_height, cols, rows)
         finally:
-            # Restore cursor and clear screen
-            sys.stdout.write("\033[2J\033[H")
+            sys.stdout.write("\033[?1049l")
             sys.stdout.flush()
 
     def _run_posix_loop(self) -> None:
@@ -210,17 +231,17 @@ class TerminalPager:
     def _handle_key(self, key: str, viewport_height: int, cols: int, rows: int) -> None:
         if key in ('q', '\x1b', ''):
             self.is_running = False
-        elif key in ('j', '\x1b[B'):
+        elif key in ('j', '\x1b[B', '\x1bOB'):
             self._move_cursor(1, viewport_height)
-        elif key in ('k', '\x1b[A'):
+        elif key in ('k', '\x1b[A', '\x1bOA'):
             self._move_cursor(-1, viewport_height)
         elif key == '\x1b[5~':
             self._page_up(viewport_height)
         elif key == '\x1b[6~':
             self._page_down(viewport_height)
-        elif key in ('g', '\x1b[H', '\x1b[1~'):
+        elif key in ('g', '\x1b[H', '\x1b[1~', '\x1bOH'):
             self.selected_line = self.top_line = 0
-        elif key in ('G', '\x1b[F', '\x1b[4~'):
+        elif key in ('G', '\x1b[F', '\x1b[4~', '\x1bOF'):
             self._move_cursor(len(self.raw_lines), viewport_height)
         elif key == 'c':
             self._copy_to_clipboard()
@@ -232,6 +253,9 @@ class TerminalPager:
             self._find_match(self.selected_line + 1)
 
     def _move_cursor(self, delta: int, viewport_height: int) -> None:
+        if not self.raw_lines:
+            self.selected_line = self.top_line = 0
+            return
         new_sel = max(0, min(len(self.raw_lines) - 1, self.selected_line + delta))
         self.selected_line = new_sel
         if self.selected_line < self.top_line:

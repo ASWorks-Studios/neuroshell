@@ -37,6 +37,7 @@ import {
   detectLiveMonitorIntent,
   isPlainEnglishRequest,
 } from "../utils/nlDetector";
+import { readClipboardText, writeClipboardText } from "../utils/clipboard";
 
 interface TerminalPaneProps {
   pane: PaneMeta;
@@ -58,7 +59,33 @@ interface TerminalPaneProps {
   onSetTheme: (theme: ThemeId) => void;
 }
 
-import type { ITheme } from "@xterm/xterm";
+import type { IBufferCell, IMarker, ITheme } from "@xterm/xterm";
+
+function normalizeHostCwd(rawCwd: string): string {
+  const s = rawCwd.trim();
+  const msys = /^\/(?:cygdrive\/)?([a-zA-Z])(?:\/(.*))?$/.exec(s);
+  if (msys && typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)) {
+    const drive = msys[1].toUpperCase();
+    const tail = (msys[2] || "").replace(/\//g, "\\");
+    return tail ? `${drive}:\\${tail}` : `${drive}:\\`;
+  }
+  return s;
+}
+
+function isSuggestionGhostCell(cell: IBufferCell): boolean {
+  if (cell.isDim()) return true;
+  if (cell.isFgPalette() && cell.getFgColor() === 8) return true;
+  if (cell.isFgRGB()) {
+    const rgb = cell.getFgColor();
+    const r = (rgb >> 16) & 0xff;
+    const g = (rgb >> 8) & 0xff;
+    const b = rgb & 0xff;
+    if (Math.abs(r - g) < 18 && Math.abs(g - b) < 18 && r >= 64 && r <= 160) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const XTERM_THEMES: Record<ThemeId, ITheme> = {
   obsidian: {
@@ -209,9 +236,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const onSetThemeRef = useRef(onSetTheme);
   const atPromptRef = useRef<boolean>(true);
   const promptAnchorRef = useRef<{ row: number; col: number } | null>(null);
+  const promptMarkerRef = useRef<IMarker | null>(null);
+  const cmdGenRef = useRef<number>(0);
   const busyInterceptRef = useRef<boolean>(false);
   const lineBufRef = useRef<string>("");
   const lastCmdRef = useRef<string>("");
+  const lastNlQueryRef = useRef<string>("");
   const pendingNlQueryRef = useRef<string>("");
 
   const [toast, setToast] = useState<string>("");
@@ -225,6 +255,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const [restartNonce, setRestartNonce] = useState(0);
   const [explainText, setExplainText] = useState<string>("");
   const [errorFix, setErrorFix] = useState<DiagnoseResponseDto | null>(null);
+  const errorFixRef = useRef<DiagnoseResponseDto | null>(null);
+  errorFixRef.current = errorFix;
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
 
   aiEnabledRef.current = settings.aiEnabled;
@@ -265,27 +297,43 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     if (!sid || !rawText) return;
     const term = termRef.current;
     lineBufRef.current = "";
-    const normalized = rawText.replace(/\r\n/g, "\n");
+    const crNormalized = rawText.replace(/\r\n/g, "\r").replace(/\n/g, "\r");
     const payload = term?.modes.bracketedPasteMode
-      ? `\x1b[200~${normalized}\x1b[201~`
-      : normalized.replace(/\n/g, "\r");
+      ? `\x1b[200~${crNormalized}\x1b[201~`
+      : crNormalized;
     await invoke("write_pty", { sessionId: sid, data: payload });
   }, []);
 
-  const pasteIntoPty = useCallback(async () => {
-    const sid = sessionIdRef.current;
-    if (!sid) return;
-    try {
-      const clip = await navigator.clipboard.readText();
+  const handlePasteText = useCallback(
+    async (clip: string) => {
       if (!clip) return;
       // Protect against accidental execution of multi-line pastes in raw shell mode
       if (/\r?\n/.test(clip.trimEnd())) {
         setPendingPaste(clip);
         return;
       }
-      await sendPastePayload(clip);
-    } catch {}
-  }, [sendPastePayload]);
+      // Strip a trailing single-line newline so pasting an isolated copied line doesn't auto-submit Enter
+      const singleLine = clip.replace(/[\r\n]+$/, "");
+      if (!singleLine) return;
+      await sendPastePayload(singleLine);
+    },
+    [sendPastePayload]
+  );
+
+  const pasteIntoPty = useCallback(async () => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    try {
+      const clip = await readClipboardText();
+      if (!clip) {
+        flashToast("Clipboard is empty", 1200);
+        return;
+      }
+      await handlePasteText(clip);
+    } catch {
+      flashToast("Clipboard access denied", 1800);
+    }
+  }, [handlePasteText, flashToast]);
 
   const writeLineClearedCommand = async (cmd: string, execute = true) => {
     const sid = sessionIdRef.current;
@@ -313,33 +361,118 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   };
 
   const readActivePromptLine = (term: Terminal): string => {
+    const markerLine = promptMarkerRef.current && !promptMarkerRef.current.isDisposed ? promptMarkerRef.current.line : -1;
     const anchor = promptAnchorRef.current;
-    if (!anchor) return lineBufRef.current.trim();
+    const anchorRow = markerLine >= 0 ? markerLine : anchor?.row ?? -1;
+    const anchorCol = anchor?.col ?? 0;
+    if (anchorRow < 0) return lineBufRef.current.trim();
+
     const buf = term.buffer.active;
-    const endRow = buf.baseY + buf.cursorY;
-    if (endRow < anchor.row || endRow - anchor.row > 8) {
+    const cursorAbsRow = buf.baseY + buf.cursorY;
+    if (cursorAbsRow < anchorRow || cursorAbsRow - anchorRow > 8) {
       return lineBufRef.current.trim();
     }
+
+    let scanEnd = cursorAbsRow;
+    while (scanEnd - anchorRow < 8 && buf.getLine(scanEnd + 1)?.isWrapped) {
+      scanEnd += 1;
+    }
+
     const reusable = buf.getNullCell();
     let out = "";
-    for (let r = anchor.row; r <= endRow; r++) {
+    for (let r = anchorRow; r <= scanEnd; r++) {
       const line = buf.getLine(r);
       if (!line) continue;
-      const startCol = r === anchor.row ? anchor.col : 0;
-      let rowStr = "";
+      const startCol = r === anchorRow ? anchorCol : 0;
+      let rowRaw = "";
+      let hitGhost = false;
       for (let c = startCol; c < line.length; c++) {
         const cell = line.getCell(c, reusable);
         if (!cell) break;
-        // Stop before dim PSReadLine / zsh-autosuggestions ghost text past cursor
-        if (r === endRow && c >= buf.cursorX && cell.isDim()) break;
+        if (r === cursorAbsRow && c >= buf.cursorX && isSuggestionGhostCell(cell)) {
+          hitGhost = true;
+          break;
+        }
         if (cell.getWidth() === 0) continue;
-        rowStr += cell.getChars() || " ";
+        const ch = cell.getChars();
+        rowRaw += ch === "" ? "\0" : ch;
       }
-      const nextLineWrapped = r < endRow && Boolean(buf.getLine(r + 1)?.isWrapped);
-      out += nextLineWrapped ? rowStr : rowStr.trimEnd();
+      const nextLineWrapped = r < scanEnd && Boolean(buf.getLine(r + 1)?.isWrapped);
+      if (nextLineWrapped && !hitGhost) {
+        out += rowRaw.replace(/\0/g, " ");
+      } else if (r < scanEnd) {
+        out += rowRaw.replace(/\0+$/, "").replace(/\0/g, " ");
+      } else {
+        out += rowRaw.replace(/[\0 ]+$/, "").replace(/\0/g, " ");
+      }
     }
     const trimmed = out.trim();
     return trimmed || lineBufRef.current.trim();
+  };
+
+  const resetSessionTracking = useCallback(() => {
+    cmdGenRef.current += 1;
+    atPromptRef.current = true;
+    promptAnchorRef.current = null;
+    try {
+      promptMarkerRef.current?.dispose();
+    } catch {}
+    promptMarkerRef.current = null;
+    busyInterceptRef.current = false;
+    lineBufRef.current = "";
+    lastCmdRef.current = "";
+    lastNlQueryRef.current = "";
+    pendingNlQueryRef.current = "";
+    setErrorFix(null);
+    setPendingConfirm(null);
+    setPendingPaste(null);
+    setExplainText("");
+  }, []);
+
+  const applyBuiltinExecResult = async (res: BuiltinExecResult, displayCmd: string, clearCurrentPrompt: boolean) => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    if (res.set_theme) {
+      onSetThemeRef.current(res.set_theme);
+    }
+    if (res.open_monitor_tab) {
+      onOpenMonitor(res.open_monitor_tab);
+    }
+
+    if (res.cd_command) {
+      cmdGenRef.current += 1;
+      lastCmdRef.current = res.cd_command;
+      if (res.new_cwd) {
+        cwdRef.current = res.new_cwd;
+        onUpdatePane(pane.paneId, { cwd: res.new_cwd });
+      }
+      setErrorFix(null);
+      await invoke("mark_pty_command_start", { sessionId: sid });
+      await writeLineClearedCommand(res.cd_command, true);
+      return;
+    }
+
+    // Always flush built-in output and clear-screen commands THROUGH the ConPTY shell
+    // so ConPTY's shadow console cursor never desyncs from xterm.js.
+    if (res.pty_command) {
+      cmdGenRef.current += 1;
+      lastCmdRef.current = displayCmd;
+      setErrorFix(null);
+      await invoke("mark_pty_command_start", { sessionId: sid });
+      await writeLineClearedCommand(res.pty_command, true);
+      return;
+    }
+
+    if (res.terminal_output) {
+      if (clearCurrentPrompt) {
+        await writeLineClearedCommand("", false);
+        await new Promise((r) => setTimeout(r, 45));
+        termRef.current?.write(`\x1b[90m${displayCmd}\x1b[0m\r\n${res.terminal_output}\r\n`);
+      } else {
+        termRef.current?.write(`\r\n\x1b[90m${displayCmd}\x1b[0m\r\n${res.terminal_output}\r\n`);
+      }
+      await invoke("write_pty", { sessionId: sid, data: "\r" });
+    }
   };
 
   const executeBuiltinCommand = async (candidate: string, clearCurrentPrompt: boolean) => {
@@ -369,42 +502,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         return;
       }
 
-      if (res.set_theme) {
-        onSetThemeRef.current(res.set_theme);
-      }
-      if (res.open_monitor_tab) {
-        onOpenMonitor(res.open_monitor_tab);
-      }
-
-      if (res.cd_command) {
-        lastCmdRef.current = res.cd_command;
-        if (res.new_cwd) {
-          cwdRef.current = res.new_cwd;
-        }
-        setErrorFix(null);
-        await invoke("mark_pty_command_start", { sessionId: sid });
-        await writeLineClearedCommand(res.cd_command, true);
-        return;
-      }
-
-      // Always flush built-in output and clear-screen commands THROUGH the ConPTY shell
-      // so ConPTY's shadow console cursor never desyncs from xterm.js.
-      if (res.pty_command) {
-        setErrorFix(null);
-        await writeLineClearedCommand(res.pty_command, true);
-        return;
-      }
-
-      if (res.terminal_output) {
-        if (clearCurrentPrompt) {
-          await writeLineClearedCommand("", false);
-          await new Promise((r) => setTimeout(r, 45));
-          termRef.current?.write(`\x1b[90m${trimmed}\x1b[0m\r\n${res.terminal_output}\r\n`);
-        } else {
-          termRef.current?.write(`\r\n\x1b[90m${trimmed}\x1b[0m\r\n${res.terminal_output}\r\n`);
-        }
-        await invoke("write_pty", { sessionId: sid, data: "\r" });
-      }
+      await applyBuiltinExecResult(res, trimmed, clearCurrentPrompt);
     } catch (err) {
       flashToast(`Built-in error: ${String(err)}`, 3000);
     } finally {
@@ -427,6 +525,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       }
     }
     if (route === "builtin") {
+      if (!clearCurrentPrompt && (!atPromptRef.current || termRef.current?.buffer.active.type === "alternate")) {
+        flashToast("Shell is busy — finish or press Ctrl+C before running command", 2600);
+        return;
+      }
       await executeBuiltinCommand(trimmed, clearCurrentPrompt);
       return;
     }
@@ -435,6 +537,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     try {
       if (clearCurrentPrompt) await writeLineClearedCommand("", false);
       flashToast(`Resolving: "${trimmed}"...`, 2000);
+      lastNlQueryRef.current = trimmed;
       const recentRaw = await invoke<string>("get_pty_recent_output", {
         sessionId: sid,
         maxChars: 4000,
@@ -464,9 +567,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         !res.needs_confirmation &&
         !res.is_destructive &&
         !res.is_multi_step &&
-        res.confidence >= 0.9;
+        res.confidence >= 0.9 &&
+        atPromptRef.current &&
+        termRef.current?.buffer.active.type !== "alternate";
 
       if (autoRun) {
+        cmdGenRef.current += 1;
         lastCmdRef.current = res.command;
         pendingNlQueryRef.current = trimmed;
         const ms = res.latency_ms > 0 ? `${Math.round(res.latency_ms)}ms` : "Fast";
@@ -507,7 +613,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     if (!isTabVisible) return;
     const raf = requestAnimationFrame(() => refitTerminal());
     return () => cancelAnimationFrame(raf);
-  }, [isTabVisible, isSplit, isZoomed, pendingConfirm, errorFix, refitTerminal]);
+  }, [isTabVisible, isSplit, isZoomed, pendingConfirm, pendingPaste, explainText, errorFix, pane.exited, refitTerminal]);
 
   // Apply live theme & font size updates cleanly without resetting shell session
   useEffect(() => {
@@ -542,25 +648,39 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     return () => window.removeEventListener("mousedown", close);
   }, [ctxMenu]);
 
-  // Keyboard shortcuts local to active pane
+  // Keyboard shortcuts local to active pane (capture phase so xterm.js cannot swallow Escape / overlays)
   useEffect(() => {
     if (!isActive || !isTabVisible) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const inModal = e.target instanceof Element && Boolean(e.target.closest(".modal-backdrop"));
+      if (inModal) return;
+
       if (e.ctrlKey && e.code === "Space") {
         e.preventDefault();
+        e.stopPropagation();
         setAiBarOpen((v) => !v);
-      } else if (e.altKey && e.key.toLowerCase() === "y" && errorFix?.auto_fix) {
+      } else if (e.altKey && e.key.toLowerCase() === "y" && errorFix?.auto_fix && document.body.dataset.altScreen !== "1") {
         e.preventDefault();
+        e.stopPropagation();
         const fix = errorFix.auto_fix;
+        cmdGenRef.current += 1;
         lastCmdRef.current = fix;
         setErrorFix(null);
-        void writeLineClearedCommand(fix, true);
+        void (async () => {
+          if (sessionIdRef.current) {
+            await invoke("mark_pty_command_start", { sessionId: sessionIdRef.current });
+          }
+          await writeLineClearedCommand(fix, true);
+        })();
         termRef.current?.focus();
       } else if ((e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "f" && document.body.dataset.altScreen !== "1") || (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "f")) {
         e.preventDefault();
+        e.stopPropagation();
         setSearchOpen((v) => !v);
       } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
+        e.stopPropagation();
         if (sessionIdRef.current) {
           void invoke<string>("get_pty_recent_output", {
             sessionId: sessionIdRef.current,
@@ -569,30 +689,42 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         }
       } else if (e.key === "Escape") {
         if (ctxMenu) {
+          e.preventDefault();
+          e.stopPropagation();
           setCtxMenu(null);
           termRef.current?.focus();
-        } else if (pendingPaste) {
+        } else if (pendingPaste !== null) {
+          e.preventDefault();
+          e.stopPropagation();
           setPendingPaste(null);
           termRef.current?.focus();
         } else if (aiBarOpen) {
+          e.preventDefault();
+          e.stopPropagation();
           setAiBarOpen(false);
           termRef.current?.focus();
         } else if (pendingConfirm) {
+          e.preventDefault();
+          e.stopPropagation();
           setPendingConfirm(null);
           setExplainText("");
           termRef.current?.focus();
         } else if (errorFix) {
+          e.preventDefault();
+          e.stopPropagation();
           setErrorFix(null);
           termRef.current?.focus();
         } else if (searchOpen) {
+          e.preventDefault();
+          e.stopPropagation();
           setSearchOpen(false);
           termRef.current?.focus();
         }
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [isActive, isTabVisible, ctxMenu, aiBarOpen, pendingConfirm, errorFix, searchOpen, onOpenInspector]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [isActive, isTabVisible, ctxMenu, pendingPaste, aiBarOpen, pendingConfirm, errorFix, searchOpen, onOpenInspector]);
 
   // Initialize xterm.js + ConPTY/PTY session once per pane mount
   useEffect(() => {
@@ -657,6 +789,20 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       }
     });
 
+    // Capture any native DOM paste events on xterm container/textarea so multi-line guard
+    // applies uniformly and xterm never emits a duplicate second paste alongside Ctrl+V.
+    let lastKeyPasteAt = 0;
+    const onDomPaste = (ev: ClipboardEvent) => {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (performance.now() - lastKeyPasteAt < 40) return;
+      const text = ev.clipboardData?.getData("text/plain") || "";
+      if (text) {
+        void handlePasteText(text);
+      }
+    };
+    el.addEventListener("paste", onDomPaste, true);
+
     // Smart terminal Copy/Paste + prevent UI shortcuts from leaking into ConPTY shell (TUI safe)
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (ev.type !== "keydown") return true;
@@ -666,11 +812,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       // Copy selection on Ctrl+C / Ctrl+Shift+C / Ctrl+Insert
       if ((ev.ctrlKey && !ev.altKey && lower === "c") || (ev.ctrlKey && !ev.altKey && ev.key === "Insert")) {
         if (term.hasSelection() || ev.shiftKey || ev.key === "Insert") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (ev.repeat) return false;
           const sel = term.getSelection();
           if (sel) {
-            void navigator.clipboard.writeText(sel);
-            term.clearSelection();
-            flashToast("Copied to clipboard", 1300);
+            void writeClipboardText(sel)
+              .then(() => {
+                term.clearSelection();
+                flashToast("Copied to clipboard", 1300);
+              })
+              .catch(() => {
+                flashToast("Copy failed", 1500);
+              });
           }
           return false;
         }
@@ -679,7 +833,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
       // Paste cleanly on Ctrl+V / Ctrl+Shift+V / Shift+Insert
       if ((ev.ctrlKey && !ev.altKey && lower === "v") || (ev.shiftKey && !ev.ctrlKey && !ev.altKey && ev.key === "Insert")) {
-        void pasteIntoPty();
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!ev.repeat) {
+          lastKeyPasteAt = performance.now();
+          void pasteIntoPty();
+        }
         return false;
       }
 
@@ -704,7 +863,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       if (ev.ctrlKey && ev.shiftKey && !ev.altKey && ["d", "e", "w", "z", "m", "a", "o", "p", "f", "t", "=", "+"].includes(lower)) {
         return false;
       }
-      if (ev.altKey && !ev.ctrlKey && (ev.key.startsWith("Arrow") || lower === "y")) {
+      if (ev.altKey && !ev.ctrlKey && (ev.key.startsWith("Arrow") || (lower === "y" && Boolean(errorFixRef.current?.auto_fix) && !inAlt))) {
         return false;
       }
       if (ev.altKey && ev.shiftKey && !ev.ctrlKey && ["-", "_", "=", "+"].includes(ev.key)) {
@@ -722,10 +881,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       } else if (kind === "B") {
         atPromptRef.current = true;
         const buf = term.buffer.active;
+        try {
+          promptMarkerRef.current?.dispose();
+        } catch {}
+        promptMarkerRef.current = term.registerMarker(0) || null;
         promptAnchorRef.current = { row: buf.baseY + buf.cursorY, col: buf.cursorX };
       } else if (kind === "C") {
         atPromptRef.current = false;
         promptAnchorRef.current = null;
+        try {
+          promptMarkerRef.current?.dispose();
+        } catch {}
+        promptMarkerRef.current = null;
         setErrorFix(null);
         if (sessionIdRef.current) {
           void invoke("mark_pty_command_start", { sessionId: sessionIdRef.current });
@@ -737,6 +904,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         onUpdatePane(pane.paneId, { lastExitCode: exitCode });
 
         const failedCmd = lastCmdRef.current;
+        const diagGen = cmdGenRef.current;
         const origNl = pendingNlQueryRef.current;
         pendingNlQueryRef.current = "";
         if (origNl && failedCmd) {
@@ -751,18 +919,24 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
         if (exitCode !== 0 && failedCmd && sessionIdRef.current && aiEnabledRef.current) {
           const sid = sessionIdRef.current;
+          const activeShell = dialectRef.current;
+          const activeCwd = cwdRef.current;
           setTimeout(() => {
+            if (disposed || cmdGenRef.current !== diagGen) return;
             void invoke<string>("get_pty_recent_output", { sessionId: sid, maxChars: 2400 })
-              .then((recent) =>
-                invoke<DiagnoseResponseDto>("ipc_diagnose_error", {
+              .then((recent) => {
+                if (disposed || cmdGenRef.current !== diagGen) return null;
+                return invoke<DiagnoseResponseDto>("ipc_diagnose_error", {
                   command: failedCmd,
                   output: recent,
                   exitCode,
-                  cwd: cwdRef.current,
-                })
-              )
+                  cwd: activeCwd,
+                  shell: activeShell,
+                });
+              })
               .then((diag) => {
-                if (!disposed && diag.success && (diag.auto_fix || diag.root_cause)) {
+                if (disposed || !diag || cmdGenRef.current !== diagGen) return;
+                if (diag.success && (diag.auto_fix || diag.root_cause)) {
                   setErrorFix(diag);
                 }
               })
@@ -773,10 +947,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       return true;
     });
 
-    // OSC 9;9 (Windows PowerShell/CMD) & OSC 7 (POSIX/Bash/Zsh) live CWD tracking
+    // OSC 9;9 (Windows PowerShell/CMD/GitBash) & OSC 7 (POSIX/Bash/Zsh) live CWD tracking
     term.parser.registerOscHandler(9, (payload) => {
       if (payload.startsWith("9;")) {
-        const nextCwd = payload.slice(2).trim();
+        const nextCwd = normalizeHostCwd(payload.slice(2));
         if (nextCwd) {
           cwdRef.current = nextCwd;
           onUpdatePane(pane.paneId, { cwd: nextCwd });
@@ -793,9 +967,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     term.parser.registerOscHandler(7, (payload) => {
       const m = /^file:\/\/[^/]*(.+)$/i.exec(payload.trim());
       if (m) {
-        const nextCwd = decodeURIComponent(m[1]);
+        let nextCwd = decodeURIComponent(m[1]);
+        if (/^\/[A-Za-z]:/.test(nextCwd)) {
+          nextCwd = nextCwd.slice(1).replace(/\//g, "\\");
+        } else {
+          nextCwd = normalizeHostCwd(nextCwd);
+        }
         cwdRef.current = nextCwd;
         onUpdatePane(pane.paneId, { cwd: nextCwd });
+        void invoke<string>("get_git_branch", { cwd: nextCwd })
+          .then((branch) => {
+            if (!disposed) onUpdatePane(pane.paneId, { gitBranch: branch });
+          })
+          .catch(() => {});
       }
       return true;
     });
@@ -829,6 +1013,13 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             return;
           }
 
+          cmdGenRef.current += 1;
+          atPromptRef.current = false;
+          promptAnchorRef.current = null;
+          try {
+            promptMarkerRef.current?.dispose();
+          } catch {}
+          promptMarkerRef.current = null;
           lastCmdRef.current = candidate;
           setErrorFix(null);
           void invoke("mark_pty_command_start", { sessionId: sid });
@@ -934,6 +1125,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       disposed = true;
       cancelAnimationFrame(rafId);
       ro.disconnect();
+      el.removeEventListener("paste", onDomPaste, true);
+      try {
+        promptMarkerRef.current?.dispose();
+      } catch {}
+      promptMarkerRef.current = null;
       titleDisp.dispose();
       scrollDisp.dispose();
       if (unlistenData) unlistenData();
@@ -948,21 +1144,71 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   const handleRunConfirmed = async () => {
     if (!pendingConfirm || !sessionIdRef.current) return;
-    let cmd = pendingConfirm.command;
-    if (pendingConfirm.is_multi_step && pendingConfirm.steps.length >= 2) {
-      const sep = dialectRef.current === "powershell" || dialectRef.current === "pwsh" ? "; " : " && ";
-      cmd = pendingConfirm.steps.map((s) => s.command).join(sep);
+    const rawCmd = pendingConfirm.command.trim();
+    if (!rawCmd) {
+      flashToast("Enter a command or click Cancel.", 2000);
+      return;
     }
+    if (!atPromptRef.current || termRef.current?.buffer.active.type === "alternate") {
+      flashToast("Shell is busy — finish or Ctrl+C current process before running.", 2600);
+      return;
+    }
+    let cmd = rawCmd;
+    if (pendingConfirm.is_multi_step && pendingConfirm.steps.length >= 2) {
+      const d = dialectRef.current.toLowerCase();
+      if (d === "powershell" || d === "pwsh") {
+        // Keep backend's fail-closed `if ($?)` chain if provided; otherwise construct safely
+        if (!cmd.includes("if ($?)")) {
+          cmd = pendingConfirm.steps
+            .map((s) => s.command)
+            .reduce((acc, cur) => `${acc}; if ($?) { ${cur} }`);
+        }
+      } else {
+        cmd = pendingConfirm.steps.map((s) => s.command).join(" && ");
+      }
+    } else {
+      // Re-assess user-edited or single-step command via IPC before executing
+      try {
+        const assess = await invoke<{ allowed?: boolean; risk_level?: string; reason?: string }>("ipc_assess", {
+          command: cmd,
+          cwd: cwdRef.current,
+          shell: dialectRef.current,
+        });
+        if (assess && (assess.allowed === false || assess.risk_level === "BLOCKED")) {
+          flashToast(assess.reason || "Blocked by safety policy.", 3500);
+          return;
+        }
+      } catch {}
+    }
+    cmdGenRef.current += 1;
     lastCmdRef.current = cmd;
+    if (lastNlQueryRef.current) {
+      pendingNlQueryRef.current = lastNlQueryRef.current;
+    }
     setPendingConfirm(null);
     setExplainText("");
+    if (cmd.startsWith("/") || classifyInput(cmd) === "builtin") {
+      try {
+        const bi = await invoke<BuiltinExecResult>("execute_builtin", {
+          input: cmd,
+          cwd: cwdRef.current,
+          shellId: shellIdRef.current,
+          sessionId: sessionIdRef.current,
+        });
+        if (bi.handled) {
+          await applyBuiltinExecResult(bi, cmd, false);
+          termRef.current?.focus();
+          return;
+        }
+      } catch {}
+    }
     await invoke("mark_pty_command_start", { sessionId: sessionIdRef.current });
     await writeLineClearedCommand(cmd, true);
     termRef.current?.focus();
   };
 
   const handleExplain = async () => {
-    if (!pendingConfirm) return;
+    if (!pendingConfirm || !pendingConfirm.command.trim()) return;
     try {
       const expl = await invoke<string>("ipc_explain", {
         command: pendingConfirm.command,
@@ -1159,7 +1405,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         className="xterm-stage"
         style={{ position: "relative" }}
         onMouseDown={() => {
-          onFocus(pane.paneId);
           requestAnimationFrame(() => termRef.current?.focus());
         }}
       >
@@ -1197,6 +1442,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             className="action-chip primary"
             onClick={() => {
               onUpdatePane(pane.paneId, { exited: false, lastExitCode: null });
+              resetSessionTracking();
               setRestartNonce((n) => n + 1);
             }}
           >
@@ -1324,10 +1570,20 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               />
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-              <button type="button" className="action-chip primary" onClick={() => void handleRunConfirmed()}>
+              <button
+                type="button"
+                className="action-chip primary"
+                disabled={!pendingConfirm.command.trim()}
+                onClick={() => void handleRunConfirmed()}
+              >
                 <Play size={11} /> Run
               </button>
-              <button type="button" className="action-chip" onClick={() => void handleExplain()}>
+              <button
+                type="button"
+                className="action-chip"
+                disabled={!pendingConfirm.command.trim()}
+                onClick={() => void handleExplain()}
+              >
                 Explain
               </button>
               <button
@@ -1343,6 +1599,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </button>
             </div>
           </div>
+          {pendingConfirm.explanation && (
+            <div style={{ fontSize: 11.5, color: "var(--text-secondary)", paddingLeft: 2 }}>
+              {pendingConfirm.explanation}
+            </div>
+          )}
           {explainText && (
             <div style={{ fontSize: 11.5, color: "var(--info)", paddingLeft: 2 }}>
               {explainText}
@@ -1372,9 +1633,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 className="action-chip primary"
                 onClick={() => {
                   const fix = errorFix.auto_fix;
+                  cmdGenRef.current += 1;
                   lastCmdRef.current = fix;
                   setErrorFix(null);
-                  void writeLineClearedCommand(fix, true);
+                  void (async () => {
+                    if (sessionIdRef.current) {
+                      await invoke("mark_pty_command_start", { sessionId: sessionIdRef.current });
+                    }
+                    await writeLineClearedCommand(fix, true);
+                  })();
                   termRef.current?.focus();
                 }}
               >
@@ -1401,11 +1668,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             onClick={() => {
               const sel = termRef.current?.getSelection();
               if (sel) {
-                void navigator.clipboard.writeText(sel);
-                termRef.current?.clearSelection();
-                flashToast("Copied to clipboard", 1300);
+                void writeClipboardText(sel)
+                  .then(() => {
+                    termRef.current?.clearSelection();
+                    flashToast("Copied to clipboard", 1300);
+                  })
+                  .catch(() => flashToast("Copy failed", 1500));
               }
               setCtxMenu(null);
+              termRef.current?.focus();
             }}
           >
             <span>Copy</span>
@@ -1416,6 +1687,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             className="dropdown-item"
             onClick={() => {
               setCtxMenu(null);
+              termRef.current?.focus();
               void pasteIntoPty();
             }}
           >

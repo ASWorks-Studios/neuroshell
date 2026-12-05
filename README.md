@@ -2,26 +2,26 @@
   <img src="assets/logo.png" alt="NeuroShell logo" width="128">
   <h1>NeuroShell Terminal</h1>
   <p>A pitch-black, GPU-accelerated developer terminal with Dual-Engine v2 100% local AI.</p>
-  <p><strong>Powered by ASWorks</strong> · Version <strong>5.19.0</strong></p>
+  <p><strong>Powered by ASWorks</strong> · Version <strong>5.20.0</strong></p>
   <p>
-    <a href="https://github.com/ASWorks-Studios/neuroshell/releases/latest/download/NeuroShell-Terminal-Setup-5.19.0-x64.exe">
+    <a href="https://github.com/ASWorks-Studios/neuroshell/releases/latest/download/NeuroShell-Terminal-Setup-5.20.0-x64.exe">
       <img src="https://img.shields.io/badge/⬇_Download_NeuroShell_Terminal-Windows_x64_One--Click_Installer-22c55e?style=for-the-badge" alt="Download NeuroShell Terminal Installer for Windows x64">
     </a>
   </p>
   <p>
-    <a href="https://github.com/ASWorks-Studios/neuroshell/releases/latest/download/NeuroShellTerminal-5.19.0-win-x64-portable.zip">Portable ZIP (Windows x64)</a> ·
+    <a href="https://github.com/ASWorks-Studios/neuroshell/releases/latest/download/NeuroShellTerminal-5.20.0-win-x64-portable.zip">Portable ZIP (Windows x64)</a> ·
     <a href="https://github.com/ASWorks-Studios/neuroshell/releases/latest">All Release Assets</a> ·
     <a href="#automatic-first-launch-ai-setup">Auto AI Setup</a>
   </p>
 </div>
 
-**Version:** 5.19.0 · **Official repository:** [ASWorks-Studios/neuroshell](https://github.com/ASWorks-Studios/neuroshell)
+**Version:** 5.20.0 · **Official repository:** [ASWorks-Studios/neuroshell](https://github.com/ASWorks-Studios/neuroshell)
 
 ---
 
 ## One-Click Download & Zero-Config Install (Windows 10/11 x64)
 
-1. **Click Download:** [`NeuroShell-Terminal-Setup-5.19.0-x64.exe`](https://github.com/ASWorks-Studios/neuroshell/releases/latest/download/NeuroShell-Terminal-Setup-5.19.0-x64.exe) (~32 MB).
+1. **Click Download:** [`NeuroShell-Terminal-Setup-5.20.0-x64.exe`](https://github.com/ASWorks-Studios/neuroshell/releases/latest/download/NeuroShell-Terminal-Setup-5.20.0-x64.exe) (~32 MB).
 2. **Install in 1 Click:** Installs cleanly into your user folder (`%LOCALAPPDATA%\Programs\NeuroShell Terminal`) with **no admin prompt** and **no Python installation required** — an isolated Python 3.12 runtime is bundled inside.
 3. **Open & Use Immediately:** Launch **NeuroShell Terminal** — your PowerShell / CMD / Git Bash / WSL terminal is usable on frame 1 while the local AI models set up silently in the background.
 
@@ -75,7 +75,7 @@ User Prompt ──▶ C++20 Terminal Host (ConPTY / PTY · Line Editor · FTS5 G
 
 ---
 
-## Key Capabilities (`v5.19.0` Dual-Engine v2)
+## Key Capabilities (`v5.20.0` Dual-Engine v2)
 
 1. **Argument & Number Fidelity Guard (#1):** Verifies quantities, counts, ports, extensions, and target filenames preserved from plain English into generated commands, backed by `978` reference-cached DPO preference pairs and clean RAG slot filtering.
 2. **0 ms Hot-Swappable `r=8` Multi-LoRAs & Telemetry UX (#2):** Error Fixer and Explainer adapters preload with `--lora-init-without-apply` and switch in `0 ms` via `POST /lora-adapters` alongside an animated TTY `ScopedSpinner` and provenance/latency badges (`[Rule · Xms]`, `[Cached · Xms]`, `[BGE-Small · Xms]`, `[Coder-0.5B · X.Xs]`, `[Coder-0.5B Plan · X.Xs]`).
@@ -113,8 +113,8 @@ See [Model Provenance](docs/MODEL_PROVENANCE.md) and [Machine-Readable Artifact 
 
 | Package | What it contains | Notes |
 | --- | --- | --- |
-| **One-Click Windows Installer** (`NeuroShell-Terminal-Setup-5.19.0-x64.exe`) | `NeuroShellTerminal.exe`, `NeuroShell.exe`, isolated private Python 3.12 runtime + deps, VC++ CRT DLLs | **Recommended.** Zero prerequisites; local AI models auto-download and verify in the background on first launch. |
-| **Portable Windows Archive** (`NeuroShellTerminal-5.19.0-win-x64-portable.zip`) | Self-contained runnable folder identical to the installer | Extract anywhere and run `NeuroShellTerminal.exe`. |
+| **One-Click Windows Installer** (`NeuroShell-Terminal-Setup-5.20.0-x64.exe`) | `NeuroShellTerminal.exe`, `NeuroShell.exe`, isolated private Python 3.12 runtime + deps, VC++ CRT DLLs | **Recommended.** Zero prerequisites; local AI models auto-download and verify in the background on first launch. |
+| **Portable Windows Archive** (`NeuroShellTerminal-5.20.0-win-x64-portable.zip`) | Self-contained runnable folder identical to the installer | Extract anywhere and run `NeuroShellTerminal.exe`. |
 | **CLI Self-Contained Candidate** (`scripts/build_windows_bundle.py`) | Native C++20 `NeuroShell.exe`, private CPython 3.12 runtime, Tier-1 model files | Unsigned developer bundle; see [Windows Self-Contained Bundle Guide](docs/WINDOWS_SELF_CONTAINED_BUNDLE.md). |
 
 ---
@@ -163,7 +163,7 @@ ctest --test-dir build/cpp_release -C Release --output-on-failure
 | Request & Catalog Constraints (`evaluate_requests.py`) | **PASS** | **`260/260` requests** · **`5,024/5,024` catalog constraint checks** |
 | Tier-2 5-Ecosystem SLM + Multi-LoRA (`evaluate_slm_5ecosystems.py`) | **PASS** | **`15/15` translations**, **`3/3` fixer**, **`2/2` explain**, `hotswap_active: true`, `same_server_pid_across_loras: true`, `510.07 MB` peak WS (`197.42 MB` Private), `0` orphans post-shutdown |
 | Execution & Qualification Harnesses | **PASS** | `verify_native_execution.py` (**`24/24`**), `verify_english_execution.py` (**`125/125`**), `qualify_supported_runtime.py` (**`314` actions**) |
-| Static & Packaging Gates | **PASS** | `ruff check .` (`0` errors), `check_types.py` (`0` strict issues, `6` debt `<= 112`), `check_packaging_consistency.py` (`13` declarations agree on `5.19.0`) |
+| Static & Packaging Gates | **PASS** | `ruff check .` (`0` errors), `check_types.py` (`0` strict issues, `6` debt `<= 112`), `check_packaging_consistency.py` (`13` declarations agree on `5.20.0`) |
 
 ---
 

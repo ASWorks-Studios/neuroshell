@@ -436,7 +436,14 @@ def test_ipc_explain_assess_and_record_translation_rpcs(tmp_path, monkeypatch):
             "jsonrpc": "2.0", "id": 18, "method": "explain_command",
             "params": {"command": "Get-Process", "shell": "powershell"},
         })["result"]
-        assert exp_resp["source"] == "heuristic" and "powershell" in exp_resp["explanation"].lower()
+        assert exp_resp["source"] in {"explainer:offline", "heuristic"}
+        assert "process" in exp_resp["explanation"].lower() or "powershell" in exp_resp["explanation"].lower()
+
+        exp_unk = server._handle_request({
+            "jsonrpc": "2.0", "id": 181, "method": "explain_command",
+            "params": {"command": "custombinary_xyz --dry-run", "shell": "powershell"},
+        })["result"]
+        assert exp_unk["source"] == "heuristic" and "powershell" in exp_unk["explanation"].lower()
 
         assess_bad = server._handle_request({
             "jsonrpc": "2.0", "id": 20, "method": "assess_command",

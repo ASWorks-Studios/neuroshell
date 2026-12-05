@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neuroshell"
-version = "5.19.0"
+version = "5.20.0"
 description = "Local-first developer terminal with bounded on-device command assistance"
 readme = "README.md"
 license = {text = "Apache-2.0"}

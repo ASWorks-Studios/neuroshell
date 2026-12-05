@@ -110,7 +110,11 @@ def tool_version_action(query: str, shell: str) -> str | None:
 def file_action(query: str, shell: str) -> str | None:
     """Render basic filesystem requests with exact targets, including spaces."""
     dialect = shell_name(shell)
-    if re.fullmatch(r"(?:show|display|print)\s+(?:the\s+)?(?:current\s+)?(?:working\s+)?directory|where am i\??", query, re.I):
+    if re.fullmatch(
+        r"(?:(?:show|display|print|what(?:'s| is))\s+(?:the\s+)?(?:current\s+|present\s+)?(?:working\s+)?(?:directory|dir|folder)|where am i)\??",
+        query,
+        re.I,
+    ):
         return 'Get-Location' if dialect in {'powershell', 'pwsh'} else 'cd' if dialect == 'cmd' else 'pwd'
     patterns = [
         (rf"(?:make|create|new)\s+(?:a\s+)?(?:new\s+)?(?:directory|folder|dir)\s+(?:(?:called|named|name)\s+)?({_VALUE})", "mkdir"),
@@ -118,12 +122,18 @@ def file_action(query: str, shell: str) -> str | None:
         (rf"(?:show|list|view)\s+(?:all\s+)?files?(?:\s+in\s+({_VALUE}))?", "list"),
         (rf"(?:copy|cp)\s+({_VALUE})\s+to\s+({_VALUE})", "copy"),
         (rf"(?:move|mv|rename)\s+({_VALUE})\s+to\s+({_VALUE})", "move"),
-        (rf"(?:read|display|show|view)\s+(?:the\s+)?(?:contents?\s+of\s+)?file\s+({_VALUE})", "read"),
+        (rf"(?:read|display|show|view)\s+(?:the\s+)?(?:contents?\s+of\s+)?(?:file\s+)?({_VALUE})", "read"),
     ]
     for pattern, action in patterns:
         match = re.fullmatch(pattern, query, re.I)
         if not match:
             continue
+        if action == "read" and match.group(1):
+            raw_tok = match.group(1).strip("\"'")
+            # Require either explicit `file` keyword or a path/filename (has `.` or `/` or `\`)
+            # so phrases like `show status`, `view cpu`, `show files` fall through cleanly.
+            if not re.search(r"\bfile\b", query, re.I) and not any(ch in raw_tok for ch in (".", "/", "\\")):
+                continue
         values = [literal_value(g) if g is not None else "." for g in match.groups()]
         args = [quote_argument(value, dialect) for value in values]
         if dialect in {"powershell", "pwsh"}:

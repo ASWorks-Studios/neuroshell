@@ -9,10 +9,10 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter};
 
 const DEFAULT_RELEASE_BASE: &str =
-    "https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.19.0";
+    "https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.20.0";
 
-const TIER1_ASSET: &str = "neuroshell-models-tier1-v5.19.0.zip";
-const TIER2_ASSET: &str = "neuroshell-models-tier2-v5.19.0.zip";
+const TIER1_ASSET: &str = "neuroshell-models-tier1-v5.20.0.zip";
+const TIER2_ASSET: &str = "neuroshell-models-tier2-v5.20.0.zip";
 const LLAMA_ASSET: &str = "neuroshell-llama-runtime-win-x64.zip";
 
 const TIER1_BYTES: u64 = 24_756_366;
@@ -732,20 +732,34 @@ impl ModelBootstrapManager {
                 self.trigger_ipc_reload_best_effort();
             }
             let (t1_live, t2_live) = self.wait_for_ipc_model_ready();
+            let final_probe = ipc_bridge::get_status();
+            let ready_ok = t1_live || (final_probe.connected && final_probe.tier1_ready);
             self.publish(
                 app,
                 ModelBootstrapState {
-                    phase: "ready".into(),
+                    phase: if ready_ok { "ready" } else { "error" }.into(),
                     is_first_setup: false,
-                    tier1_ready: t1_live || has_t1,
-                    tier2_ready: t2_live || has_t2,
+                    tier1_ready: t1_live,
+                    tier2_ready: t2_live,
                     percent: 100,
                     downloaded_mb: round1(TOTAL_SETUP_BYTES as f64 / (1024.0 * 1024.0)),
                     total_mb: round1(TOTAL_SETUP_BYTES as f64 / (1024.0 * 1024.0)),
-                    headline: "Local AI Ready".into(),
-                    detail: "Dual-Engine v2 active offline".into(),
-                    error: None,
-                    can_retry: false,
+                    headline: if ready_ok {
+                        "Local AI Ready".into()
+                    } else {
+                        "AI Service Unavailable".into()
+                    },
+                    detail: if ready_ok {
+                        "Dual-Engine v2 active offline".into()
+                    } else {
+                        "Models exist on disk, but IPC daemon did not become ready".into()
+                    },
+                    error: if ready_ok {
+                        None
+                    } else {
+                        Some("IPC daemon unreachable during warmup".into())
+                    },
+                    can_retry: !ready_ok,
                 },
             );
             return;

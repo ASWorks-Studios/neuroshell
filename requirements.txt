@@ -1,4 +1,4 @@
-# NeuroShell v5.19.0 — Production Dependencies
+# NeuroShell v5.20.0 — Production Dependencies
 # Install: pip install -r requirements.txt
 # Full install: pip install -r requirements.txt -r requirements-dev.txt
 

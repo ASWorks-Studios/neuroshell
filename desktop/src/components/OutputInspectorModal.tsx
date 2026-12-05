@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Copy, Download, FileText, Search, X } from "lucide-react";
+import { writeClipboardText } from "../utils/clipboard";
 
 interface OutputInspectorModalProps {
   command: string;
@@ -137,9 +138,12 @@ export const OutputInspectorModal: React.FC<OutputInspectorModalProps> = ({
               type="button"
               className="action-chip"
               onClick={() => {
-                void navigator.clipboard.writeText(displayedText);
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1500);
+                void writeClipboardText(displayedText)
+                  .then(() => {
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 1500);
+                  })
+                  .catch(() => {});
               }}
             >
               <Copy size={11} /> {copied ? "Copied" : "Copy"}

@@ -95,7 +95,7 @@ def request_constraint_reason(query: str, canonical: str, template: str, slots: 
     generative planner may handle richer requests through its own reviewed plan.
     """
     required = set(_SLOT.findall(template))
-    for key in {"dir", "file", "branch", "container", "user"} & slots.keys():
+    for key in {"dir", "file", "branch", "container", "user", "repo", "count", "ext", "pkg"} & slots.keys():
         if key not in required and slots[key].casefold() not in canonical.casefold():
             return f"The retrieved action does not preserve the requested {key}."
     for match in re.finditer(
@@ -157,8 +157,13 @@ already quoted token must use the conservative character set.
             raise ValueError("Invalid branch")
         checked[key] = value
 
+    # Only fuse simple dot-extension suffixes (e.g. `{out}.exe`, `{out}.tar.gz`) outside quotes
+    # so adjacent slots or delimiter paths (e.g. `sed 's/{old}/{new}/g'`) are always checked individually.
+    suffix_pattern = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}((?:\.[A-Za-z0-9_]+)*)")
+
     def replace(match: re.Match[str]) -> str:
         value = checked[match.group(1)]
+        suffix = match.group(2) or ""
         prefix = template[:match.start()]
         in_single = prefix.count("'") % 2 == 1
         in_double = prefix.count('"') % 2 == 1
@@ -167,7 +172,7 @@ already quoted token must use the conservative character set.
                 raise ValueError(f"Trailing backslash is not permitted inside quoted {match.group(1)}")
             if re.search(r"\bsed\b", template) and re.search(r"s/", prefix) and ("/" in value or "\\" in value):
                 raise ValueError(f"Delimiter characters are not permitted inside sed {match.group(1)}")
-            return value
-        return quote_argument(value, dialect)
+            return value + suffix
+        return quote_argument(value + suffix, dialect)
 
-    return _SLOT.sub(replace, template)
+    return suffix_pattern.sub(replace, template)

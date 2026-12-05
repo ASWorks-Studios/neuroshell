@@ -8,7 +8,7 @@
 # digest from checksums.txt when the tag is built. A submission without a real
 # 64-hex digest is rejected by the gate.
 PackageIdentifier: epl-lang.NeuroShell
-PackageVersion: 5.19.0
+PackageVersion: 5.20.0
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
@@ -16,7 +16,7 @@ NestedInstallerFiles:
     PortableCommandAlias: neuroshell
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.19.0/NeuroShell-windows-x86_64.zip
+    InstallerUrl: https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.20.0/NeuroShell-windows-x86_64.zip
     InstallerSha256: REPLACE_AT_RELEASE
     UpgradeBehavior: uninstallPrevious
 ManifestType: installer

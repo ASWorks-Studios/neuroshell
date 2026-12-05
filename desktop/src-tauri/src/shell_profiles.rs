@@ -199,7 +199,7 @@ function global:prompt {
         $global:__NeuroShellLastHistId = $__histId
         if (-not $__ok) {
             $code = if ($null -ne $__native -and $__native -ne 0) { $__native } else { 1 }
-        } elseif ($null -ne $__native -and $__native -ne 0 -and $__native -ne $global:__NeuroShellPrevNativeExit) {
+        } elseif ($null -ne $__native -and $__native -ne 0) {
             $code = $__native
         }
     }
@@ -272,9 +272,14 @@ __ns_precmd() {
     cat "$NEUROSHELL_OUT_FILE"
     rm -f "$NEUROSHELL_OUT_FILE"
   fi
-  printf '\e]133;D;%s\a\e]9;9;%s\a\e]133;A\a' "$rc" "$PWD"
+  local host_pwd="$PWD"
+  if command -v cygpath >/dev/null 2>&1; then
+    host_pwd="$(cygpath -w "$PWD" 2>/dev/null || printf '%s' "$PWD")"
+  fi
+  printf '\e]133;D;%s\a\e]9;9;%s\a\e]133;A\a' "$rc" "$host_pwd"
 }
 PROMPT_COMMAND="__ns_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+PS0='\[\e]133;C\a\]'
 PS1="${PS1}\[\e]133;B\a\]"
 "#;
             let args = if fs::write(&bashrc, script).is_ok() {

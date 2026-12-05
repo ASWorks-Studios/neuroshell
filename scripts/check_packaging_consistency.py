@@ -344,7 +344,13 @@ def verify_candidates(directory: Path, checksums: Path, artifacts: Path, tag: st
         if name not in sums or not path.is_file() or path.is_symlink():
             raise ConsistencyError(f"missing or linked supported artifact: {name}")
         with path.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if hasattr(hashlib, "file_digest"):
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            else:
+                file_hash = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    file_hash.update(chunk)
+                digest = file_hash.hexdigest()
         if digest != sums[name]:
             raise ConsistencyError(f"artifact checksum mismatch: {name}")
     for rel in CANDIDATE_FILES:

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # Copyright (c) 2024-2026 Abneesh Singh. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Build NeuroShell Terminal v5.19.0 one-click Windows installer & model release assets.
+"""Build NeuroShell Terminal v5.20.0 one-click Windows installer & model release assets.
 
 Produces in ``dist/release_assets/``:
-  1. ``NeuroShell-Terminal-Setup-5.19.0-x64.exe``  (self-contained Inno Setup installer)
-  2. ``NeuroShellTerminal-5.19.0-win-x64-portable.zip``
-  3. ``neuroshell-models-tier1-v5.19.0.zip``       (BGE-Small INT8 + index + recipes + vocab + manifest)
-  4. ``neuroshell-models-tier2-v5.19.0.zip``       (Qwen2.5-Coder-0.5B Q4_K_M + Fixer/Explainer LoRAs + manifest)
+  1. ``NeuroShell-Terminal-Setup-5.20.0-x64.exe``  (self-contained Inno Setup installer)
+  2. ``NeuroShellTerminal-5.20.0-win-x64-portable.zip``
+  3. ``neuroshell-models-tier1-v5.20.0.zip``       (BGE-Small INT8 + index + recipes + vocab + manifest)
+  4. ``neuroshell-models-tier2-v5.20.0.zip``       (Qwen2.5-Coder-0.5B Q4_K_M + Fixer/Explainer LoRAs + manifest)
   5. ``neuroshell-llama-runtime-win-x64.zip``      (llama-server.exe + GGML CPU backends)
   6. ``models-manifest.json``
   7. ``SHA256SUMS.txt``

@@ -84,6 +84,10 @@ fn find_neuroshell_root() -> Option<PathBuf> {
             if anc.join("core").join("ipc_server.py").is_file() {
                 return Some(anc.to_path_buf());
             }
+            let sub = anc.join("neuroshell");
+            if sub.join("core").join("ipc_server.py").is_file() {
+                return Some(sub);
+            }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
@@ -350,10 +354,10 @@ fn rpc_call(method: &str, params: Value) -> Result<Value, String> {
         Ok(r) => r,
         Err(first_err) => {
             ensure_daemon_started_async();
-            // Retry briefly if cold daemon is coming up
+            // Retry cleanly while cold Python daemon completes startup imports
             let mut last = Err(first_err);
-            for _ in 0..8 {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+            for _ in 0..30 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
                 if let Ok(r) = send_pipe_message(&serialized) {
                     last = Ok(r);
                     break;
@@ -506,7 +510,13 @@ pub fn assess_command(command: &str, cwd: &str, shell: &str) -> Result<Value, St
     rpc_call("assess_command", json!({ "command": command, "cwd": cwd, "shell": shell }))
 }
 
-pub fn diagnose_error(command: &str, output: &str, exit_code: i32, cwd: &str) -> Result<DiagnoseResponseDto, String> {
+pub fn diagnose_error(
+    command: &str,
+    output: &str,
+    exit_code: i32,
+    cwd: &str,
+    shell: &str,
+) -> Result<DiagnoseResponseDto, String> {
     let val = rpc_call(
         "diagnose_error",
         json!({
@@ -514,16 +524,18 @@ pub fn diagnose_error(command: &str, output: &str, exit_code: i32, cwd: &str) ->
             "output": output,
             "exit_code": exit_code,
             "cwd": cwd,
+            "shell": shell,
         }),
     )?;
     let auto_fix = val.get("auto_fix").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let root_cause = val.get("root_cause").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let confidence = val.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.5);
     Ok(DiagnoseResponseDto {
-        success: !auto_fix.is_empty() || !root_cause.is_empty(),
+        success: !auto_fix.is_empty() || (!root_cause.is_empty() && confidence > 0.0),
         category: val.get("category").and_then(|v| v.as_str()).unwrap_or("error").into(),
         root_cause,
         auto_fix,
-        confidence: val.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.5),
+        confidence,
     })
 }
 

@@ -168,9 +168,11 @@ async fn ipc_diagnose_error(
     output: String,
     exit_code: i32,
     cwd: String,
+    shell: Option<String>,
 ) -> Result<DiagnoseResponseDto, String> {
+    let active_shell = shell.unwrap_or_else(|| "powershell".into());
     tauri::async_runtime::spawn_blocking(move || {
-        ipc_bridge::diagnose_error(&command, &output, exit_code, &cwd)
+        ipc_bridge::diagnose_error(&command, &output, exit_code, &cwd, &active_shell)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -209,6 +211,149 @@ fn execute_builtin(
     state
         .builtins
         .execute(&input, &cwd, &shell_id, session_id.as_deref(), &snapshot)
+}
+
+#[tauri::command]
+fn read_clipboard() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        };
+        use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+        const CF_UNICODETEXT: u32 = 13;
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
+            return Ok(String::new());
+        }
+
+        struct ClipboardGuard;
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    CloseClipboard();
+                }
+            }
+        }
+
+        let mut opened = false;
+        for _ in 0..10 {
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if !opened {
+            return Err("Clipboard is busy".into());
+        }
+        let _guard = ClipboardGuard;
+
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        if handle.is_null() {
+            return Ok(String::new());
+        }
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() {
+            return Err("Failed to lock clipboard handle".into());
+        }
+        let byte_size = unsafe { GlobalSize(handle) };
+        let u16_len = byte_size / 2;
+        let text = if u16_len > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, u16_len) };
+            let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(u16_len);
+            String::from_utf16_lossy(&slice[..nul_pos])
+        } else {
+            String::new()
+        };
+        unsafe {
+            GlobalUnlock(handle);
+        }
+        Ok(text)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Native clipboard unavailable on this platform".into())
+    }
+}
+
+#[tauri::command]
+fn write_clipboard(text: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+
+        const CF_UNICODETEXT: u32 = 13;
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| "Clipboard text too large".to_string())?;
+
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
+        if hmem.is_null() {
+            return Err("Clipboard allocation failed".into());
+        }
+        let dst = unsafe { GlobalLock(hmem) };
+        if dst.is_null() {
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err("Clipboard memory lock failed".into());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst as *mut u16, wide.len());
+            GlobalUnlock(hmem);
+        }
+
+        struct ClipboardGuard;
+        impl Drop for ClipboardGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    CloseClipboard();
+                }
+            }
+        }
+
+        let mut opened = false;
+        for _ in 0..10 {
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if !opened {
+            unsafe {
+                GlobalFree(hmem);
+            }
+            return Err("Clipboard is busy".into());
+        }
+        let _guard = ClipboardGuard;
+
+        unsafe {
+            EmptyClipboard();
+            let set_res = SetClipboardData(CF_UNICODETEXT, hmem);
+            if set_res.is_null() {
+                GlobalFree(hmem);
+                return Err("SetClipboardData failed".into());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("Native clipboard unavailable on this platform".into())
+    }
 }
 
 #[tauri::command]
@@ -270,6 +415,8 @@ pub fn run() {
             ipc_slash,
             execute_builtin,
             get_maximized_frame_inset,
+            read_clipboard,
+            write_clipboard,
             telemetry_set_detailed,
             open_external_url,
         ])

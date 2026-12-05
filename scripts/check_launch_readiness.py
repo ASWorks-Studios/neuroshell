@@ -52,7 +52,13 @@ def source_fingerprint(root: Path) -> str:
         digest.update(name.encode('utf-8') + b'\0')
         if path.is_file():
             with path.open('rb') as stream:
-                digest.update(hashlib.file_digest(stream, 'sha256').digest())
+                if hasattr(hashlib, 'file_digest'):
+                    digest.update(hashlib.file_digest(stream, 'sha256').digest())
+                else:
+                    file_hash = hashlib.sha256()
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                        file_hash.update(chunk)
+                    digest.update(file_hash.digest())
         elif not path.exists():
             digest.update(b'DELETED')
         else:

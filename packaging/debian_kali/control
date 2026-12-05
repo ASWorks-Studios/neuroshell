@@ -10,7 +10,7 @@ Vcs-Browser: https://github.com/ASWorks-Studios/neuroshell
 
 Package: neuroshell-cyber
 Architecture: any
-Version: 5.19.0
+Version: 5.20.0
 Depends: ${misc:Depends}, ${shlibs:Depends}, python3 (>= 3.10)
 Recommends: nmap, gobuster, nuclei, sqlmap, hashcat, john, nikto, wpscan, seclists
 Suggests: metasploit-framework, burpsuite, wireshark

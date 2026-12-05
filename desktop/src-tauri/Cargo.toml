@@ -1,6 +1,6 @@
 [package]
 name = "neuroshell-terminal"
-version = "5.19.0"
+version = "5.20.0"
 description = "NeuroShell Standalone Real-Time Terminal"
 authors = ["Abneesh Singh"]
 edition = "2021"
@@ -28,6 +28,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

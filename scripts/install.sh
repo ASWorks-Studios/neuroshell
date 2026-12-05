@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-VERSION="5.19.0"
+VERSION="5.20.0"
 REPO="ASWorks-Studios/neuroshell"
 GITHUB_RELEASE="https://github.com/${REPO}/releases/download/v${VERSION}"
 INSTALL_DIR="/usr/local/bin"

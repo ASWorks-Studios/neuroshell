@@ -63,10 +63,12 @@ export function isBuiltinCommand(rawInput: string): boolean {
     return /^\/(?:[a-zA-Z][a-zA-Z0-9_-]*|\?)(?:\s+.*)?$/.test(s);
   }
 
-  // Never hijack shell pipelines/redirections/subshells/vars
-  if (/[=|><;&`\\]/.test(s) && !/^download\s+https?:\/\//i.test(s) && !/^dl\s+https?:\/\//i.test(s)) {
-    // Allow backslashes on local Windows file paths passed to `run`/`read`/`delete`/`inspect`
-    if (!/^(?:run|read|delete|inspect)\s+[^|><;&`]+$/i.test(s)) {
+  // Never hijack shell pipelines/redirections/subshells/vars unless matched explicitly
+  if (/[=|><;&`\\]/.test(s)) {
+    const isUrlDl = /^(?:download|dl)\s+https?:\/\/\S+(?:\s+\S+)?$/i.test(s) && !/[|><;`]/.test(s);
+    const isWinNav = /^(?:z|goto|go\s+to|jump\s+to|mark|bookmark|bm|f|find\s+dir|mk)\s+[^|><;&`]+$/i.test(s);
+    const isWinFileBuiltIn = /^(?:run|read|delete|inspect)\s+[^|><;&`]+$/i.test(s);
+    if (!isUrlDl && !isWinNav && !isWinFileBuiltIn) {
       return false;
     }
   }
@@ -93,7 +95,13 @@ export function isBuiltinCommand(rawInput: string): boolean {
     lower === "bm" ||
     lower === "mark" ||
     lower === "bookmark" ||
-    lower === "readme"
+    lower === "readme" ||
+    lower === "download" ||
+    lower === "dl" ||
+    lower === "read" ||
+    lower === "delete" ||
+    lower === "uninstall" ||
+    lower === "inspect"
   ) {
     return true;
   }
@@ -112,13 +120,28 @@ export function isBuiltinCommand(rawInput: string): boolean {
 
   // 5. Native Polyglot Runner, Downloader, README/Markdown, Deleter, Uninstaller, Pager
   if (/^(?:run|download|dl|read|readme|delete|uninstall|inspect)\s+\S+/i.test(s)) {
-    // Let plain NL phrases like `download file from https://...` or `delete the folder foo` fall through or match NL cleanly
-    if (/^(?:download|dl)\s+(?:the\s+)?(?:file|pdf|doc|document|paper|repo|repository)\s+(?:from|called|named)\b/i.test(s)) return false;
-    if (/^(?:delete|remove)\s+(?:the\s+)?(?:folder|directory|file)\s+/i.test(s)) return false;
-    if (/^(?:read)\s+(?:the\s+)?contents?\s+/i.test(s)) return false;
-    if (/^(?:uninstall)\s+(?:package|the)\s+/i.test(s)) return false;
-    if (/^(?:run)\s+(?:the\s+|all\s+)?(?:tests?(?!\.[A-Za-z0-9]+)|pytest|server|dev|npm)\b/i.test(s)) return false;
-    if (/[|><;&`]/.test(s)) return false;
+    const isUrlDl = /^(?:download|dl)\s+https?:\/\/\S+(?:\s+\S+)?$/i.test(s) && !/[|><;`]/.test(s);
+    if (!isUrlDl && /[|><;&`]/.test(s)) return false;
+
+    // Never hijack bash/zsh `read -p ...` builtin or PowerShell `-flags`
+    if (/^read\s+-/i.test(s)) return false;
+    // Plain NL phrases belong to the translator/SLM, not built-in argparse wrappers
+    if (/^(?:download|dl)\s+(?:the\s+)?(?:file|pdf|doc|document|paper|repo|repository|all\s+packages|requirements)\b/i.test(s)) return false;
+    if (/^(?:download|dl)\s+\S+\s+from\s+/i.test(s)) return false;
+    if (/^(?:delete|remove)\s+(?:the\s+|all\s+)?(?:folder|directory|file|logs?)\b/i.test(s)) return false;
+    if (/^read\s+(?:the\s+)?(?:contents?\b|last\b|first\b|readme\b|lines?\b)/i.test(s)) return false;
+    if (/^uninstall\s+(?:the\s+)?(?:package|app|program|software)\b/i.test(s)) return false;
+    if (/^run\s+(?:the\s+|all\s+)?(?:tests?(?!\.[A-Za-z0-9]+)|pytest|npm|cargo|docker|python|python3|py|node)\b/i.test(s)) return false;
+    // For `run <phrase>`, route to built-in only when first token is a quoted path or filename with extension (or 1-token path)
+    if (/^run\s+/i.test(s)) {
+      const argRest = s.replace(/^run\s+/i, "").trim();
+      const firstTok = argRest.split(/\s+/)[0] || "";
+      const looksLikeSource =
+        /^["'].+\.[A-Za-z0-9]+["']/.test(argRest) ||
+        /\.[A-Za-z0-9]{1,8}$/.test(firstTok) ||
+        /^(?:server|dev)\.[A-Za-z0-9]+/i.test(firstTok);
+      if (!looksLikeSource) return false;
+    }
     return true;
   }
 
@@ -140,9 +163,9 @@ const KNOWN_CLI_PREFIXES = new Set([
   "tasklist", "taskkill", "ps", "kill", "pkill", "htop", "top", "df", "du", "free",
   "winget", "choco", "scoop", "apt", "apt-get", "dnf", "yum", "pacman", "brew",
   "systemctl", "service", "journalctl", "wsl", "pwsh", "powershell", "cmd", "bash",
-  "zsh", "sh", "vim", "vi", "nvim", "nano", "code", "notepad", "explorer", "start",
+  "zsh", "sh", "vim", "vi", "nvim", "nano", "code", "notepad", "explorer",
   "chcp", "prompt", "help", "man", "attrib", "icacls", "reg", "sc", "netsh", "net",
-  "test", "expr", "printf", "read", "chmod", "chown", "ln", "tar", "zip", "unzip",
+  "test", "expr", "printf", "chmod", "chown", "ln", "tar",
 ]);
 
 const PS_CMDLET_PREFIX_RE =
@@ -151,7 +174,7 @@ const PS_CMDLET_PREFIX_RE =
 const SINGLE_WORD_NL_RE = /^(?:push|pull|stash|sync)$/i;
 
 const NATURAL_QUESTION_OR_INTENT_RE =
-  /^(?:show|list|find|search|check|get|create|make|delete|remove|open|compress|extract|zip|unzip|install|uninstall|kill|stop|restart|count|measure|what(?:'s| is)|how\s+(?:do|to|many|much)|which|where\s+(?:is|are)|display|print|monitor|watch|tell\s+me|give\s+me|navigate|switch|clone|push|pull|commit|stage|stash|undo|revert|sync|merge|compile|build\s+and\s+run|download|visit|run)\s+/i;
+  /^(?:show|list|find|search|check|get|create|make|delete|remove|open|compress|extract|zip|unzip|install|uninstall|kill|stop|restart|count|measure|what(?:'s| is)|how\s+(?:do|to|many|much)|which|where\s+(?:is|are)|display|print|monitor|watch|tell\s+me|give\s+me|navigate|switch|clone|push|pull|commit|stage|stash|undo|revert|sync|merge|compile|build\s+and\s+run|download|visit|run|read|start)\s+/i;
 
 const GO_CLI_SUBCOMMANDS = new Set([
   "bug", "build", "clean", "doc", "env", "fix", "fmt", "generate", "get",
@@ -159,7 +182,7 @@ const GO_CLI_SUBCOMMANDS = new Set([
 ]);
 
 const URL_OR_REPO_NL_PREFIX_RE =
-  /^(?:clone|download|fetch|open|show|view|read|go\s+to|visit)\s+/i;
+  /^(?:clone|download|fetch|open|show|view|read|go\s+to|visit|count|delete|remove|compress|zip|unzip|extract|compile|find|search|list)\s+/i;
 
 /**
  * Returns true ONLY when the user clearly typed a plain-English request, never for
@@ -170,16 +193,17 @@ export function isPlainEnglishRequest(rawInput: string): boolean {
   if (!input) return false;
 
   // Shell control syntax, POSIX absolute/dot paths, flags, variables, assignments -> always raw shell
+  const isClearQuestion = /^(?:what(?:'s| is)|how\s+(?:do|to)|explain|why\s+does)\s+.*\?$/i.test(input);
   if (
     /^[$({\[./\\~"'@!#]/.test(input) ||
-    /[=|><;&`\\]/.test(input) ||
-    /\s--?[a-zA-Z0-9]/.test(input)
+    /[=|><;&`]/.test(input) ||
+    (!isClearQuestion && /\s--?[a-zA-Z0-9]/.test(input))
   ) {
     return false;
   }
 
-  // Allow '/' inside HTTP(S) URLs and `owner/repo` ONLY when led by explicit NL verbs
-  if (input.includes("/") && !URL_OR_REPO_NL_PREFIX_RE.test(input)) {
+  // Allow '/' or '\' ONLY when led by explicit NL verbs or clear questions
+  if ((input.includes("/") || input.includes("\\")) && !URL_OR_REPO_NL_PREFIX_RE.test(input) && !isClearQuestion) {
     return false;
   }
 

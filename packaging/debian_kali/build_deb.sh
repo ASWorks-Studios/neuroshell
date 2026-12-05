@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-VERSION="5.19.0"
+VERSION="5.20.0"
 PKG_NAME="neuroshell-cyber"
 ARCH="$(dpkg --print-architecture 2>/dev/null || echo 'amd64')"
 STAGING_DIR="build/debian/${PKG_NAME}_${VERSION}_${ARCH}"

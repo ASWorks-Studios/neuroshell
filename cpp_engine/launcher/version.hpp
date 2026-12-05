@@ -10,9 +10,9 @@
 #include <sstream>
 #include <cctype>
 
-#define NEUROSHELL_VERSION "5.19.0"
+#define NEUROSHELL_VERSION "5.20.0"
 #define NEUROSHELL_VERSION_MAJOR 5
-#define NEUROSHELL_VERSION_MINOR 19
+#define NEUROSHELL_VERSION_MINOR 20
 #define NEUROSHELL_VERSION_PATCH 0
 
 namespace neuroshell::version {

@@ -34,7 +34,7 @@ class TestRepoIsConsistent:
         assert r.returncode == 0, r.stderr
         m = re.search(r"agree on (\d+\.\d+\.\d+)", r.stdout)
         assert m, r.stdout
-        assert m.group(1) == "5.19.0"
+        assert m.group(1) == "5.20.0"
 
     def test_gate_sees_every_declared_source(self):
         r = run_gate(REPO)
@@ -66,16 +66,16 @@ class TestDriftDetection:
 
     def test_version_drift_fails(self, repo_copy):
         p = repo_copy / "__version__.py"
-        p.write_text(p.read_text().replace("5.19.0", "5.20.0"))
+        p.write_text(p.read_text().replace("5.20.0", "5.21.0"))
         r = run_gate(repo_copy)
         assert r.returncode == 1
-        assert "__version__.py: version 5.20.0" in r.stderr
+        assert "__version__.py: version 5.21.0" in r.stderr
 
     def test_header_macro_drift_fails(self, repo_copy):
         p = repo_copy / "cpp_engine/launcher/version.hpp"
         p.write_text(p.read_text().replace(
-            "#define NEUROSHELL_VERSION_MINOR 19",
-            "#define NEUROSHELL_VERSION_MINOR 20"))
+            "#define NEUROSHELL_VERSION_MINOR 20",
+            "#define NEUROSHELL_VERSION_MINOR 21"))
         r = run_gate(repo_copy)
         assert r.returncode == 1
         assert "macros" in r.stderr
@@ -139,7 +139,7 @@ class TestRender:
         out = root / "dist" / "packaging"
         r = subprocess.run(
             [sys.executable, str(SCRIPT), "render", "--root", str(root),
-             "--sha256-file", str(sums), "--tag", "v5.19.0",
+             "--sha256-file", str(sums), "--tag", "v5.20.0",
              "--out-dir", str(out)],
             capture_output=True, text=True, cwd=str(root))
         assert r.returncode == 0, r.stderr
@@ -155,7 +155,7 @@ class TestRender:
         sums.write_text("ab" * 32 + "  something-else.bin\n")
         r = subprocess.run(
             [sys.executable, str(SCRIPT), "render", "--root", str(root),
-             "--sha256-file", str(sums), "--tag", "v5.19.0",
+             "--sha256-file", str(sums), "--tag", "v5.20.0",
              "--out-dir", str(root / "dist" / "packaging")],
             capture_output=True, text=True, cwd=str(root))
         assert r.returncode == 1
@@ -176,7 +176,7 @@ class TestRender:
         sums.write_text("nothex  file.bin\n")
         r = subprocess.run(
             [sys.executable, str(SCRIPT), "render", "--root", str(root),
-             "--sha256-file", str(sums), "--tag", "v5.19.0",
+             "--sha256-file", str(sums), "--tag", "v5.20.0",
              "--out-dir", str(root / "out")],
             capture_output=True, text=True, cwd=str(root))
         assert r.returncode == 2
@@ -222,7 +222,7 @@ def candidate_render(env):
     return subprocess.run(
         [sys.executable, str(SCRIPT), "render", "--root", str(root),
          "--sha256-file", str(sums), "--artifacts-dir", str(artifacts),
-         "--tag", "v5.19.0", "--out-dir", str(out)], capture_output=True, text=True)
+         "--tag", "v5.20.0", "--out-dir", str(out)], capture_output=True, text=True)
 
 
 def candidate_verify(env):
@@ -230,7 +230,7 @@ def candidate_verify(env):
     return subprocess.run(
         [sys.executable, str(SCRIPT), "verify", "--manifest-dir", str(out),
          "--sha256-file", str(sums), "--artifacts-dir", str(artifacts),
-         "--tag", "v5.19.0"], capture_output=True, text=True)
+         "--tag", "v5.20.0"], capture_output=True, text=True)
 
 
 def test_strict_source_gate_rejects_placeholders():
@@ -270,9 +270,9 @@ def test_failed_render_never_publishes_partial_output(candidate_env, failure):
         path = root / "packaging/scoop/neuroshell.json"
         text = path.read_text()
         if failure == "wrong_tag":
-            text = text.replace("download/v5.19.0/", "download/v5.18.0/")
+            text = text.replace("download/v5.20.0/", "download/v5.19.0/")
         elif failure == "wrong_version":
-            text = text.replace('"version": "5.19.0"', '"version": "5.18.0"')
+            text = text.replace('"version": "5.20.0"', '"version": "5.19.0"')
         elif failure == "missing_pin":
             text = text.replace('"hash": "REPLACE_AT_RELEASE"', '"removed": "value"')
         else:
@@ -342,7 +342,7 @@ def test_candidate_semantic_validation_without_runtime_services(mutation):
     sums = dict.fromkeys(gate.SUPPORTED_ASSETS, "ab" * 32)
     for rel in gate.CANDIDATE_FILES:
         text = (REPO / rel).read_text().replace(gate.SENTINEL, "ab" * 32)
-        assert gate._validate_candidate(text, rel, "v5.19.0", sums) == []
+        assert gate._validate_candidate(text, rel, "v5.20.0", sums) == []
     rel = "packaging/scoop/neuroshell.json"
     data = json.loads((REPO / rel).read_text())
     data["architecture"]["64bit"]["hash"] = "ab" * 32
@@ -353,10 +353,10 @@ def test_candidate_semantic_validation_without_runtime_services(mutation):
     elif mutation == "wrong_pin":
         data["architecture"]["64bit"]["hash"] = "cd" * 32
     elif mutation == "wrong_tag":
-        data["architecture"]["64bit"]["url"] = data["architecture"]["64bit"]["url"].replace("v5.19.0", "v0.0.1")
+        data["architecture"]["64bit"]["url"] = data["architecture"]["64bit"]["url"].replace("v5.20.0", "v0.0.1")
     elif mutation == "unsupported_asset":
         data["architecture"]["64bit"]["url"] = data["architecture"]["64bit"]["url"].replace("windows-x86_64", "macos-arm64")
-    errors = gate._validate_candidate(json.dumps(data), rel, "v5.19.0", sums)
+    errors = gate._validate_candidate(json.dumps(data), rel, "v5.20.0", sums)
     assert bool(errors) is (mutation is not None)
 
 

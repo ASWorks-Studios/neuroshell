@@ -85,11 +85,12 @@ ws        ::= [ \t\n]*
 """.strip()
 
 _POSIX_ONLY_IN_WINDOWS = re.compile(
-    r"(?:^|\|\s*)(?:ps\s+aux|df\s+-|free\s+-|grep\s+|egrep\s+|fgrep\s+|ls\s+-|"
+    r"(?:^|[|;&]\s*)(?:ps\s+aux|df\s+-|free\s+-|grep\s+|egrep\s+|fgrep\s+|ls\s+-|"
     r"apt(?:-get)?\s+|systemctl\b|journalctl\b|ip\s+(?:-\d+\s+)?(?:a|addr|route|link)\b|"
     r"ifconfig\b|chmod\s+|chown\s+|chgrp\s+|sudo\s+|wc\s+-|du\s+-|head\s+-|tail\s+-|"
     r"awk\s+|sed\s+|lsof\b|ss\s+-|uname\b|kill\s+-9|pkill\b|lsblk\b|lscpu\b|lspci\b|"
     r"lsusb\b|lshw\b|cat\s+|rm\s+-[rRf]+|touch\s+|find\s+\S*\s+-(?:name|iname|type|size|mmin|mtime)|"
+    r"which\s+|sort\s+-u|zip\s+|unzip\s+|xargs\b|mkdir\s+-p|pwd\b|diff\s+|"
     r"xclip\b|pbcopy\b|pbpaste\b|brew\s+|launchctl\b|diskutil\b|sysctl\b)",
     re.I,
 )
@@ -279,8 +280,11 @@ def validate_generated_command(command: str, shell: str) -> tuple[bool, str]:
     if low_shell in {"powershell", "pwsh"}:
         if low_cmd.startswith(("powershell -", "powershell.exe -")) and ("$_" in cmd or "$(" in cmd):
             return False, "Nested powershell -Command around $_ would corrupt expression"
-        if " && " in cmd and not low_cmd.startswith(("cmd ", "cmd.exe ")):
+        unquoted = re.sub(r"'[^']*'|\"[^\"]*\"", "", cmd)
+        if "&&" in unquoted and not low_cmd.startswith(("cmd ", "cmd.exe ")):
             return False, "POSIX '&&' chain operator is unsupported in PowerShell 5.1"
+        if re.search(r"\bdir\s+/(?:s|b|a)\b", unquoted, re.I):
+            return False, "CMD 'dir /s /b' syntax is unsupported in PowerShell"
         if _POSIX_ONLY_IN_WINDOWS.search(cmd):
             return False, "POSIX-only utility generated for PowerShell target"
     elif low_shell == "cmd":
@@ -311,11 +315,20 @@ _FIDELITY_COUNT_RE = re.compile(
 _FIDELITY_HOURS_RE = re.compile(r"\b(\d+)\s+hours?\b", re.I)
 _FIDELITY_PORT_RE = re.compile(r"\bport\s+(\d{1,5})\b", re.I)
 _FIDELITY_SIZE_RE = re.compile(r"\b(\d+)\s*(?:kb|mb|gb|tb|kilobytes?|megabytes?|gigabytes?)\b", re.I)
-_FIDELITY_DOT_EXT_RE = re.compile(r"(?:^|\s|\*)\.([a-z0-9]{2,5})\b", re.I)
+_FIDELITY_DOT_EXT_RE = re.compile(r"(?:^|\s|\*)\.([a-z0-9]{1,6})\b", re.I)
 _FIDELITY_PAIRED_EXT_RE = re.compile(
-    r"\b(pdf|png|jpg|jpeg|webp|mp3|mp4|csv|json|xml|yaml|zip)s?\s+(?:files?|images?|videos?|archives?|audio)\b",
+    r"\b(pdf|png|jpg|jpeg|webp|mp3|mp4|csv|json|xml|yaml|yml|zip|txt|log|md|python|rust|go|golang|typescript|javascript|java|cpp)\s+(?:files?|images?|videos?|archives?|audio)\b",
     re.I,
 )
+_PAIRED_EXT_ALIAS = {
+    "python": ("py", "python"),
+    "rust": ("rs", "rust"),
+    "golang": ("go", "golang"),
+    "typescript": ("ts", "tsx", "typescript"),
+    "javascript": ("js", "mjs", "javascript"),
+    "cpp": ("cpp", "cc", "cxx"),
+}
+_FIDELITY_QUOTED_FILE_RE = re.compile(r"['\"]([^'\"]+\.[a-zA-Z0-9]{1,6})['\"]")
 _FIDELITY_FILENAME_RE = re.compile(r"(?<![/\w])([a-zA-Z0-9_\-]+\.[a-zA-Z0-9]{1,6})(?![/\w])")
 
 
@@ -354,13 +367,21 @@ def verify_argument_fidelity(query: str, command: str) -> tuple[bool, str]:
 
     for m in _FIDELITY_DOT_EXT_RE.finditer(q):
         ext = m.group(1).lower()
-        if ext not in low_cmd:
+        if not re.search(rf"(?<![a-z0-9])\*?\.{re.escape(ext)}\b", low_cmd):
             missing.append(f".{ext}")
 
     for m in _FIDELITY_PAIRED_EXT_RE.finditer(q):
         ext = m.group(1).lower()
-        if ext not in low_cmd:
+        candidates = _PAIRED_EXT_ALIAS.get(ext, (ext,))
+        if not any(re.search(rf"(?:(?<![a-z0-9])\*?\.|\b){re.escape(cand)}\b", low_cmd) for cand in candidates):
             missing.append(ext)
+
+    quoted_hits = set()
+    for m in _FIDELITY_QUOTED_FILE_RE.finditer(q):
+        qname = m.group(1).strip()
+        quoted_hits.add(qname.lower())
+        if qname.lower() not in low_cmd:
+            missing.append(qname)
 
     for m in _FIDELITY_FILENAME_RE.finditer(q):
         fname = m.group(1)

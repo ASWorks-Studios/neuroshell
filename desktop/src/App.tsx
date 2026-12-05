@@ -33,15 +33,32 @@ function uid(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function quoteDroppedPath(rawPath: string, dialect: string): string {
+function quoteDroppedPath(rawPath: string, dialect: string, shellId?: string): string {
   const d = (dialect || "powershell").toLowerCase();
+  const s = (shellId || "").toLowerCase();
+  let pathVal = rawPath;
+  if (s === "wsl" || s.startsWith("wsl:")) {
+    const m = /^([a-zA-Z]):[\\/](.*)$/.exec(rawPath);
+    if (m) {
+      pathVal = `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, "/")}`;
+    } else {
+      pathVal = rawPath.replace(/\\/g, "/");
+    }
+  } else if (s === "gitbash") {
+    const m = /^([a-zA-Z]):[\\/](.*)$/.exec(rawPath);
+    if (m) {
+      pathVal = `/${m[1].toLowerCase()}/${m[2].replace(/\\/g, "/")}`;
+    } else {
+      pathVal = rawPath.replace(/\\/g, "/");
+    }
+  }
   if (d === "cmd") {
-    return rawPath.includes(" ") ? `"${rawPath.replace(/"/g, "")}"` : rawPath;
+    return /[\s&^()%!|<>]/.test(pathVal) ? `"${pathVal.replace(/"/g, "")}"` : pathVal;
   }
   if (d === "bash" || d === "zsh" || d === "sh" || d === "fish") {
-    return /^[A-Za-z0-9_./:-]+$/.test(rawPath) ? rawPath : `'${rawPath.replace(/'/g, "'\\''")}'`;
+    return /^[A-Za-z0-9_./:-]+$/.test(pathVal) ? pathVal : `'${pathVal.replace(/'/g, "'\\''")}'`;
   }
-  return /^[A-Za-z0-9_./:\\-]+$/.test(rawPath) ? rawPath : `'${rawPath.replace(/'/g, "''")}'`;
+  return /^[A-Za-z0-9_./:\\-]+$/.test(pathVal) ? pathVal : `'${pathVal.replace(/'/g, "''")}'`;
 }
 
 interface SavedTabEntry {
@@ -253,7 +270,7 @@ export const App: React.FC = () => {
       if (ev.payload.type === "drop" && ev.payload.paths.length > 0) {
         const p = activePaneRef.current;
         if (p?.sessionId) {
-          const formatted = ev.payload.paths.map((fp) => quoteDroppedPath(fp, p.dialect)).join(" ") + " ";
+          const formatted = ev.payload.paths.map((fp) => quoteDroppedPath(fp, p.dialect, p.shellId)).join(" ") + " ";
           void invoke("write_pty", { sessionId: p.sessionId, data: formatted });
           bumpFocus();
         }
@@ -330,26 +347,24 @@ export const App: React.FC = () => {
         void getCurrentWindow().close();
         return;
       }
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.id === tabId);
-        const closing = prev[idx];
-        const remaining = prev.filter((t) => t.id !== tabId);
-        if (closing) {
-          const ids = collectPaneIds(closing.root);
-          setPanes((pMap) => {
-            const copy = { ...pMap };
-            for (const id of ids) delete copy[id];
-            return copy;
-          });
-        }
-        if (activeTabId === tabId && remaining.length > 0) {
-          const nextTab = remaining[Math.min(idx, remaining.length - 1)];
-          setActiveTabId(nextTab.id);
-        }
-        return remaining;
-      });
+      const idx = tabs.findIndex((t) => t.id === tabId);
+      const closing = idx >= 0 ? tabs[idx] : undefined;
+      const remaining = tabs.filter((t) => t.id !== tabId);
+      setTabs(remaining);
+      if (closing) {
+        const ids = collectPaneIds(closing.root);
+        setPanes((pMap) => {
+          const copy = { ...pMap };
+          for (const id of ids) delete copy[id];
+          return copy;
+        });
+      }
+      if (activeTabId === tabId && remaining.length > 0) {
+        const nextTab = remaining[Math.min(Math.max(0, idx), remaining.length - 1)];
+        setActiveTabId(nextTab.id);
+      }
     },
-    [tabs.length, activeTabId]
+    [tabs, activeTabId]
   );
 
   const handleDuplicateTab = useCallback(
@@ -491,33 +506,43 @@ export const App: React.FC = () => {
     setPanes((prev) => (prev[paneId] ? { ...prev, [paneId]: { ...prev[paneId], ...patch } } : prev));
   }, []);
 
-  const handleFocusPane = useCallback((paneId: string) => {
-    setTabs((prev) =>
-      prev.map((t) => {
-        if (collectPaneIds(t.root).includes(paneId)) {
-          setActiveTabId(t.id);
-          return { ...t, activePaneId: paneId };
-        }
-        return t;
-      })
-    );
-  }, []);
+  const handleFocusPane = useCallback(
+    (paneId: string) => {
+      const owner = tabs.find((t) => collectPaneIds(t.root).includes(paneId));
+      if (!owner) return;
+      if (owner.id !== activeTabId) {
+        setActiveTabId(owner.id);
+      }
+      if (owner.activePaneId !== paneId) {
+        setTabs((prev) =>
+          prev.map((t) => (t.id === owner.id ? { ...t, activePaneId: paneId } : t))
+        );
+      }
+    },
+    [tabs, activeTabId]
+  );
 
   const openMonitorTab = useCallback((tab: MonitorTabId) => {
     setMonitorTab(tab);
     setDrawerOpen(true);
   }, []);
 
-  // Return keyboard focus smoothly to the active terminal pane whenever modal/drawer chrome closes
+  // Return keyboard focus smoothly to the active terminal pane whenever modal chrome closes
   useEffect(() => {
-    if (!paletteOpen && !drawerOpen && !inspector) {
+    if (!paletteOpen && !inspector) {
       bumpFocus();
     }
-  }, [paletteOpen, drawerOpen, inspector, bumpFocus]);
+  }, [paletteOpen, inspector, bumpFocus]);
 
   // Global keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const inUiInput = Boolean(
+        targetEl &&
+          (targetEl.tagName === "INPUT" || targetEl.tagName === "TEXTAREA" || targetEl.isContentEditable) &&
+          !targetEl.classList.contains("xterm-helper-textarea")
+      );
       const lower = e.key.toLowerCase();
       const inAlt = document.body.dataset.altScreen === "1";
       if (
@@ -527,7 +552,12 @@ export const App: React.FC = () => {
       ) {
         e.preventDefault();
         setPaletteOpen((v) => !v);
-      } else if (
+        return;
+      }
+      if (inUiInput || paletteOpen || inspector) {
+        return;
+      }
+      if (
         (e.ctrlKey && e.shiftKey && !e.altKey && lower === "t") ||
         (e.ctrlKey && !e.shiftKey && !e.altKey && lower === "t" && !inAlt)
       ) {
@@ -601,6 +631,8 @@ export const App: React.FC = () => {
     tabs,
     activeTab,
     activeTabId,
+    paletteOpen,
+    inspector,
     handleNewTab,
     handleSplit,
     handleClosePane,

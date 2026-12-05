@@ -1,3 +1,11 @@
+neuroshell (5.20.0-1) stable; urgency=medium
+
+  * Native Win32 clipboard commands removing WebView2 clipboard prompts and double paste.
+  * Capture-phase Escape handling across terminal overlays, multi-line paste guard, and AI bars.
+  * MSYS/WSL path resolution, POSIX archive detection, and slot-rendering/accuracy fixes.
+
+ -- Abneesh Singh <abneesh@neuroshell.dev>  Sat, 05 Dec 2026 12:00:00 +0530
+
 neuroshell (5.19.0-1) stable; urgency=medium
 
   * NeuroShell Terminal desktop application (Tauri v2 + xterm.js WebGL + ConPTY).

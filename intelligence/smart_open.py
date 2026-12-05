@@ -344,8 +344,9 @@ class SmartOpenEngine:
     _CMD_UNSAFE_CHARS_RE = re.compile(r'[\x00-\x1f"%!&|<>^`$;\r\n]')
     _URL_UNSAFE_CHARS_RE = re.compile(r'[\x00-\x1f\s"\'`$;&|<>%!]')
 
-    def __init__(self):
+    def __init__(self, shell: str | None = None):
         self.working_directory: str | None = None
+        self.shell: str | None = shell
         self._is_windows = platform.system() == "Windows"
         self._home = Path.home()
         self._app_registry = WINDOWS_APP_REGISTRY if self._is_windows else LINUX_APP_REGISTRY
@@ -353,6 +354,10 @@ class SmartOpenEngine:
         self._last_explorer_path: str = ""
         self._last_explorer_time: float = 0.0
         self._EXPLORER_DEBOUNCE_S: float = 2.0  # seconds
+
+    def _effective_dialect(self, shell: str | None = None) -> str:
+        from core.shell_syntax import shell_name
+        return shell_name(shell or self.shell, "Windows" if self._is_windows else "Linux")
 
     def _base_cwd(self) -> str:
         return self.working_directory or os.getcwd()
@@ -415,13 +420,14 @@ class SmartOpenEngine:
             confidence=confidence,
         )
 
-    def try_resolve(self, user_input: str) -> OpenResult | None:
+    def try_resolve(self, user_input: str, shell: str | None = None) -> OpenResult | None:
         """
         Try to resolve a natural language input into an open/launch command.
         Returns None if this doesn't look like an open intent.
         """
         user_input = user_input.strip()
         lower = user_input.lower()
+        dialect = self._effective_dialect(shell)
 
         # Check GitHub clone intent first (no "open" prefix needed)
         clone_result = self._try_github_clone(lower, user_input)
@@ -429,12 +435,12 @@ class SmartOpenEngine:
             return clone_result
 
         # Check zip/compress first (doesn't need the "open" prefix)
-        zip_result = self._try_zip_command(lower, user_input)
+        zip_result = self._try_zip_command(lower, user_input, dialect)
         if zip_result:
             return zip_result
 
         # Check power commands (some don't need "open" prefix)
-        power = self._try_power_command(lower)
+        power = self._try_power_command(lower, dialect)
         if power:
             return power
 
@@ -445,6 +451,17 @@ class SmartOpenEngine:
 
         target = match.group(1).strip()
         target_lower = target.lower()
+
+        # Check GitHub repository reference (`open torvalds/linux`, `open github repo torvalds/linux`)
+        gh_target = re.sub(r"^(?:github\s+repo(?:sitory)?|repo(?:sitory)?)\s+", "", target, flags=re.IGNORECASE).strip()
+        if self._OWNER_REPO.match(gh_target) and not os.path.exists(self._resolve_local_path(target)):
+            repo_url = f"https://github.com/{gh_target}"
+            return OpenResult(
+                command=self._url_open_cmd(repo_url, dialect),
+                explanation=f"Open GitHub repository {repo_url}",
+                target_type="url",
+                confidence=0.95,
+            )
 
         # 1. "open X as admin" (strict identifier allowlist — never interpolate raw shell syntax)
         admin = self._RUN_AS_ADMIN.match(target)
@@ -569,14 +586,26 @@ class SmartOpenEngine:
     # Power Commands
     # ═══════════════════════════════════════════════════════
 
-    def _try_power_command(self, lower: str) -> OpenResult | None:
+    def _adapt_ps_command(self, cmd: str, dialect: str) -> str:
+        """Wrap Windows PowerShell cmdlets when running inside CMD or Git Bash."""
+        ps_prefixes = ("Clear-", "Get-", "Set-", "Start-", "Stop-", "Compress-", "Expand-", "netsh ")
+        if dialect == "cmd" and cmd.startswith(ps_prefixes):
+            if self._PS_UNSAFE_CHARS_RE.search(cmd) and '"' in cmd:
+                return self._ps_encoded_command(cmd)
+            escaped = cmd.replace('"', '\\"')
+            return f'powershell -NoProfile -Command "{escaped}"'
+        if dialect in {"bash", "sh", "zsh"} and self._is_windows and cmd.startswith(ps_prefixes):
+            return self._ps_encoded_command(cmd)
+        return cmd
+
+    def _try_power_command(self, lower: str, dialect: str = "powershell") -> OpenResult | None:
         """Check against power commands (these can work without 'open' prefix)."""
         if not self._is_windows:
             return None
         if lower in POWER_COMMANDS:
             cmd, desc = POWER_COMMANDS[lower]
             return OpenResult(
-                command=cmd,
+                command=self._adapt_ps_command(cmd, dialect),
                 explanation=desc,
                 target_type="power",
                 confidence=0.95,
@@ -587,7 +616,7 @@ class SmartOpenEngine:
             if stripped != lower and stripped in POWER_COMMANDS:
                 cmd, desc = POWER_COMMANDS[stripped]
                 return OpenResult(
-                    command=cmd,
+                    command=self._adapt_ps_command(cmd, dialect),
                     explanation=desc,
                     target_type="power",
                     confidence=0.93,
@@ -841,12 +870,14 @@ class SmartOpenEngine:
 
         return None
 
-    def _url_open_cmd(self, url: str) -> str:
+    def _url_open_cmd(self, url: str, dialect: str = "powershell") -> str:
         """Generate platform-specific URL open command with strict escaping."""
         validated = self._validate_http_url(url)
         if not validated:
             raise ValueError(f"Unsafe or malformed URL: {url!r}")
         if self._is_windows:
+            if dialect in {"bash", "sh", "zsh"}:
+                return f"explorer.exe {shlex.quote(validated)}"
             return self._ps_start_process(validated)
         elif platform.system() == "Darwin":
             return f"open {shlex.quote(validated)}"
@@ -1148,16 +1179,25 @@ class SmartOpenEngine:
     # Zip / Compress Commands
     # ═══════════════════════════════════════════════════════
 
-    def _try_zip_command(self, lower: str, original: str) -> OpenResult | None:
+    @classmethod
+    def _has_posix_archive_tool(cls, tool: str, is_windows: bool) -> bool:
+        if not is_windows or shutil.which(tool):
+            return True
+        for base in (r"C:\Program Files\Git\usr\bin", r"C:\Program Files (x86)\Git\usr\bin"):
+            if os.path.exists(os.path.join(base, f"{tool}.exe")):
+                return True
+        return False
+
+    def _try_zip_command(self, lower: str, original: str, dialect: str = "powershell") -> OpenResult | None:
         """Handle zip/compress and unzip/extract commands."""
-        if not self._is_windows:
-            return None
+        from core.shell_syntax import quote_argument
+        is_ps_shell = dialect in {"powershell", "pwsh"}
+        is_posix_shell = dialect in {"bash", "sh", "zsh", "fish"}
 
         zip_match = self._ZIP_PATTERN.match(original)
         if zip_match:
-            source = zip_match.group(1).strip()
-            dest = zip_match.group(2)
-            # Clean up trailing 'folder' or 'directory'
+            source = zip_match.group(1).strip().strip("\"'")
+            dest = (zip_match.group(2) or "").strip().strip("\"'")
             source = re.sub(r'\s+(?:folder|directory|dir)$', '', source, flags=re.IGNORECASE)
 
             actual_source = source
@@ -1169,34 +1209,38 @@ class SmartOpenEngine:
                 if fuzzy:
                     actual_source = fuzzy
 
-            if not dest:
-                base_name = os.path.basename(actual_source.rstrip("\\/")) if actual_source != source else source
+            base_name = os.path.basename(actual_source.rstrip("\\/")) if actual_source != source else source
+            if not dest or dest.lower() in {"zip", "archive", "a zip", "an archive"}:
                 dest = f"{base_name}.zip"
+            elif "." not in os.path.basename(dest):
+                dest = f"{dest}.zip"
             dest = dest.strip()
             if any(ord(c) < 32 for c in actual_source + dest):
                 return None
-            src_esc = actual_source.replace("'", "''")
-            dst_esc = dest.replace("'", "''")
-            if self._PS_UNSAFE_CHARS_RE.search(actual_source) or self._PS_UNSAFE_CHARS_RE.search(dest):
-                cmd = self._ps_encoded_command(
-                    f"Compress-Archive -LiteralPath '{src_esc}' -DestinationPath '{dst_esc}' -Force"
-                )
+
+            if is_posix_shell and self._has_posix_archive_tool("zip", self._is_windows):
+                cmd = f"zip -r {quote_argument(dest, dialect)} {quote_argument(actual_source, dialect)}"
             else:
-                cmd = f"powershell -NoProfile -Command \"Compress-Archive -LiteralPath '{src_esc}' -DestinationPath '{dst_esc}' -Force\""
+                src_esc = actual_source.replace("'", "''")
+                dst_esc = dest.replace("'", "''")
+                ps_script = f"Compress-Archive -LiteralPath '{src_esc}' -DestinationPath '{dst_esc}' -Force"
+                if self._PS_UNSAFE_CHARS_RE.search(actual_source) or self._PS_UNSAFE_CHARS_RE.search(dest) or (is_posix_shell and self._is_windows):
+                    cmd = self._ps_encoded_command(ps_script)
+                else:
+                    cmd = f"powershell -NoProfile -Command \"{ps_script}\""
             return OpenResult(
                 command=cmd,
-                explanation=f"Compress '{actual_source}' → '{dest}'",
+                explanation=f"Compress '{actual_source}' -> '{dest}'",
                 target_type="power",
                 confidence=0.90,
             )
 
         unzip_match = self._UNZIP_PATTERN.match(original)
         if unzip_match:
-            source = unzip_match.group(1).strip()
-            # If source contains a web URL or web scrape keywords, skip zip archive handling
+            source = unzip_match.group(1).strip().strip("\"'")
             if "http://" in source.lower() or "https://" in source.lower() or re.search(r"\b(tables?|links?|data|web|website|site)\b", source, re.IGNORECASE):
                 return None
-            dest = unzip_match.group(2)
+            dest = (unzip_match.group(2) or ".").strip().strip("\"'") or "."
 
             actual_source = source
             resolved_src = self._resolve_local_path(source)
@@ -1221,14 +1265,11 @@ class SmartOpenEngine:
                     if found:
                         break
 
-            if not dest:
-                dest = "."
-            dest = dest.strip()
             if any(ord(c) < 32 for c in actual_source + dest):
                 return None
             lower_src = actual_source.lower()
-            src_esc = actual_source.replace("'", "''")
-            dst_esc = dest.replace("'", "''")
+            src_q = quote_argument(actual_source, dialect)
+            dst_q = quote_argument(dest, dialect)
             if lower_src.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar")):
                 tar_flag = (
                     "-xjf" if lower_src.endswith((".tar.bz2", ".tbz2"))
@@ -1237,18 +1278,24 @@ class SmartOpenEngine:
                     else "-xf"
                 )
                 if dest in (".", ""):
-                    cmd = f"tar {tar_flag} '{src_esc}'"
+                    cmd = f"tar {tar_flag} {src_q}"
                 else:
-                    cmd = f"tar {tar_flag} '{src_esc}' -C '{dst_esc}'"
-            elif self._PS_UNSAFE_CHARS_RE.search(actual_source) or self._PS_UNSAFE_CHARS_RE.search(dest):
-                cmd = self._ps_encoded_command(
-                    f"Expand-Archive -LiteralPath '{src_esc}' -DestinationPath '{dst_esc}' -Force"
-                )
+                    cmd = f"tar {tar_flag} {src_q} -C {dst_q}"
+            elif is_posix_shell and self._has_posix_archive_tool("unzip", self._is_windows):
+                cmd = f"unzip {src_q}" if dest in (".", "") else f"unzip {src_q} -d {dst_q}"
             else:
-                cmd = f"Expand-Archive -LiteralPath '{src_esc}' -DestinationPath '{dst_esc}' -Force"
+                src_esc = actual_source.replace("'", "''")
+                dst_esc = dest.replace("'", "''")
+                ps_script = f"Expand-Archive -LiteralPath '{src_esc}' -DestinationPath '{dst_esc}' -Force"
+                if is_ps_shell and not (self._PS_UNSAFE_CHARS_RE.search(actual_source) or self._PS_UNSAFE_CHARS_RE.search(dest)):
+                    cmd = ps_script
+                elif self._PS_UNSAFE_CHARS_RE.search(actual_source) or self._PS_UNSAFE_CHARS_RE.search(dest) or (is_posix_shell and self._is_windows):
+                    cmd = self._ps_encoded_command(ps_script)
+                else:
+                    cmd = f'powershell -NoProfile -Command "{ps_script}"'
             return OpenResult(
                 command=cmd,
-                explanation=f"Extract '{actual_source}' → '{dest}'",
+                explanation=f"Extract '{actual_source}' -> '{dest}'",
                 target_type="power",
                 confidence=0.90,
             )
@@ -1262,8 +1309,8 @@ class SmartOpenEngine:
     # Only match explicit clone verb or explicit 'github repo' / 'repo' keyword
     # so generic 'get ...' / 'download https://.../file.zip' are never hijacked.
     _CLONE_PATTERN = re.compile(
-        r"^(?:clone\s+(?:github\s+repo\s+|github\s+repository\s+|repo\s+)?|"
-        r"(?:download|get)\s+(?:github\s+repo\s+|github\s+repository\s+|repo\s+))"
+        r"^(?:clone\s+(?:(?:someone(?:'s)?|other(?:'s|s)?|public|another)\s+)?(?:github\s+repo(?:sitory)?\s+|repo(?:sitory)?\s+)?|"
+        r"(?:download|get)\s+(?:(?:someone(?:'s)?|other(?:'s|s)?)\s+)?(?:github\s+repo(?:sitory)?\s+|repo(?:sitory)?\s+))"
         r"(.+)$",
         re.IGNORECASE,
     )

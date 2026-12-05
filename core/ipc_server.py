@@ -763,6 +763,36 @@ class NamedPipeServer:
             "models_dir": models_dir,
         }
 
+    @staticmethod
+    def _normalize_ipc_cwd(raw_cwd: Any, shell_hint: Any = None) -> tuple[str, str]:
+        """Return (validated_host_dir_or_empty, logical_cwd_for_plan) with MSYS/WSL tolerance."""
+        raw = str(raw_cwd or "").strip() or os.getcwd()
+        candidate = raw
+        if os.name == "nt":
+            if len(raw) >= 3 and raw[0] == "/" and raw[1].isalpha() and raw[2] == "/":
+                candidate = f"{raw[1].upper()}:/{raw[3:]}"
+            elif raw.lower().startswith("/mnt/") and len(raw) >= 7 and raw[5].isalpha() and raw[6] == "/":
+                candidate = f"{raw[5].upper()}:/{raw[7:]}"
+        try:
+            host_abs = os.path.abspath(candidate)
+        except Exception:
+            host_abs = ""
+        if host_abs and os.path.isdir(host_abs):
+            return host_abs, host_abs
+
+        # WSL/POSIX sessions running in Linux-native paths (e.g. /home/user/repo)
+        # cannot be stat()'d via Windows os.path.isdir, so use host fallback for context
+        # while preserving the POSIX path on the CommandPlan when shell is POSIX.
+        posix_shells = {"bash", "sh", "zsh", "fish", "dash", "ksh"}
+        sh_norm = ""
+        if isinstance(shell_hint, str) and shell_hint.strip():
+            from core.shell_syntax import shell_name
+            sh_norm = shell_name(shell_hint)
+        if raw.startswith("/") and sh_norm in posix_shells:
+            fallback = os.getcwd()
+            return fallback, raw
+        return "", raw
+
     def _dispatch_method(self, method: str, params: dict) -> Any:
         """Route to NeuroShell sub-engines."""
         if method == "ping":
@@ -790,17 +820,18 @@ class NamedPipeServer:
                 return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
                         "explanation": "Translation service is unavailable"}
             from intelligence.translator import Translator
+            requested_shell = params.get("shell")
+            if requested_shell is not None:
+                from core.shell_syntax import shell_name
+                if not isinstance(requested_shell, str) or shell_name(requested_shell) not in {"powershell", "pwsh", "cmd", "bash", "sh", "zsh", "fish", "dash", "ksh"}:
+                    return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
+                            "explanation": "Unsupported shell"}
+            raw_cwd_param = params.get("cwd")
+            directory, logical_cwd = self._normalize_ipc_cwd(raw_cwd_param, requested_shell)
             if isinstance(translator, Translator):
-                directory = os.path.abspath(str(params.get("cwd") or os.getcwd()))
-                if not os.path.isdir(directory):
+                if not directory:
                     return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
                             "explanation": "Working directory is unavailable"}
-                requested_shell = params.get("shell")
-                if requested_shell is not None:
-                    from core.shell_syntax import shell_name
-                    if not isinstance(requested_shell, str) or shell_name(requested_shell) not in {"powershell", "pwsh", "cmd", "bash", "sh", "zsh", "fish", "dash", "ksh"}:
-                        return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
-                                "explanation": "Unsupported shell"}
                 translator = translator.for_directory(
                     directory,
                     shell=requested_shell,
@@ -814,7 +845,7 @@ class NamedPipeServer:
                         "suggestions": suggestions,
                         "explanation": getattr(translation, "explanation", "Could not translate request")}
             destructive = bool(getattr(translation, "is_destructive", False)) or destructive_command(translation.command)
-            target_cwd = str(params.get("cwd") or os.getcwd())
+            target_cwd = logical_cwd or directory or str(raw_cwd_param or os.getcwd())
             target_shell = str(params.get("shell") or getattr(getattr(self.shell, "config", None), "default_shell", ""))
             source_name = str(getattr(translation, "source", "translation"))
             from core.policy_engine import PolicyEngine
@@ -893,13 +924,19 @@ class NamedPipeServer:
 
         elif method == "slash":
             cmd = params.get("command", "")
-            directory = params.get("cwd", "")
-            if directory == "":
-                directory = os.getcwd()
+            raw_dir = params.get("cwd", "")
+            shell_hint = params.get("shell")
+            if raw_dir == "":
+                raw_dir = os.getcwd()
             if (not isinstance(cmd, str) or not cmd.startswith("/") or len(cmd) > 10000
                 or any(char in cmd for char in ('\x00', '\r', '\n'))
-                or not isinstance(directory, str) or not os.path.isabs(directory) or not os.path.isdir(directory)):
+                or not isinstance(raw_dir, str)):
                 return {"handled": False, "command": cmd if isinstance(cmd, str) else "", "output": "",
+                        "error": "Invalid slash command or working directory"}
+            is_abs_raw = os.path.isabs(raw_dir) or raw_dir.startswith("/")
+            directory, _ = self._normalize_ipc_cwd(raw_dir, shell_hint)
+            if not is_abs_raw or not directory or not os.path.isdir(directory):
+                return {"handled": False, "command": cmd, "output": "",
                         "error": "Invalid slash command or working directory"}
             # Disallow control-plane/destructive mutations over IPC that could bypass safety or execute unapproved writes.
             _ipc_restricted_slash = re.compile(
@@ -929,17 +966,19 @@ class NamedPipeServer:
             command = params.get("command", "")
             output = params.get("output", "")
             exit_code = params.get("exit_code", 1)
+            shell = str(params.get("shell") or getattr(getattr(self.shell, "config", None), "default_shell", "") or "")
 
             try:
                 fixer = getattr(self.shell, "fixer", None)
                 if not fixer:
                     from intelligence.error_fixer import ErrorFixer
                     fixer = ErrorFixer(self.shell.llm, self.shell.history, self.shell.context)
-                fix_result = fixer.fix(output, command)
+                fix_result = fixer.fix(output, command, shell=shell)
                 if fix_result:
                     auto_fix = getattr(fix_result, "fix_command", "") or getattr(fix_result, "fixed_command", "")
                     explanation = getattr(fix_result, "explanation", "") or getattr(fix_result, "root_cause", "Command failed with error")
                     category = getattr(fix_result, "root_cause", "") or getattr(fix_result, "category", "execution_error")
+                    conf = float(getattr(fix_result, "confidence", 0.9) or 0.0)
                     if auto_fix:
                         safety = getattr(self.shell, "safety", None)
                         if safety is not None:
@@ -953,7 +992,7 @@ class NamedPipeServer:
                         "category": category,
                         "root_cause": explanation,
                         "auto_fix": auto_fix,
-                        "confidence": getattr(fix_result, "confidence", 0.9),
+                        "confidence": conf,
                     }
             except Exception:
                 pass
@@ -962,7 +1001,7 @@ class NamedPipeServer:
                 "category": "general_error",
                 "root_cause": f"Command '{command}' failed with exit code {exit_code}",
                 "auto_fix": "",
-                "confidence": 0.5,
+                "confidence": 0.0,
             }
 
         elif method == "agent_plan":
@@ -1131,6 +1170,14 @@ class NamedPipeServer:
                             return {"explanation": expl, "latency_ms": round(ms, 1), "source": "explainer_lora"}
                 except Exception:
                     pass
+            try:
+                from intelligence.explainer import Explainer
+                exp = getattr(self.shell, "explainer", None) or Explainer()
+                offline = exp.explain(command)
+                if offline and offline.source != "none" and offline.summary:
+                    return {"explanation": offline.summary, "latency_ms": 0.2, "source": f"explainer:{offline.source}"}
+            except Exception:
+                pass
             safety = getattr(self.shell, "safety", None)
             risk_hint = safety.check(command).reason if safety else "Inspect arguments and flags before running."
             return {"explanation": f"Runs in {shell}: {risk_hint}", "latency_ms": 0.1, "source": "heuristic"}
@@ -1143,8 +1190,9 @@ class NamedPipeServer:
             if not command or len(command) > 10000 or "\x00" in command:
                 return {"allowed": False, "risk_level": "BLOCKED", "needs_confirmation": True,
                         "is_destructive": True, "reason": "Empty or invalid command"}
-            cwd = str(params.get("cwd") or os.getcwd())
             shell = str(params.get("shell") or getattr(getattr(self.shell, "config", None), "default_shell", "powershell"))
+            norm_dir, logical_dir = self._normalize_ipc_cwd(params.get("cwd"), shell)
+            cwd = logical_dir or norm_dir or os.getcwd()
             destructive = destructive_command(command)
             plan = CommandPlan(command, cwd, shell, destructive, 1.0, "user_edit")
             policy_obj = getattr(self.shell, "policy", None)

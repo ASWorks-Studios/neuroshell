@@ -52,7 +52,10 @@ _SUBNET_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})\b")
 _IP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 _DOMAIN_RE = re.compile(r"\b([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)\b")
 _NUMERIC_PREFIX_RE = re.compile(r"^\d+\.\d+")
-_PORT_RE = re.compile(r"(?:port\s+|:)(\d{1,5})\b", re.IGNORECASE)
+_PORT_RE = re.compile(
+    r"(?:\bport\s+|:)(\d{1,5})\b",
+    re.IGNORECASE,
+)
 _BRANCH_RE = re.compile(r"(?:branch\s+(?:called\s+|named\s+)?)([a-zA-Z0-9_\-\./]+)", re.IGNORECASE)
 _EXT_RE = re.compile(r"\b([a-zA-Z0-9]+)\s+files\b", re.IGNORECASE)
 _VALUE_PATTERN = r'(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([^\s]+))'
@@ -61,7 +64,7 @@ _OUT_RE = re.compile(r"(?:into\s+(?:archive\s+)?|archive\s+(?:(?:named|called)\s
 _ARCHIVE_EXT_RE = re.compile(r"\.(?:tar\.gz|tgz|zip)$", re.IGNORECASE)
 _FILE_RE = re.compile(r"(?:file|script)\s+" + _VALUE_PATTERN, re.IGNORECASE)
 _CONTAINER_RE = re.compile(r"(?:container\s+)([a-zA-Z0-9_\-\.]+)", re.IGNORECASE)
-_HOST_RE = re.compile(r"(?:host\s+|to\s+|ping\s+)([a-zA-Z0-9_\-\.]+)\b", re.IGNORECASE)
+_HOST_RE = re.compile(r"\b(?:host|ping|ssh\s+(?:to\s+)?|connect\s+(?:to\s+)?)([a-zA-Z0-9_\-\.]+)\b", re.IGNORECASE)
 _USER_RE = re.compile(r"\b(user(?:name)?|login|as)\s+([a-zA-Z0-9_\-]+)", re.IGNORECASE)
 _NS_RE = re.compile(r"\bnamespace\s+([a-zA-Z0-9][a-zA-Z0-9_\-]*)", re.IGNORECASE)
 _DEPLOY_RE = re.compile(r"\bdeployment\s+([a-zA-Z0-9][a-zA-Z0-9_\-]*)", re.IGNORECASE)
@@ -98,6 +101,7 @@ _LANG_EXT_MAP = {
 _NON_DOMAIN_EXTS = (
     ".py", ".pyw", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".rs", ".go",
     ".java", ".kt", ".cs", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+    ".dart", ".rb", ".php", ".lua", ".swift", ".zig", ".tf", ".vue", ".svelte", ".gradle",
     ".json", ".jsonl", ".txt", ".md", ".markdown", ".rst", ".log", ".zip",
     ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".pdf", ".doc",
     ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".tsv", ".xml",
@@ -818,9 +822,12 @@ class NativeEngine:
 
         port_match = _PORT_RE.search(text)
         if port_match:
-            slots["port"] = port_match.group(1)
-            slots["lport"] = port_match.group(1)
-            slots["sport"] = port_match.group(1)
+            before = text[:port_match.start()]
+            # Do not treat HH:MM timestamps (e.g. "at 12:30") as TCP ports
+            if not re.search(r"(?:^|\s)\d{1,2}$", before):
+                slots["port"] = port_match.group(1)
+                slots["lport"] = port_match.group(1)
+                slots["sport"] = port_match.group(1)
 
         branch_match = _BRANCH_RE.search(text)
         if branch_match:

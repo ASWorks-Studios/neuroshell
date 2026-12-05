@@ -485,10 +485,10 @@ class ErrorFixer:
         self.context = context_manager
         self._session_fixes: list[dict] = []
 
-    def fix(self, error_output: str, failed_command: str) -> FixResult:
+    def fix(self, error_output: str, failed_command: str, shell: str | None = None) -> FixResult:
         """
         Analyze error and suggest a fix.
-        Priority: cached fix → offline pattern → LLM.
+        Priority: cached fix -> offline pattern -> LLM.
         """
         error_pattern = self._normalize_error(error_output)
 
@@ -506,12 +506,14 @@ class ErrorFixer:
                     latency_ms=0.1,
                 ),
             )
+            result = self._adapt_fix_for_shell(result, shell)
             self._track_fix("cached", error_output, result)
             return result
 
         # 2. Check offline patterns (25+ common errors)
         pattern_fix = self._check_offline_patterns(error_output, failed_command)
         if pattern_fix:
+            pattern_fix = self._adapt_fix_for_shell(pattern_fix, shell)
             pattern_fix.provenance = ProvenanceTag(
                 source=ProvenanceSource.PATTERN,
                 confidence=pattern_fix.confidence,
@@ -522,8 +524,36 @@ class ErrorFixer:
             return pattern_fix
 
         # 3. Fall back to LLM prediction (when configured)
-        result = self._llm_fix(error_output, failed_command)
+        result = self._llm_fix(error_output, failed_command, shell=shell)
+        result = self._adapt_fix_for_shell(result, shell)
         self._track_fix("llm", error_output, result)
+        return result
+
+    @staticmethod
+    def _adapt_fix_for_shell(result: FixResult, shell: str | None) -> FixResult:
+        """Ensure suggested fix syntax matches the active shell dialect."""
+        cmd = (result.fix_command or "").strip()
+        if not cmd or not shell:
+            return result
+        from core.shell_syntax import chain_commands, shell_name
+        dialect = shell_name(shell, platform.system())
+        if " && " in cmd and dialect in {"powershell", "pwsh"} and not cmd.startswith(("cmd ", "cmd.exe ")):
+            cmd = chain_commands([p.strip() for p in cmd.split(" && ") if p.strip()], dialect)
+        elif cmd == "Test-NetConnection google.com":
+            if dialect == "cmd":
+                cmd = "ping google.com"
+            elif dialect in {"bash", "sh", "zsh"}:
+                cmd = "ping -c 4 google.com"
+        elif cmd == "Get-PSDrive -PSProvider FileSystem":
+            if dialect == "cmd":
+                cmd = "wmic logicaldisk get size,freespace,caption"
+            elif dialect in {"bash", "sh", "zsh"}:
+                cmd = "df -h"
+        elif cmd == "Start-Service Docker" and dialect == "cmd":
+            cmd = 'powershell -NoProfile -Command "Start-Service Docker"'
+        elif cmd == "df -h" and dialect in {"powershell", "pwsh"}:
+            cmd = "Get-PSDrive -PSProvider FileSystem"
+        result.fix_command = cmd
         return result
 
     def record_fix_success(self, error_output: str, fix_command: str, source: str = "llm"):
@@ -642,7 +672,7 @@ class ErrorFixer:
             traceback.print_exc()
             return FixResult(fix_command="", explanation="", confidence=0.0)
 
-    def _llm_fix(self, error_output: str, failed_command: str) -> FixResult:
+    def _llm_fix(self, error_output: str, failed_command: str, shell: str | None = None) -> FixResult:
         """Use LLM or on-device Fixer LoRA (id=0) to repair unknown execution errors."""
         is_available = getattr(self.llm, "is_available", None)
         if self.llm is None or (callable(is_available) and is_available() is False):
@@ -652,7 +682,7 @@ class ErrorFixer:
                     from intelligence.local_slm import get_local_slm
 
                     cfg = getattr(self.context, "config", None)
-                    raw_shell = getattr(cfg, "default_shell", None)
+                    raw_shell = shell or getattr(cfg, "default_shell", None)
                     has_concrete_cfg = cfg is None or raw_shell is None or isinstance(raw_shell, str)
                     if has_concrete_cfg and _SLM_ERROR_SIGNAL_RE.search(error_output or ""):
                         slm = get_local_slm()

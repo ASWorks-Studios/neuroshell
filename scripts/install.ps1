@@ -4,7 +4,7 @@
 # Download and inspect this script before running; verifies SHA-256 against pinned release.
 
 param(
-    [string]$Version = "5.19.0",
+    [string]$Version = "5.20.0",
     [string]$ExpectedSha256 = $env:NEUROSHELL_SHA256,
     [switch]$Launch
 )

@@ -242,7 +242,24 @@ impl PtyManager {
         let _ = std::fs::remove_file(&out_file);
         let out_file_str = out_file.to_string_lossy().into_owned();
 
-        let resolved_cwd = cwd
+        let normalized_cwd = cwd.map(|raw| {
+            let s = raw.trim();
+            if cfg!(windows) {
+                let after = s.strip_prefix("/cygdrive/").or_else(|| s.strip_prefix('/')).unwrap_or("");
+                let ab = after.as_bytes();
+                if s.starts_with('/')
+                    && !after.is_empty()
+                    && ab[0].is_ascii_alphabetic()
+                    && (ab.len() == 1 || ab[1] == b'/')
+                {
+                    let d = (ab[0] as char).to_ascii_uppercase();
+                    let rest = if ab.len() > 2 { after[2..].replace('/', "\\") } else { String::new() };
+                    return if rest.is_empty() { format!("{d}:\\") } else { format!("{d}:\\{rest}") };
+                }
+            }
+            s.to_string()
+        });
+        let resolved_cwd = normalized_cwd
             .filter(|c| Path::new(c).is_dir())
             .or_else(|| {
                 std::env::current_dir()
@@ -271,7 +288,7 @@ impl PtyManager {
                 format!("{};{cur_path}", init_dir.to_string_lossy())
             };
             cmd.env("PATH", merged_path);
-        } else if profile.id == "wsl" {
+        } else if profile.id == "wsl" || profile.id.starts_with("wsl:") {
             let cur_wsl = std::env::var("WSLENV").unwrap_or_default();
             let merged_wsl = if cur_wsl.trim().is_empty() {
                 "NEUROSHELL_OUT_FILE/p".to_string()

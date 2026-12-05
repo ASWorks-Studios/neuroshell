@@ -2,7 +2,7 @@
   "name": "neuroshell-vscode",
   "displayName": "NeuroShell — Local Developer Terminal",
   "description": "Development-candidate integration for the NeuroShell local-first terminal with bounded on-device command assistance.",
-  "version": "5.19.0",
+  "version": "5.20.0",
   "publisher": "epl-lang",
   "license": "Apache-2.0",
   "engines": {

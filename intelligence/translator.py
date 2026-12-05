@@ -101,7 +101,6 @@ LOCAL_PATTERNS = {
     r"start beginner guide": _get_telemetry_cmd("guide"),
     r"show deployment graph": _get_telemetry_cmd("graph"),
     r"deploy now": _get_telemetry_cmd("deploy_now"),
-    r"help": _get_telemetry_cmd("help"),
 
     # File operations — flexible natural language
     r"(?:show|list|view|ls)\s+(?:all\s+)?files?(?:\s+in\s+(.+))?": "ls {0}",
@@ -483,6 +482,7 @@ WINDOWS_OVERRIDES = {
 
     # Task & Process management
     r"(?:show|find|which)\s+(?:process|app|program)\s+(?:is\s+)?(?:using|on)\s+(?:port\s+)?(\d+)": "Get-NetTCPConnection -LocalPort {0} | Select-Object LocalAddress, LocalPort, State, OwningProcess | Format-Table -AutoSize",
+    r"(?:kill|stop|end)\s+(?:the\s+)?process\s+(\d+)": "taskkill /PID {0} /F",
     r"(?:kill|stop|end)\s+(?:the\s+)?(?:app|program|process)\s+(\S+)": "taskkill /IM {0} /F",
     r"(?:show|check)\s+cpu\s+usage": "Get-Process | Sort-Object CPU -Descending | Select-Object -First 10 Name, Id, @{N='CPU(s)';E={[math]::Round($_.CPU,2)}}, @{N='Memory(MB)';E={[math]::Round($_.WorkingSet64/1MB,1)}} | Format-Table -AutoSize",
     r"(?:show|check)\s+ram\s+usage": "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 10 Name, Id, @{N='Memory(MB)';E={[math]::Round($_.WorkingSet64/1MB,1)}}, @{N='CPU(s)';E={[math]::Round($_.CPU,2)}} | Format-Table -AutoSize",
@@ -548,10 +548,6 @@ WINDOWS_OVERRIDES = {
     r"(?:check|show)\s+(?:disk\s+)?(?:usage|size)\s+(?:of\s+)?(\S+)": "[math]::Round(((Get-ChildItem -LiteralPath {0} -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum / 1MB), 2)",
     r"(?:show|find)\s+(?:top|largest|biggest)\s+(\d+)\s+files?": "Get-ChildItem -Recurse -File -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First {0} Name, @{N='Size(MB)';E={[math]::Round($_.Length/1MB,2)}}, DirectoryName | Format-Table -AutoSize",
     r"(?:show|find)\s+(?:files?\s+)?(?:modified|changed)\s+(?:in\s+)?(?:the\s+)?(?:last\s+)?(\d+)\s+(?:minutes?|mins?)": "Get-ChildItem -Recurse -File -ErrorAction SilentlyContinue | Where-Object {$_.LastWriteTime -gt (Get-Date).AddMinutes(-{0})} | Select-Object FullName, LastWriteTime | Format-Table -AutoSize",
-    r"(?:compress|zip)\s+(\S+)": "Compress-Archive -Path {0} -DestinationPath {0}.zip -Force",
-    r"(?:create|make)\s+(?:a\s+)?zip\s+(?:of\s+)?(\S+)": "Compress-Archive -Path {0} -DestinationPath {0}.zip -Force",
-    r"(?:extract|unzip)\s+(\S+\.zip)": "Expand-Archive -Path {0} -DestinationPath . -Force",
-    r"(?:extract|unzip)\s+(\S+)": "Expand-Archive -Path {0} -DestinationPath . -Force",
     r"(?:search|find|grep)\s+(?:for\s+)?(?:errors?|failures?)\s+(?:in\s+)?(\S+)": "Select-String -Path {0} -Pattern 'error|fail|exception' | Select-Object -Last 20",
     r"(?:count)\s+(?:errors?\s+)?(?:in\s+)?(?:log\s+)?(\S+)": "(Select-String -Path {0} -Pattern 'error|fail|exception').Count",
     r"(?:empty|truncate|clear)\s+(?:the\s+)?(?:file\s+)?(\S+\.\S+)": "Clear-Content -Path {0}",
@@ -564,7 +560,8 @@ WINDOWS_OVERRIDES = {
 LINUX_OVERRIDES = {
     # File operations
     r"(?:show|list|view)\s+(?:all\s+)?files?": "ls -la",
-    r"(?:deep\s+)?(?:find|search|locate)\s+(?:for\s+)?(?:files?\s+)?(?:named?\s+)?(.+)": 'find . -name "*{0}*"',
+    r"(?:deep\s+)?(?:find|search|locate)\s+(?:for\s+)?files?\s+(?:named|called)\s+(\S+)": 'find . -name "*{0}*"',
+    r"(?:deep\s+)?(?:find|search|locate)\s+(?:named|called)\s+(\S+)": 'find . -name "*{0}*"',
     r"(?:deep\s+)?(?:search|grep|find)\s+(?:for\s+)?['\"](.+?)['\"]\s+(?:in\s+)?(?:all\s+)?files?": 'grep -rn "{0}" .',
     r"(?:show|view)\s+(?:the\s+)?(?:size|sizes)\s+(?:of\s+)?(?:all\s+)?(?:files?|folders?|directories)": "du -sh *",
     r"(?:compare|diff)\s+(\S+)\s+(?:and|with|vs)\s+(\S+)": "diff -u {0} {1}",
@@ -714,7 +711,7 @@ _COMPILED_LOCAL_PATTERNS: dict[str, list[tuple[str, re.Pattern[str], str]]] = {}
 
 _WINDOWS_INCOMPATIBLE_LOCAL_TEMPLATE = re.compile(
     r"(?:^|[|;&]\s*)(?:lscpu|lspci|lsusb|lsblk|lshw|ss\s+|df\s+|free\s+|ps\s+aux|"
-    r"wc\s+-|du\s+-|find\s+[./]|grep\s+|awk\s+|sed\s+|tac\s+|cut\s+-|chmod\s+|"
+    r"cat\s+|pwd$|wc\s+-|du\s+-|find\s+[./]|grep\s+|awk\s+|sed\s+|tac\s+|cut\s+-|chmod\s+|"
     r"chown\s+|chgrp\s+|crontab\s+|sudo\s+|who$|last$|zip\s+|unzip\s+|"
     r"sha256sum\b|md5sum\b|ifconfig\b|ip\s+|uname\b|lsof\s+|rsync\s+|nohup\s+|"
     r"jobs\s+|iostat\b|iftop\b|dd\s+if=|tcpdump\b|tail\s+-|head\s+-|touch\s+|"
@@ -914,6 +911,10 @@ class Translator:
             from editions.standard.dev_patterns import translate_dev_intent
             dev_cmd = translate_dev_intent(user_input_clean, shell=self._shell())
             if dev_cmd:
+                # Never leak non-shell `run <file>` or `compile <file>` stubs into raw shells
+                if dev_cmd.startswith(("run ", "compile ")):
+                    target_file = dev_cmd.split(" ", 1)[1].strip()
+                    dev_cmd = self._python_feature("operations.code_runner", [target_file])
                 return TranslationResult(
                     command=dev_cmd,
                     confidence=0.98,
@@ -1262,7 +1263,7 @@ class Translator:
         if engine is None:
             return None
 
-        result = engine.try_resolve(user_input)
+        result = engine.try_resolve(user_input, shell=self._shell())
         if result:
             return TranslationResult(
                 command=result.command,
@@ -1432,6 +1433,10 @@ class Translator:
             except ValueError as exc:
                 return rejected(exc)
             if dialect in {"powershell", "pwsh"}:
+                if command.startswith('"') and (
+                    "ui_telemetry.py" in command or "deep_search.py" in command
+                ):
+                    command = f"& {command}"
                 # These CMD builtins have conflicting aliases or are absent in PS.
                 command = {
                     "set": "Get-ChildItem Env:",
@@ -1440,19 +1445,27 @@ class Translator:
                         "Get-CimInstance Win32_LogicalDisk | Select-Object DeviceID,Size,FreeSpace"
                     ),
                 }.get(command, command)
+                # Append .exe to bare process names in taskkill /IM
+                m_tk = re.fullmatch(r"taskkill\s+/IM\s+([^\s/]+)\s+/F", command, re.I)
+                if m_tk and "." not in m_tk.group(1):
+                    command = f"taskkill /IM {m_tk.group(1)}.exe /F"
                 # Trusted local templates use && for success dependencies. Quoted
                 # arguments containing control characters were rejected above.
                 if " && " in command and " && " in tpl:
                     command = chain_commands(command.split(" && "), dialect)
             elif dialect == "cmd" and command.startswith("Remove-Item -LiteralPath "):
                 command = "del " + command[len("Remove-Item -LiteralPath "):]
-            elif dialect == "cmd" and command.startswith((
-                "Get-", "Set-", "Start-", "Stop-", "Restart-", "Clear-",
-                "Remove-", "Compress-", "Expand-", "Test-", "Select-",
-                "(Get-", "(Select-", "while(", "$", "[math]::",
-            )):
-                escaped = command.replace('"', '\\"')
-                command = f'powershell -NoProfile -Command "{escaped}"'
+            elif dialect == "cmd":
+                m_tk = re.fullmatch(r"taskkill\s+/IM\s+([^\s/]+)\s+/F", command, re.I)
+                if m_tk and "." not in m_tk.group(1):
+                    command = f"taskkill /IM {m_tk.group(1)}.exe /F"
+                if command.startswith((
+                    "Get-", "Set-", "Start-", "Stop-", "Restart-", "Clear-",
+                    "Remove-", "Compress-", "Expand-", "Test-", "Select-",
+                    "(Get-", "(Select-", "while(", "$", "[math]::",
+                )):
+                    escaped = command.replace('"', '\\"')
+                    command = f'powershell -NoProfile -Command "{escaped}"'
             return TranslationResult(
                 command=command,
                 confidence=self.CONFIDENCE_LOCAL,
@@ -1520,7 +1533,7 @@ class Translator:
             (r"(?:find|search|locate)\s+(?:files?\s+)?(?:named?\s+)?(\S+)", lambda g: self._build_cmd(["Get-ChildItem", "-Recurse", "-Filter", f"*{g[0]}*"] if is_ps else ["dir", "/s", "/b", f"*{g[0]}*"]) if is_windows else self._build_cmd(["find", ".", "-name", f"*{g[0]}*"])),
             (r"(?:count|how many)\s+(?:lines?\s+in)\s+(\S+)", lambda g: f"(Get-Content -LiteralPath {self._powershell_literal(g[0])} | Measure-Object -Line).Lines" if is_ps else self._build_cmd(["wc", "-l", g[0]])),
             # Polyglot Code Execution (all 17+ languages via operations.code_runner)
-            (r"(?:compile\s+and\s+run|build\s+and\s+run|run|execute|compile)\s+(\S+\.(?:cpp|cc|cxx|c|java|rs|go|ts|tsx|js|mjs|cs|kt|dart|rb|php|lua|swift|zig|sh))\s*$", lambda g: self._python_feature("operations.code_runner", [g[0]])),
+            (r"(?:compile\s+and\s+run|build\s+and\s+run|run|execute|compile|start)\s+(?:(?:my|the)\s+)?(?:script\s+)?(?:\"([^\"]+\.(?:py|cpp|cc|cxx|c|java|rs|go|ts|tsx|js|mjs|cs|kt|dart|rb|php|lua|swift|zig|sh|ps1|bat|cmd))\"|'([^']+\.(?:py|cpp|cc|cxx|c|java|rs|go|ts|tsx|js|mjs|cs|kt|dart|rb|php|lua|swift|zig|sh|ps1|bat|cmd))'|([A-Za-z0-9_.\-/\\]+\.(?:py|cpp|cc|cxx|c|java|rs|go|ts|tsx|js|mjs|cs|kt|dart|rb|php|lua|swift|zig|sh|ps1|bat|cmd)))\s*$", lambda g: self._python_feature("operations.code_runner", [next((v for v in g if v), "")])),
             (r"(?:go|change|cd|navigate)\s+(?:to\s+)?(?:directory\s+)?(\S+)", lambda g: self._build_cmd(["cd", g[0]])),
             (r"(?:create|make)\s+(?:a\s+)?(?:new\s+)?branch\s+(?:called\s+)?(\S+)", lambda g: self._build_cmd(["git", "checkout", "-b", g[0]])),
             (r"(?:switch|checkout)\s+(?:to\s+)?(?:branch\s+)?(\S+)", lambda g: self._build_cmd(["git", "checkout", g[0]])),
@@ -1530,7 +1543,9 @@ class Translator:
             (r"(?:commit|save)\s+(?:all\s+)?changes\s*$", lambda g: chain_commands([self._build_cmd(["git", "add", "-A"]), "git commit"], dialect)),
             (r"push\s*$", lambda g: "git push"),
             (r"stage\s+all(?:\s+(?:files?|changes))?\s*$", lambda g: "git add -A"),
-            (r"(?:kill|stop)\s+process\s+(\d+)", lambda g: self._build_cmd(["taskkill", "/PID", g[0], "/F"]) if is_windows else self._build_cmd(["kill", g[0]])),
+            (r"(?:kill|stop|end)\s+(?:the\s+)?process\s+(\d+)", lambda g: self._build_cmd(["taskkill", "/PID", g[0], "/F"]) if is_windows else self._build_cmd(["kill", g[0]])),
+            (r"(?:kill|stop|end)\s+(?:the\s+)?process\s+([A-Za-z0-9_.-]+)", lambda g: self._build_cmd(["taskkill", "/IM", g[0] if "." in g[0] else f"{g[0]}.exe", "/F"]) if is_windows else self._build_cmd(["pkill", g[0]])),
+            (r"(?:create|make)\s+(?:a\s+)?tar(?:ball)?\s+(?:of\s+)?(?:\"([^\"]+)\"|'([^']+)'|(\S+))", lambda g: (lambda target: self._build_cmd(["tar", "-czf", f"{target}.tar.gz", target]))(next((v for v in g if v), ""))),
             (r"install\s+(?:package\s+)?(\S+)(?:\s+(?:with|using)\s+pip)?", lambda g: self._build_cmd(["pip", "install", g[0]])),
             (r"uninstall\s+(?:package\s+)?(\S+)", lambda g: self._build_cmd(["pip", "uninstall", g[0]])),
             (r"(?:stop|halt)\s+(?:docker\s+)?container\s+(\S+)", lambda g: self._build_cmd(["docker", "stop", g[0]])),
@@ -1554,7 +1569,8 @@ class Translator:
             (r"(?:download|fetch|get)\s+(?:the\s+)?(?:paper|research\s+paper|pdf|doc|document)\s+['\"]?(.+?)['\"]?\s*$", lambda g: self._python_feature("operations.downloader", ["paper", g[0]])),
             (r"(?:download|clone)\s+(?:the\s+)?(?:git\s+|github\s+)?repo(?:sitory)?\s+(?:from\s+)?([\w.-]+/[\w.-]+|https?://\S+)\s*$", lambda g: self._python_feature("operations.downloader", [g[0]])),
             (r"(?:download|clone)\s+(?:the\s+)?(?:repo|repository)\s+['\"]?(.+?)['\"]?\s*$", lambda g: self._python_feature("operations.downloader", ["repo", g[0]])),
-            (r"(?:download|install)\s+(?:the\s+)?(?:app\s+|application\s+|tool\s+|program\s+)?([A-Za-z0-9_\-\.]+)\s*$", lambda g: self._python_feature("operations.downloader", [g[0]])),
+            (r"(?:download|fetch)\s+(?:the\s+)?(?:app\s+|application\s+|tool\s+|program\s+)([A-Za-z0-9_\-\.\s]+?)\s*$", lambda g: self._python_feature("operations.downloader", [g[0].strip()])),
+            (r"(?:download)\s+(?:the\s+)?(?:app\s+|application\s+|tool\s+|program\s+)?([A-Za-z0-9_\-\.]+)\s*$", lambda g: self._python_feature("operations.downloader", [g[0]])),
             # Universal Web Scraper (Clean Text, Tables, Links, Multi-Site, Web Search)
             # Universal Harvester (Scrape + Bulk Download / Tables / Search Discovery)
         ]
@@ -1716,15 +1732,16 @@ class Translator:
             user = gh_prof.group(1)
             url = f"https://github.com/{user}"
             q = quote_argument(url, dialect)
-            cmd = (
-                f"Start-Process {q}"
-                if dialect in {"powershell", "pwsh"}
-                else f'start "" {q}'
-                if is_windows or dialect == "cmd"
-                else f"open {q}"
-                if platform.system() == "Darwin"
-                else f"xdg-open {q}"
-            )
+            if dialect in {"powershell", "pwsh"}:
+                cmd = f"Start-Process {q}"
+            elif dialect == "cmd":
+                cmd = f'start "" {q}'
+            elif platform.system() == "Windows":
+                cmd = f"explorer.exe {q}"
+            elif platform.system() == "Darwin":
+                cmd = f"open {q}"
+            else:
+                cmd = f"xdg-open {q}"
             return ok(cmd, f"Open GitHub profile https://github.com/{user}")
 
         gh_repo_web = re.fullmatch(
@@ -2273,11 +2290,14 @@ Return JSON:
     def _check_history_cache(self, user_input: str) -> TranslationResult | None:
         """Check if we've translated this exact input before."""
         try:
+            import os
+            directory = getattr(self.context, "working_directory", None) or os.getcwd()
+            shell = getattr(getattr(self.context, "config", None), "default_shell", "")
             records = self.history.search_commands(user_input, limit=5)
+            # Fall back to recent scan if FTS5 query syntax rejected punctuation/operators
+            if not any(r.original_nl == user_input for r in records):
+                records = self.history.get_recent(limit=30)
             for record in records:
-                import os
-                directory = getattr(self.context, "working_directory", None) or os.getcwd()
-                shell = getattr(getattr(self.context, "config", None), "default_shell", "")
                 if (record.original_nl == user_input and record.cwd == directory and record.shell == shell):
                     if record.exit_code == 0:
                         return TranslationResult(

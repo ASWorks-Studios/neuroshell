@@ -25,6 +25,53 @@ except ImportError:
     psutil = None
 
 
+def _load_toml_safe(raw: str) -> dict[str, Any]:
+    """Parse TOML using stdlib tomllib (3.11+), tomli, or a strict fallback."""
+    try:
+        import tomllib
+        return tomllib.loads(raw)
+    except ModuleNotFoundError:
+        pass
+    try:
+        import tomli  # type: ignore
+        return tomli.loads(raw)
+    except ModuleNotFoundError:
+        pass
+
+    import ast
+    root: dict[str, Any] = {}
+    cur: dict[str, Any] = root
+    lines = raw.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].split("#", 1)[0].strip()
+        i += 1
+        if not line:
+            continue
+        if line.startswith("["):
+            if not line.endswith("]"):
+                raise ValueError("Invalid TOML header")
+            sec = line.strip("[]").strip()
+            target: dict[str, Any] = root
+            for part in sec.split("."):
+                part = part.strip().strip('"').strip("'")
+                target = target.setdefault(part, {})
+            cur = target
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            key = k.strip().strip('"').strip("'")
+            val_s = v.strip()
+            while val_s.startswith("[") and not val_s.endswith("]") and i < len(lines):
+                val_s += " " + lines[i].split("#", 1)[0].strip()
+                i += 1
+            try:
+                cur[key] = ast.literal_eval(val_s)
+            except Exception:
+                cur[key] = val_s.strip('"').strip("'")
+    return root
+
+
 # ═══════════════════════════════════════════════════════════
 # Data Models
 # ═══════════════════════════════════════════════════════════
@@ -576,15 +623,14 @@ class ContextManager:
         if (p / "pyproject.toml").exists():
             ctx.type = "python"
             try:
-                import tomllib
-                data = tomllib.loads((p / "pyproject.toml").read_text(encoding="utf-8"))
-                project = data.get("project", data.get("tool", {}).get("poetry", {}))
+                data = _load_toml_safe((p / "pyproject.toml").read_text(encoding="utf-8"))
+                project = data.get("project") or data.get("tool", {}).get("poetry", {})
                 ctx.name = project.get("name", "")
                 ctx.version = project.get("version", "")
                 deps = project.get("dependencies", {})
                 ctx.dependencies_count = len(deps) if isinstance(deps, (dict, list)) else 0
                 scripts = data.get("project", {}).get("scripts", {})
-                ctx.scripts = list(scripts.keys())[:10]
+                ctx.scripts = list(scripts.keys())[:10] if isinstance(scripts, dict) else []
             except Exception:
                 pass
             if (p / "poetry.lock").exists():
@@ -637,8 +683,7 @@ class ContextManager:
             ctx.type = "rust"
             ctx.manager = "cargo"
             try:
-                import tomllib
-                package = tomllib.loads((p / 'Cargo.toml').read_text(encoding='utf-8')).get('package', {})
+                package = _load_toml_safe((p / 'Cargo.toml').read_text(encoding='utf-8')).get('package', {})
                 ctx.name = package.get('name', '')
                 ctx.version = package.get('version', '')
             except Exception:

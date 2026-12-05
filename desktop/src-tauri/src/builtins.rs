@@ -99,7 +99,7 @@ impl BuiltinEngine {
         let cwd = if cwd_str.trim().is_empty() {
             home_dir()
         } else {
-            PathBuf::from(cwd_str.trim())
+            PathBuf::from(clean_windows_path(cwd_str.trim()))
         };
 
         // 1. Slash commands (/help, /status, /clear, /theme, IPC fallback)
@@ -179,9 +179,10 @@ impl BuiltinEngine {
         if head_lower == "f" && !rest.is_empty() {
             return self.find_directories(rest, &cwd);
         }
-        if let Some(pattern) = strip_prefix_ci(trimmed, "find dir ") {
-            if !pattern.trim().is_empty() {
-                return self.find_directories(pattern.trim(), &cwd);
+        if head_lower == "find" && !rest.is_empty() {
+            let (sub, pat) = split_head_tail(rest);
+            if sub.eq_ignore_ascii_case("dir") && !pat.trim().is_empty() {
+                return self.find_directories(pat.trim(), &cwd);
             }
         }
 
@@ -309,7 +310,7 @@ impl BuiltinEngine {
                     ..Default::default()
                 };
             };
-            let prev_path = PathBuf::from(prev);
+            let prev_path = PathBuf::from(clean_windows_path(prev));
             if !prev_path.is_dir() {
                 return BuiltinExecResult {
                     handled: true,
@@ -432,13 +433,26 @@ impl BuiltinEngine {
         }
         let (sub, arg) = split_head_tail(trimmed);
         let sub_lower = sub.to_lowercase();
+        if matches!(sub_lower.as_str(), "list" | "ls" | "-l") && arg.is_empty() {
+            return self.list_bookmarks();
+        }
         if matches!(sub_lower.as_str(), "rm" | "del" | "remove" | "delete" | "-d") && !arg.is_empty() {
+            let target_alias = arg.trim();
             let mut guard = self.store.lock().unwrap();
-            let removed = guard.bookmarks.remove(arg.trim());
+            let exact_key = if guard.bookmarks.contains_key(target_alias) {
+                Some(target_alias.to_string())
+            } else {
+                guard
+                    .bookmarks
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(target_alias))
+                    .cloned()
+            };
+            let removed = exact_key.and_then(|k| guard.bookmarks.remove(&k));
             let _ = save_store(&self.store_path, &guard);
             let msg = match removed {
-                Some(p) => format!("\x1b[32m✓ Removed bookmark\x1b[0m \x1b[33m{}\x1b[0m ({p})", arg.trim()),
-                None => format!("\x1b[33mBookmark not found:\x1b[0m {}", arg.trim()),
+                Some(p) => format!("\x1b[32m✓ Removed bookmark\x1b[0m \x1b[33m{}\x1b[0m ({p})", target_alias),
+                None => format!("\x1b[33mBookmark not found:\x1b[0m {}", target_alias),
             };
             return BuiltinExecResult {
                 handled: true,
@@ -645,7 +659,7 @@ pub fn format_cd_command(target: &Path, shell_id: &str) -> String {
         let safe = raw.replace('"', "");
         return format!("cd /d \"{safe}\"");
     }
-    if shell_lower == "wsl" {
+    if shell_lower == "wsl" || shell_lower.starts_with("wsl:") {
         let posix = windows_to_posix_path(&raw, true);
         let safe = posix.replace('\'', "'\\''");
         return format!("cd '{safe}'");
@@ -1046,8 +1060,17 @@ fn quote_shell_arg(arg: &str, shell_id: &str) -> String {
     let lower = shell_id.to_lowercase();
     if lower == "cmd" {
         let safe = arg.replace('"', "");
-        if safe.contains(' ') || safe.contains('&') {
-            return format!("\"{safe}\"");
+        if safe
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '&' | '^' | '%' | '=' | '?' | '*' | '(' | ')' | '<' | '>' | '|'))
+        {
+            let trailing_bs = safe.chars().rev().take_while(|&c| c == '\\').count();
+            let padded = if trailing_bs > 0 {
+                format!("{safe}{}", "\\".repeat(trailing_bs))
+            } else {
+                safe
+            };
+            return format!("\"{padded}\"");
         }
         return safe;
     }
@@ -1069,9 +1092,13 @@ fn quote_shell_arg(arg: &str, shell_id: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
+fn escape_python_sq(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
 fn handle_native_python_feature(feature: &str, rest: &str, shell_id: &str) -> BuiltinExecResult {
     let trimmed = rest.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() && feature != "uninstall" {
         return BuiltinExecResult {
             handled: true,
             terminal_output: Some(to_crlf(&format!(
@@ -1080,6 +1107,8 @@ fn handle_native_python_feature(feature: &str, rest: &str, shell_id: &str) -> Bu
             ..Default::default()
         };
     }
+    #[cfg(not(test))]
+    ipc_bridge::ensure_daemon_started_async();
     let Some((root, py)) = ipc_bridge::find_neuroshell_root_and_python() else {
         return BuiltinExecResult {
             handled: true,
@@ -1090,35 +1119,58 @@ fn handle_native_python_feature(feature: &str, rest: &str, shell_id: &str) -> Bu
         };
     };
 
-    let args = split_simple_args(trimmed);
+    let mut args = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        split_simple_args(trimmed)
+    };
+    // Join multi-word application alias queries (e.g. `download google chrome`, `download docker desktop`)
+    if feature == "download"
+        && args.len() >= 2
+        && args
+            .iter()
+            .all(|a| !a.starts_with('-') && !a.contains("://") && !a.contains('\\') && !a.contains('/') && !a.contains('.'))
+    {
+        args = vec![args.join(" ")];
+    }
     let quoted_args: Vec<String> = args.iter().map(|a| quote_shell_arg(a, shell_id)).collect();
-    let args_tail = quoted_args.join(" ");
+    let args_tail = if quoted_args.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", quoted_args.join(" "))
+    };
     let root_clean = clean_windows_path(&root.to_string_lossy());
     let shell_lower = shell_id.to_lowercase();
 
     let pty_cmd = if shell_lower == "powershell" || shell_lower == "pwsh" {
         let py_q = quote_shell_arg(&py, shell_id);
-        let root_py = root_clean.replace('\\', "/").replace('\'', "''");
+        let root_py = escape_python_sq(&root_clean.replace('\\', "/"));
         format!(
-            "& {py_q} -X utf8 -c \"import sys; sys.path.insert(0, '{root_py}'); from core.native_commands import main; raise SystemExit(main())\" {feature} {args_tail}"
+            "& {py_q} -X utf8 -c \"import sys; sys.path.insert(0, '{root_py}'); from core.native_commands import main; raise SystemExit(main())\" {feature}{args_tail}"
         )
     } else if shell_lower == "cmd" {
         let py_q = format!("\"{}\"", py.replace('"', ""));
-        let root_py = root_clean.replace('\\', "/").replace('"', "");
+        let root_py = escape_python_sq(&root_clean.replace('\\', "/")).replace('"', "");
         format!(
-            "{py_q} -X utf8 -c \"import sys; sys.path.insert(0, '{root_py}'); from core.native_commands import main; raise SystemExit(main())\" {feature} {args_tail}"
+            "{py_q} -X utf8 -c \"import sys; sys.path.insert(0, '{root_py}'); from core.native_commands import main; raise SystemExit(main())\" {feature}{args_tail}"
         )
     } else if shell_lower == "wsl" || shell_lower.starts_with("wsl:") {
-        let wsl_root = windows_to_posix_path(&root_clean, true).replace('\'', "");
+        let wsl_root = escape_python_sq(&windows_to_posix_path(&root_clean, true));
         format!(
-            "python3 -X utf8 -c \"import sys; sys.path.insert(0, '{wsl_root}'); from core.native_commands import main; raise SystemExit(main())\" {feature} {args_tail}"
+            "python3 -X utf8 -c \"import sys; sys.path.insert(0, '{wsl_root}'); from core.native_commands import main; raise SystemExit(main())\" {feature}{args_tail}"
         )
     } else {
-        let posix_py = windows_to_posix_path(&py, false);
-        let posix_root = windows_to_posix_path(&root_clean, false).replace('\'', "");
-        let py_q = quote_shell_arg(&posix_py, shell_id);
+        // Git Bash / native MSYS shell running Windows python.exe:
+        // shell command uses MSYS path for executable, but Windows Python needs a Windows sys.path!
+        let exe_for_shell = if cfg!(windows) {
+            windows_to_posix_path(&py, false)
+        } else {
+            py.clone()
+        };
+        let sys_root = escape_python_sq(&root_clean.replace('\\', "/"));
+        let py_q = quote_shell_arg(&exe_for_shell, shell_id);
         format!(
-            "{py_q} -X utf8 -c \"import sys; sys.path.insert(0, '{posix_root}'); from core.native_commands import main; raise SystemExit(main())\" {feature} {args_tail}"
+            "{py_q} -X utf8 -c \"import sys; sys.path.insert(0, '{sys_root}'); from core.native_commands import main; raise SystemExit(main())\" {feature}{args_tail}"
         )
     };
 
@@ -1142,10 +1194,15 @@ fn format_flush_command(raw_cmd: &str, shell_id: &str, out_path: &Path) -> Strin
     if lower == "cmd" {
         return "ns_out".to_string();
     }
-    if lower == "wsl" {
+    if lower == "wsl" || lower.starts_with("wsl:") {
         let raw = clean_windows_path(&out_path.to_string_lossy());
         let posix = windows_to_posix_path(&raw, true).replace('\'', "'\\''");
         return format!("cat '{posix}' && rm -f '{posix}'");
+    }
+    if lower == "zsh" {
+        let raw = clean_windows_path(&out_path.to_string_lossy());
+        let safe = raw.replace('\'', "'\\''");
+        return format!("cat '{safe}' && rm -f '{safe}'");
     }
     let single_line: String = raw_cmd
         .chars()
@@ -1155,8 +1212,10 @@ fn format_flush_command(raw_cmd: &str, shell_id: &str, out_path: &Path) -> Strin
 }
 
 fn render_help_card() -> String {
-    to_crlf(
-        "\x1b[1;36mNeuroShell Terminal v5.19.0 — Built-in Command Reference\x1b[0m\n\
+    to_crlf(concat!(
+        "\x1b[1;36mNeuroShell Terminal v",
+        env!("CARGO_PKG_VERSION"),
+        " — Built-in Command Reference\x1b[0m\n\
 \x1b[1mNavigation & Bookmarks\x1b[0m\n\
   \x1b[36mz <query>\x1b[0m        Smart jump (e.g. \x1b[90mz desk\x1b[0m)\n\
   \x1b[36mgoto / go to\x1b[0m     Jump to folder (e.g. \x1b[90mgo to desktop directory\x1b[0m)\n\
@@ -1176,7 +1235,7 @@ fn render_help_card() -> String {
 \x1b[1mKeys & Live AI\x1b[0m\n\
   \x1b[36mCtrl+Space\x1b[0m AI Bar • \x1b[36mF1 / Ctrl+Shift+P\x1b[0m Palette • \x1b[36mCtrl+Shift+M\x1b[0m Live Monitor\n\
   \x1b[36mCtrl+Shift+D/E\x1b[0m Split • \x1b[36mCtrl+Shift+F\x1b[0m Search • \x1b[36mAlt+Y\x1b[0m Error Fix",
-    )
+    ))
 }
 
 fn render_status_card(cwd: &Path, shell_id: &str, t: &TelemetrySnapshot) -> String {
@@ -1241,7 +1300,34 @@ fn save_store(path: &Path, store: &DesktopNavStore) -> Result<(), String> {
 }
 
 fn clean_windows_path(s: &str) -> String {
-    s.strip_prefix(r"\\?\").unwrap_or(s).to_string()
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(s);
+    if cfg!(windows) {
+        let bytes = trimmed.as_bytes();
+        let after = if let Some(rest) = trimmed.strip_prefix("/cygdrive/") {
+            rest
+        } else {
+            trimmed.strip_prefix('/').unwrap_or("")
+        };
+        let ab = after.as_bytes();
+        if !after.is_empty()
+            && ab[0].is_ascii_alphabetic()
+            && (ab.len() == 1 || ab[1] == b'/')
+            && (bytes.len() > 2 && (bytes[1] != b':' || trimmed.starts_with('/')))
+        {
+            let drive = (ab[0] as char).to_ascii_uppercase();
+            let rest_path = if ab.len() > 2 {
+                after[2..].replace('/', "\\")
+            } else {
+                String::new()
+            };
+            return if rest_path.is_empty() {
+                format!("{drive}:\\")
+            } else {
+                format!("{drive}:\\{rest_path}")
+            };
+        }
+    }
+    trimmed.to_string()
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -1462,6 +1548,44 @@ mod tests {
             Some(v) => std::env::set_var("NEUROSHELL_HOME", v),
             None => std::env::remove_var("NEUROSHELL_HOME"),
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn msys_path_bookmarks_and_download_multiword_normalization() {
+        let (eng, base) = temp_engine("msys_bm");
+        let t = TelemetrySnapshot::default();
+
+        // MSYS /c/... style CWD should normalize cleanly into Windows path when on Windows
+        let norm_cwd = clean_windows_path("/c/Users/Public");
+        if cfg!(windows) {
+            assert_eq!(norm_cwd, r"C:\Users\Public");
+        }
+
+        // Bookmarks: case-insensitive removal and `mark list` alias
+        let add = eng.execute("mark DevDir", &base.to_string_lossy(), "powershell", None, &t);
+        assert!(add.handled);
+        let list = eng.execute("mark list", &base.to_string_lossy(), "powershell", None, &t);
+        assert!(list.handled);
+        assert!(list.terminal_output.as_deref().unwrap_or("").contains("DevDir"));
+
+        let del = eng.execute("bm rm devdir", &base.to_string_lossy(), "powershell", None, &t);
+        assert!(del.handled);
+        assert!(del.terminal_output.as_deref().unwrap_or("").contains("Removed bookmark"));
+
+        // Multi-word download app alias stays joined as one quoted argument
+        let prev_home = std::env::var("NEUROSHELL_HOME").ok();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        std::env::set_var("NEUROSHELL_HOME", repo_root);
+        let dl_chrome = eng.execute("download google chrome", &base.to_string_lossy(), "powershell", None, &t);
+        assert!(dl_chrome.handled);
+        let cmd_out = dl_chrome.pty_command.as_deref().unwrap_or("");
+        assert!(cmd_out.contains("'google chrome'") || cmd_out.contains("\"google chrome\""));
+        match prev_home {
+            Some(v) => std::env::set_var("NEUROSHELL_HOME", v),
+            None => std::env::remove_var("NEUROSHELL_HOME"),
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

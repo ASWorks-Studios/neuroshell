@@ -178,13 +178,17 @@ class TestPlainEnglishTranslationSynthesis:
 
     def test_translate_polyglot_run_intents(self, translator):
         res1 = translator.translate("run main.cpp")
-        assert res1.command == "run main.cpp"
+        assert "operations.code_runner" in res1.command
+        assert "main.cpp" in res1.command
 
         res2 = translator.translate("compile and run solution.cpp")
-        assert res2.command == "run solution.cpp"
+        assert "operations.code_runner" in res2.command
+        assert "solution.cpp" in res2.command
 
         res3 = translator.translate("run App.java")
-        assert res3.command == "run App.java"
+        assert "operations.code_runner" in res3.command
+        assert "App.java" in res3.command
 
         res4 = translator.translate("execute main.rs")
-        assert res4.command == "run main.rs"
+        assert "operations.code_runner" in res4.command
+        assert "main.rs" in res4.command

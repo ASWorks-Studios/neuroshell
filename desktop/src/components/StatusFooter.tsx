@@ -171,12 +171,17 @@ export const StatusFooter: React.FC<StatusFooterProps> = ({
             phase === "downloading_runtime";
           const isVerify = phase === "verifying";
           const isErr = phase === "error";
+          const modelsMissingAfterSetup =
+            phase === "ready" &&
+            ipcStatus.connected &&
+            (ipcStatus.model_state === "missing" || ipcStatus.tier1_ready === false);
           const isLoading =
-            phase === "loading" ||
-            phase === "checking" ||
-            !ipcStatus.connected ||
-            ipcStatus.model_state === "loading" ||
-            (phase !== "ready" && (ipcStatus.model_state === "missing" || ipcStatus.tier1_ready === false));
+            !isErr &&
+            (phase === "loading" ||
+              phase === "checking" ||
+              (!ipcStatus.connected && phase !== "ready") ||
+              ipcStatus.model_state === "loading");
+          const isWarmingOffline = !isErr && !isLoading && !ipcStatus.connected && phase === "ready";
           const showToastOnClick = isDl || isVerify || isErr || (isLoading && modelStatus?.is_first_setup);
 
           let label = "AI: Local Ready";
@@ -200,6 +205,12 @@ export const StatusFooter: React.FC<StatusFooterProps> = ({
           } else if (isLoading) {
             label = "AI: Model Loading...";
             icon = <Loader2 size={11} className="ns-spin" style={{ color: "var(--accent)" }} />;
+          } else if (isWarmingOffline) {
+            label = "AI: Engine Warming...";
+            icon = <Loader2 size={11} className="ns-spin" style={{ color: "var(--warn)" }} />;
+          } else if (modelsMissingAfterSetup) {
+            label = "AI: Rule Engine";
+            icon = <Sparkles size={11} style={{ color: "var(--warn)" }} />;
           }
 
           return (

@@ -6,6 +6,14 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [5.20.0] — 2026-12-05
+
+### Fixed & Improved
+- **Native Win32 Clipboard & Single-Paste Fix (`desktop/src-tauri/src/lib.rs`, `desktop/src/components/TerminalPane.tsx`):** Added native Win32 `CF_UNICODETEXT` clipboard commands (`read_clipboard` / `write_clipboard`), eliminating WebView2 clipboard permission stalls, duplicate Ctrl+V / native DOM paste triggers, and unwanted auto-execution on copied single-line trailing newlines.
+- **Capture-Phase `Escape` & Overlay Responsiveness (`desktop/src/components/TerminalPane.tsx`, `desktop/src/App.tsx`):** Intercepted `Escape`, `Ctrl+Space`, and overlay shortcuts in capture phase (while respecting open modal backdrops) so `xterm.js` no longer swallows overlay dismissals or leaks `\x1b`; routed Confirm Bar built-in/slash execution cleanly through `execute_builtin`; prevented shortcuts from hijacking active inputs and fixed drawer resize clamping & AI footer status accuracy.
+- **Cross-Shell Translation, MSYS/WSL & Pager Hardening:** Propagated shell dialect (`powershell`, `pwsh`, `cmd`, `bash`, `wsl:*`, `zsh`) consistently across `smart_open`, `translator`, `action_contract`, `local_slm`, `explainer`, and `error_fixer`; normalized MSYS `/c/...`, WSL `/mnt/c/...`, and container `/home/...` paths in IPC/ConPTY/built-ins; added ConPTY ANSI navigation support to `TerminalPager`, IPv6 listener inspection in `telemetry.rs`, and Python 3.10–3.12 packaging script compatibility.
+- **Rebuilt Windows Release Installer & Portable Archive:** Freshly compiled `NeuroShellTerminal.exe`, C++20 `NeuroShell.exe`, staged Python 3.12 runtime, `NeuroShell-Terminal-Setup-5.20.0-x64.exe`, `NeuroShellTerminal-5.20.0-win-x64-portable.zip`, and release checksums.
+
 ## [5.19.0] — 2026-12-01
 
 ### Added

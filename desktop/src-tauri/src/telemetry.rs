@@ -58,12 +58,13 @@ pub struct TelemetrySnapshot {
 
 #[cfg(windows)]
 fn collect_open_ports(pid_names: &HashMap<u32, String>) -> Vec<OpenPortSnapshot> {
-    use std::net::Ipv4Addr;
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-        MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
-        UDP_TABLE_OWNER_PID,
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
+        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID,
+        MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
     };
 
     let mut ports = Vec::new();
@@ -103,6 +104,51 @@ fn collect_open_ports(pid_names: &HashMap<u32, String>) -> Vec<OpenPortSnapshot>
                         .unwrap_or_else(|| format!("PID {pid}"));
                     ports.push(OpenPortSnapshot {
                         protocol: "TCP".into(),
+                        local_addr: addr,
+                        port,
+                        pid,
+                        process_name: proc_name,
+                        state: "LISTEN".into(),
+                    });
+                }
+            }
+        }
+
+        // TCP listeners (IPv6)
+        let mut size6: u32 = 0;
+        let _ = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size6,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        );
+        if size6 > 0 {
+            let mut buf = vec![0u8; size6 as usize];
+            if GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut size6,
+                0,
+                AF_INET6 as u32,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            ) == 0
+            {
+                let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+                let count = table.dwNumEntries as usize;
+                let rows_ptr = table.table.as_ptr() as *const MIB_TCP6ROW_OWNER_PID;
+                for i in 0..count {
+                    let row = &*rows_ptr.add(i);
+                    let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                    let addr = format!("[{}]", Ipv6Addr::from(row.ucLocalAddr));
+                    let pid = row.dwOwningPid;
+                    let proc_name = pid_names
+                        .get(&pid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("PID {pid}"));
+                    ports.push(OpenPortSnapshot {
+                        protocol: "TCP6".into(),
                         local_addr: addr,
                         port,
                         pid,
@@ -157,9 +203,54 @@ fn collect_open_ports(pid_names: &HashMap<u32, String>) -> Vec<OpenPortSnapshot>
                 }
             }
         }
+
+        // UDP listeners (IPv6)
+        let mut usize_b6: u32 = 0;
+        let _ = GetExtendedUdpTable(
+            std::ptr::null_mut(),
+            &mut usize_b6,
+            0,
+            AF_INET6 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+        if usize_b6 > 0 {
+            let mut buf = vec![0u8; usize_b6 as usize];
+            if GetExtendedUdpTable(
+                buf.as_mut_ptr() as *mut _,
+                &mut usize_b6,
+                0,
+                AF_INET6 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            ) == 0
+            {
+                let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
+                let count = table.dwNumEntries as usize;
+                let rows_ptr = table.table.as_ptr() as *const MIB_UDP6ROW_OWNER_PID;
+                for i in 0..count {
+                    let row = &*rows_ptr.add(i);
+                    let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                    let addr = format!("[{}]", Ipv6Addr::from(row.ucLocalAddr));
+                    let pid = row.dwOwningPid;
+                    let proc_name = pid_names
+                        .get(&pid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("PID {pid}"));
+                    ports.push(OpenPortSnapshot {
+                        protocol: "UDP6".into(),
+                        local_addr: addr,
+                        port,
+                        pid,
+                        process_name: proc_name,
+                        state: "OPEN".into(),
+                    });
+                }
+            }
+        }
     }
     ports.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.protocol.cmp(&b.protocol)));
-    ports.truncate(64);
+    ports.truncate(128);
     ports
 }
 
@@ -354,7 +445,17 @@ pub fn kill_process_by_pid(pid: u32) -> Result<(), String> {
 }
 
 pub fn read_git_branch(cwd: &str) -> String {
-    let mut cur = Path::new(cwd);
+    let mut normalized = cwd.trim().to_string();
+    if cfg!(windows) && normalized.starts_with('/') {
+        let after = normalized.strip_prefix("/cygdrive/").or_else(|| normalized.strip_prefix('/')).unwrap_or("");
+        let ab = after.as_bytes();
+        if !after.is_empty() && ab[0].is_ascii_alphabetic() && (ab.len() == 1 || ab[1] == b'/') {
+            let d = (ab[0] as char).to_ascii_uppercase();
+            let rest = if ab.len() > 2 { after[2..].replace('/', "\\") } else { String::new() };
+            normalized = if rest.is_empty() { format!("{d}:\\") } else { format!("{d}:\\{rest}") };
+        }
+    }
+    let mut cur = Path::new(&normalized);
     loop {
         let head = cur.join(".git").join("HEAD");
         if head.is_file() {
@@ -395,8 +496,18 @@ mod tests {
         let mut sys = System::new_all();
         sys.refresh_memory();
         assert!(sys.total_memory() > 0);
+        // Bind an ephemeral IPv6 loopback listener so AF_INET6 collection is also verified
+        let listener = std::net::TcpListener::bind("[::1]:0").ok();
+        let bound_v6_port = listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.port());
         let ports = collect_open_ports(&HashMap::new());
-        // Should return cleanly without panicking regardless of listener count
-        let _count = ports.len();
+        if let Some(p) = bound_v6_port {
+            assert!(
+                ports.iter().any(|info| info.port == p && info.protocol.starts_with("TCP")),
+                "Expected bound IPv6 listener on port {p} in collected ports"
+            );
+        } else {
+            let _count = ports.len();
+        }
+        drop(listener);
     }
 }
