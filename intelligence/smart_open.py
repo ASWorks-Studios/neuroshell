@@ -801,11 +801,54 @@ class SmartOpenEngine:
             except Exception:
                 pass
 
-        if target_lower in ("github repos", "my github repos", "mine github repos", "my repos", "mine repos", "github repositories", "my repositories"):
+        if target_lower in ("github orgs", "my github orgs", "mine github orgs", "github organizations", "my github organizations", "my organizations", "organizations", "orgs"):
             try:
+                from core.python_runtime import module_command
                 from operations.github_access import get_cached_github_identity
                 gh_id = get_cached_github_identity()
                 if gh_id.cli_installed:
+                    return OpenResult(
+                        command=module_command("operations.github_access", ["orgs"], self._effective_dialect()),
+                        explanation="List your GitHub organizations",
+                        target_type="cli",
+                        confidence=0.98,
+                    )
+                return OpenResult(
+                    command=self._url_open_cmd("https://github.com/settings/organizations"),
+                    explanation="Open GitHub Organizations settings in default browser",
+                    target_type="url",
+                    confidence=0.95,
+                )
+            except Exception:
+                pass
+
+        if target_lower in (
+            "github repos", "my github repos", "mine github repos", "my repos", "mine repos",
+            "github repositories", "my repositories", "my all github repos", "all my github repos",
+            "all github repos", "all my repos", "my org repos", "organization repos",
+            "my organization repos", "org repos", "github org repos",
+        ):
+            try:
+                from core.python_runtime import module_command
+                from operations.github_access import get_cached_github_identity
+                gh_id = get_cached_github_identity()
+                orgs_only = "org" in target_lower
+                if gh_id.cli_installed:
+                    orgs = getattr(gh_id, "organizations", None) or []
+                    if orgs_only:
+                        return OpenResult(
+                            command=module_command("operations.github_access", ["repos", "--orgs"], self._effective_dialect()),
+                            explanation="List GitHub repositories across your organizations",
+                            target_type="cli",
+                            confidence=0.98,
+                        )
+                    if orgs or "all " in target_lower:
+                        return OpenResult(
+                            command=module_command("operations.github_access", ["repos"], self._effective_dialect()),
+                            explanation="List GitHub repositories across personal account and organizations",
+                            target_type="cli",
+                            confidence=0.98,
+                        )
                     return OpenResult(
                         command="gh repo list --limit 15",
                         explanation=f"List repositories for @{gh_id.username or 'authenticated user'} using GitHub CLI",
@@ -821,6 +864,32 @@ class SmartOpenEngine:
                         target_type="url",
                         confidence=0.95,
                         alternatives=[gh_id.install_command],
+                    )
+            except Exception:
+                pass
+
+        # Dynamic single-org/account GitHub launch or listing (`open asworks github`, `open asworks repos`)
+        m_org_open = re.match(r"^(?:(?:my|the)\s+)?([A-Za-z0-9][A-Za-z0-9_.\-]{1,40})\s+(?:github(?:\s+repos(?:itories)?)?|repos(?:itories)?|org)$", target_lower)
+        if m_org_open and m_org_open.group(1) not in {"my", "mine", "all", "local", "git"}:
+            try:
+                from operations.github_access import GitHubIdentityResolver, get_cached_github_identity
+                gh_id = get_cached_github_identity()
+                resolved = GitHubIdentityResolver.resolve_owner(m_org_open.group(1), gh_id)
+                if "repos" in target_lower and gh_id.cli_installed:
+                    return OpenResult(
+                        command=f"gh repo list {resolved} --limit 30",
+                        explanation=f"List GitHub repositories for {resolved}",
+                        target_type="cli",
+                        confidence=0.95,
+                    )
+                is_org = any(o.lower() == resolved.lower() for o in (getattr(gh_id, "organizations", None) or []))
+                if is_org or (gh_id.username and resolved.lower() == gh_id.username.lower()):
+                    url = f"https://github.com/{resolved}"
+                    return OpenResult(
+                        command=self._url_open_cmd(url),
+                        explanation=f"Open GitHub page for {resolved}",
+                        target_type="url",
+                        confidence=0.95,
                     )
             except Exception:
                 pass

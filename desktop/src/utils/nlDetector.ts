@@ -101,7 +101,8 @@ export function isBuiltinCommand(rawInput: string): boolean {
     lower === "read" ||
     lower === "delete" ||
     lower === "uninstall" ||
-    lower === "inspect"
+    lower === "inspect" ||
+    lower === "github"
   ) {
     return true;
   }
@@ -118,8 +119,8 @@ export function isBuiltinCommand(rawInput: string): boolean {
     return true;
   }
 
-  // 5. Native Polyglot Runner, Downloader, README/Markdown, Deleter, Uninstaller, Pager
-  if (/^(?:run|download|dl|read|readme|delete|uninstall|inspect)\s+\S+/i.test(s)) {
+  // 5. Native Polyglot Runner, Downloader, README/Markdown, Deleter, Uninstaller, Pager, GitHub navigator
+  if (/^(?:github\s+(?:repos?|orgs?|org-repos|readme|status)(?:\s|$)|(?:run|download|dl|read|readme|delete|uninstall|inspect)\s+\S+)/i.test(s)) {
     const isUrlDl = /^(?:download|dl)\s+https?:\/\/\S+(?:\s+\S+)?$/i.test(s) && !/[|><;`]/.test(s);
     if (!isUrlDl && /[|><;&`]/.test(s)) return false;
 

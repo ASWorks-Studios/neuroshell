@@ -199,9 +199,9 @@ impl BuiltinEngine {
             return self.render_specs(telemetry, &cwd);
         }
 
-        // 8. Native Python Feature Suite (run, download/dl, read, delete, uninstall, inspect) & GitHub readme
+        // 8. Native Python Feature Suite (run, download/dl, read, delete, uninstall, inspect, github) & GitHub readme
         if head_lower == "readme" {
-            return handle_readme_builtin(rest);
+            return handle_readme_builtin(rest, shell_id);
         }
         let native_feature = match head_lower.as_str() {
             "run" => Some("run"),
@@ -210,6 +210,7 @@ impl BuiltinEngine {
             "delete" => Some("delete"),
             "uninstall" => Some("uninstall"),
             "inspect" => Some("inspect"),
+            "github" => Some("github"),
             _ => None,
         };
         if let Some(feat) = native_feature {
@@ -965,34 +966,7 @@ fn is_web_destination(target: &str) -> bool {
         || low.ends_with(".io")
 }
 
-fn resolve_gh_user() -> Option<String> {
-    let mut candidates = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        candidates.push(PathBuf::from(appdata).join("GitHub CLI").join("hosts.yml"));
-    }
-    candidates.push(home_dir().join(".config").join("gh").join("hosts.yml"));
-
-    for path in candidates {
-        if let Ok(content) = fs::read_to_string(&path) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("user:") {
-                    let user = rest.trim().trim_matches('"').trim_matches('\'').to_string();
-                    if !user.is_empty()
-                        && user
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-                    {
-                        return Some(user);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn handle_readme_builtin(rest: &str) -> BuiltinExecResult {
+fn handle_readme_builtin(rest: &str, shell_id: &str) -> BuiltinExecResult {
     let mut web = false;
     let mut repo_arg: Option<String> = None;
     for tok in rest.split_whitespace() {
@@ -1009,27 +983,32 @@ fn handle_readme_builtin(rest: &str) -> BuiltinExecResult {
         }
         repo_arg = Some(tok.to_string());
     }
-    let resolved_target = match repo_arg {
-        None => String::new(),
-        Some(r) if r.contains('/') => format!(" {r}"),
-        Some(r) => match resolve_gh_user() {
-            Some(owner) => format!(" {owner}/{r}"),
-            None => {
-                return BuiltinExecResult {
-                    handled: true,
-                    terminal_output: Some(to_crlf(&format!(
-                        "\x1b[33mSpecify owner/repo:\x1b[0m \x1b[36mreadme owner/{r}\x1b[0m"
-                    ))),
-                    ..Default::default()
-                };
+    match repo_arg {
+        None => {
+            let web_flag = if web { " --web" } else { "" };
+            BuiltinExecResult {
+                handled: true,
+                pty_command: Some(format!("gh repo view{web_flag}")),
+                ..Default::default()
             }
-        },
-    };
-    let web_flag = if web { " --web" } else { "" };
-    BuiltinExecResult {
-        handled: true,
-        pty_command: Some(format!("gh repo view{resolved_target}{web_flag}")),
-        ..Default::default()
+        }
+        Some(r) if r.contains('/') => {
+            let web_flag = if web { " --web" } else { "" };
+            BuiltinExecResult {
+                handled: true,
+                pty_command: Some(format!("gh repo view {r}{web_flag}")),
+                ..Default::default()
+            }
+        }
+        Some(r) => {
+            // Bare repo name without owner/ -> dynamically search user account + joined GitHub organizations
+            let py_rest = if web {
+                format!("readme {r} -w")
+            } else {
+                format!("readme {r}")
+            };
+            handle_native_python_feature("github", &py_rest, shell_id)
+        }
     }
 }
 
@@ -1098,7 +1077,7 @@ fn escape_python_sq(s: &str) -> String {
 
 fn handle_native_python_feature(feature: &str, rest: &str, shell_id: &str) -> BuiltinExecResult {
     let trimmed = rest.trim();
-    if trimmed.is_empty() && feature != "uninstall" {
+    if trimmed.is_empty() && !matches!(feature, "uninstall" | "github") {
         return BuiltinExecResult {
             handled: true,
             terminal_output: Some(to_crlf(&format!(
@@ -1225,7 +1204,8 @@ fn render_help_card() -> String {
 \x1b[1mCode, Downloads & GitHub\x1b[0m\n\
   \x1b[36mrun <file>\x1b[0m       Compile & run 17+ languages (py, cpp, java, rs, go, ts)\n\
   \x1b[36mdownload <url|app>\x1b[0m Resumable SHA-256 download or winget/brew install (\x1b[36mdl\x1b[0m)\n\
-  \x1b[36mreadme [repo]\x1b[0m    View GitHub README (\x1b[90mreadme EPL\x1b[0m, \x1b[90mreadme torvalds/linux -w\x1b[0m)\n\
+  \x1b[36mreadme [repo]\x1b[0m    View GitHub README (searches your user + orgs)\n\
+  \x1b[36mgithub repos/orgs\x1b[0m List all personal + org repos, or \x1b[90mgithub repos <org>\x1b[0m\n\
   \x1b[36mread / inspect\x1b[0m   Styled Markdown viewer or scrollable pager\n\
   \x1b[36mdelete / uninstall\x1b[0m Safe recycle-bin delete or package uninstaller\n\
 \x1b[1mSystem & Slash Commands\x1b[0m\n\
@@ -1530,10 +1510,18 @@ mod tests {
         assert!(rm.handled);
         assert_eq!(rm.pty_command.as_deref(), Some("gh repo view torvalds/linux --web"));
 
-        // Native code runner / downloader builtins construct valid PTY commands when run from repo or with NEUROSHELL_HOME
+        // Bare 'readme <repo>' routes dynamically across user + organizations via core.native_commands github
         let prev_home = std::env::var("NEUROSHELL_HOME").ok();
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
         std::env::set_var("NEUROSHELL_HOME", repo_root);
+
+        let rm_bare = eng.execute("readme neuroshell", &base.to_string_lossy(), "powershell", None, &t);
+        assert!(rm_bare.handled);
+        assert!(rm_bare.pty_command.as_deref().unwrap_or("").contains("github readme neuroshell"));
+
+        let gh_repos = eng.execute("github repos", &base.to_string_lossy(), "powershell", None, &t);
+        assert!(gh_repos.handled);
+        assert!(gh_repos.pty_command.as_deref().unwrap_or("").contains("github repos"));
 
         let run_res = eng.execute("run app.cpp", &base.to_string_lossy(), "powershell", None, &t);
         assert!(run_res.handled);

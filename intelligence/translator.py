@@ -1556,8 +1556,18 @@ class Translator:
             (r"(?:clone|git\s+clone)\s+(https?://\S+)", lambda g: self._build_cmd(["git", "clone", g[0]])),
             # GitHub profile dynamic resolution
             (r"(?:show|open|view|display)\s+(?:mine|my)\s+github\s+profile\s*$", lambda g: self._build_github_profile_cmd(is_windows)),
-            # GitHub repos listing
-            (r"(?:show|list|view|display)\s+(?:all\s+)?(?:mine|my|github)\s+repos(?:itories)?\s*$", lambda g: self._build_github_repos_cmd(is_windows)),
+            # GitHub organizations discovery (`show my github orgs`, `list my organizations`)
+            (r"(?:show|list|view|display|get)\s+(?:all\s+)?(?:(?:my|mine)\s+)?(?:github\s+)?(?:orgs|organizations|organisations)\s*$", lambda g: self._python_feature("operations.github_access", ["orgs"]) if self._has_gh() else "gh org list"),
+            # GitHub organization repositories only (`show my org repos`, `list organization repositories`)
+            (r"(?:show|list|view|display|get)\s+(?:all\s+)?(?:(?:my|mine)\s+)?(?:github\s+)?(?:org|organization|organisation)\s+repos(?:itories)?\s*$", lambda g: self._build_github_repos_cmd(is_windows, orgs_only=True)),
+            # Specific org/user repos (`show repos in ASWorks-Studios`, `list repos for asworks`)
+            (r"(?:show|list|view|display|get)\s+(?:all\s+)?(?:github\s+)?repos(?:itories)?\s+(?:in|of|for|under|from)\s+(?:(?:my|the)\s+)?(?:(?:github\s+)?(?:org|organization|organisation)\s+)?([A-Za-z0-9][A-Za-z0-9_.\-\s]{0,60}?)\s*$", lambda g: self._build_github_repos_cmd(is_windows, owner=g[0]) if g[0].lower() not in {"github", "all", "my", "mine"} else self._build_github_repos_cmd(is_windows)),
+            # Casual `<owner> repos` (`show asworks repos`, `list abneeshsingh21 github repos`)
+            (r"(?:show|list|view|display|get)\s+(?:(?:my|mine|the)\s+)?([A-Za-z0-9][A-Za-z0-9_.\-]{1,40})\s+(?:github\s+)?repos(?:itories)?\s*$", lambda g: self._build_github_repos_cmd(is_windows, owner=g[0]) if g[0].lower() not in {"my", "mine", "all", "github", "local", "git", "remote", "org", "organization", "organisation"} else self._build_github_repos_cmd(is_windows, orgs_only=g[0].lower() in {"org", "organization", "organisation"})),
+            # All GitHub repos across personal + orgs (`show my all github repos`, `show all my repos`, `show github repos`)
+            (r"(?:show|list|view|display|get)\s+(?:(?:all|my|mine|personal|and|github|repos?|repositories)\s+)*repos(?:itories)?\s*$", lambda g: self._build_github_repos_cmd(is_windows)),
+            # GitHub README lookup across personal & orgs (`read readme of neuroshell`, `show readme for owner/repo`)
+            (r"(?:show|read|view|display|open)\s+(?:the\s+)?readme\s+(?:of|for|in)\s+([A-Za-z0-9_.\-/]+)\s*$", lambda g: self._python_feature("operations.github_access", ["readme", g[0]])),
             # GitHub PRs
             (r"(?:show|list|view)\s+(?:mine|my)\s+(?:prs|pull\s+requests)\s*$", lambda g: "gh pr list" if self._has_gh() else None),
             # GitHub Issues
@@ -1722,15 +1732,26 @@ class Translator:
                 cmd = self._build_cmd(["git", "checkout", target])
                 return ok(cmd, f"Switch git branch to '{target}'")
 
-        # 3. GitHub user profile / repository page in browser ("go to torvalds github", "open torvalds/linux on github")
+        # 3. GitHub user / organization page in browser ("go to torvalds github", "open asworks github")
         gh_prof = re.fullmatch(
-            r"(?:go\s+to|open|visit)\s+([A-Za-z0-9-]+)(?:'s)?\s+github(?:\s+profile)?",
+            r"(?:go\s+to|open|visit)\s+([A-Za-z0-9_-]+)(?:'s)?\s+github(?:\s+profile)?",
             user_input,
             re.I,
         )
-        if gh_prof:
-            user = gh_prof.group(1)
-            url = f"https://github.com/{user}"
+        if gh_prof and gh_prof.group(1).lower() not in {
+            "my", "mine", "all", "our", "org", "orgs", "organization", "organizations", "company",
+        }:
+            raw_owner = gh_prof.group(1)
+            owner = raw_owner
+            try:
+                from operations.github_access import GitHubIdentityResolver
+                gh_id = GitHubIdentityResolver.resolve(getattr(self.context, "working_directory", None))
+                resolved_owner = GitHubIdentityResolver.resolve_owner(raw_owner, identity=gh_id)
+                if resolved_owner:
+                    owner = resolved_owner
+            except Exception:
+                pass
+            url = f"https://github.com/{owner}"
             q = quote_argument(url, dialect)
             if dialect in {"powershell", "pwsh"}:
                 cmd = f"Start-Process {q}"
@@ -1742,7 +1763,7 @@ class Translator:
                 cmd = f"open {q}"
             else:
                 cmd = f"xdg-open {q}"
-            return ok(cmd, f"Open GitHub profile https://github.com/{user}")
+            return ok(cmd, f"Open GitHub page https://github.com/{owner}")
 
         gh_repo_web = re.fullmatch(
             r"(?:go\s+to|open|visit)\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s+(?:on\s+)?github",
@@ -1755,8 +1776,8 @@ class Translator:
 
         # 4. GitHub README / local README viewer
         rm_m = re.fullmatch(
-            r"(?:open|show|view|read|display)\s+(?:the\s+)?(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+)\s+)?readme"
-            r"(?:\s+(?:of|for)\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+))?"
+            r"(?:open|show|view|read|display)\s+(?:me\s+)?(?:the\s+)?(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+)\s+)?readme"
+            r"(?:\s+(?:of|for)\s+(?:repo(?:sitory)?\s+)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+))?"
             r"(?:\s+in\s+(?:the\s+)?(?P<browser>browser|web))?\??",
             user_input,
             re.I,
@@ -1768,17 +1789,19 @@ class Translator:
                 if cwd and (Path(cwd) / "README.md").is_file() and not in_browser:
                     return ok(self._python_feature("ui.markdown_renderer", ["README.md"]), "Render workspace README.md")
                 return self._clarify_ungrounded(user_input, "Specify a repository (e.g. 'open EPL readme' or 'gh repo view owner/repo').")
-            resolved, suggestions = self._resolve_github_repo(target)
-            if resolved:
+            t_low = target.lower()
+            screen_slug = next(
+                (s for s in self._screen_entities if "/" in s and s.split("/", 1)[1].lower() == t_low),
+                None,
+            )
+            if "/" in target or screen_slug:
+                resolved_slug = target if "/" in target else screen_slug
                 flags = " --web" if in_browser else ""
-                return ok(f"gh repo view {resolved}{flags}", f"View README for {resolved}")
-            return TranslationResult(
-                command="",
-                confidence=0.0,
-                explanation=f"Specify owner/repo for '{target}' (no GitHub user or matching repo on screen).",
-                needs_disambiguation=True,
-                disambiguation=suggestions,
-                source="clarification",
+                return ok(f"gh repo view {resolved_slug}{flags}", f"View README for {resolved_slug}")
+            args = ["readme", target] + (["--web"] if in_browser else [])
+            return ok(
+                self._python_feature("operations.github_access", args),
+                f"Fetch README for '{target}' across GitHub personal account and organizations",
             )
 
         # 5. Grounded bare repo clone ("clone zero-desktop")
@@ -1845,16 +1868,50 @@ class Translator:
             return f"open {quoted_url}"
         return f"xdg-open {quoted_url}"
 
-    def _build_github_repos_cmd(self, is_windows: bool) -> str:
+    def _build_github_repos_cmd(self, is_windows: bool, owner: str | None = None, *, orgs_only: bool = False) -> str:
+        from operations.github_access import GitHubIdentityResolver, get_cached_github_identity
+
+        dialect = self._shell()
         try:
-            from operations.github_access import get_cached_github_identity
             gh_id = get_cached_github_identity()
+        except Exception:
+            gh_id = None
+
+        if owner:
+            resolved = GitHubIdentityResolver.resolve_owner(owner, gh_id) if gh_id else owner.strip()
+            if gh_id is None or gh_id.cli_installed:
+                return self._build_cmd(["gh", "repo", "list", resolved, "--limit", "30"])
+            is_org = bool(gh_id and any(o.lower() == resolved.lower() for o in gh_id.organizations))
+            url = (
+                f"https://github.com/orgs/{resolved}/repositories"
+                if is_org
+                else f"https://github.com/{resolved}?tab=repositories"
+            )
+            quoted_url = quote_argument(url, dialect)
+            if dialect in {"powershell", "pwsh"}:
+                return f"Start-Process {quoted_url}"
+            if is_windows or dialect == "cmd":
+                return f'start "" {quoted_url}'
+            if platform.system() == "Darwin":
+                return f"open {quoted_url}"
+            return f"xdg-open {quoted_url}"
+
+        if orgs_only:
+            if gh_id is None or gh_id.cli_installed:
+                return self._python_feature("operations.github_access", ["repos", "--orgs"])
+            if gh_id.organizations:
+                url = f"https://github.com/orgs/{gh_id.organizations[0]}/repositories"
+                quoted_url = quote_argument(url, dialect)
+                return f"Start-Process {quoted_url}" if dialect in {"powershell", "pwsh"} else self._build_github_profile_cmd(is_windows)
+
+        if gh_id is not None:
             if gh_id.cli_installed:
+                if getattr(gh_id, "organizations", None):
+                    return self._python_feature("operations.github_access", ["repos"])
                 return "gh repo list --limit 15"
             if gh_id.profile_url:
                 base_url = self._validate_http_url(gh_id.profile_url)
                 url = f"{base_url}?tab=repositories"
-                dialect = self._shell()
                 quoted_url = quote_argument(url, dialect)
                 if dialect in {"powershell", "pwsh"}:
                     return f"Start-Process {quoted_url}"
@@ -1863,8 +1920,6 @@ class Translator:
                 if platform.system() == "Darwin":
                     return f"open {quoted_url}"
                 return f"xdg-open {quoted_url}"
-        except Exception:
-            pass
         return "gh repo list --limit 15"
 
     @staticmethod

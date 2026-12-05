@@ -19,6 +19,7 @@ MODULES = {
     "uninstall": "operations.uninstaller",
     "read": "ui.markdown_renderer",
     "inspect": "operations.pager",
+    "github": "operations.github_access",
 }
 TRANSFORMS = ("table", "json", "arrange")
 MAX_TRANSFORM_BYTES = 16 * 1024 * 1024  # 16 MiB cap against DoS / memory exhaustion

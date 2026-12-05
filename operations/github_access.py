@@ -10,9 +10,10 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -141,15 +142,95 @@ class GitHubAccessManager:
         return json.loads(cp.stdout or "{}")
 
     def repo_list(self, user_or_org: str | None = None, limit: int = 30) -> list[dict]:
-        """List GitHub repositories owned by authenticated user or any public user/org."""
+        """List GitHub repositories owned by authenticated user or any resolved user/org."""
         args = ["repo", "list"]
         if user_or_org:
-            args.append(self._validate_token(user_or_org, "user or organization"))
-        args += ["--limit", str(max(1, int(limit))), "--json", "nameWithOwner,isPrivate,isFork,updatedAt,description"]
+            resolved_owner = GitHubIdentityResolver.resolve_owner(user_or_org)
+            args.append(self._validate_token(resolved_owner, "user or organization"))
+        args += ["--limit", str(max(1, int(limit))), "--json", "nameWithOwner,isPrivate,isFork,updatedAt,description,primaryLanguage,url"]
         cp = self._run_gh(args)
         if cp.returncode != 0:
             raise RuntimeError((cp.stderr or cp.stdout or "failed to list repositories").strip())
         return json.loads(cp.stdout or "[]")
+
+    def org_list(self, limit: int = 50) -> list[dict]:
+        """List all GitHub organizations the authenticated user belongs to."""
+        cp = self._run_gh(["api", f"user/orgs?per_page={max(1, min(100, int(limit)))}", "--jq",
+                           "[.[] | {login: .login, description: (.description // \"\"), url: (\"https://github.com/\" + .login)}]"],
+                          timeout_s=20)
+        if cp.returncode == 0 and cp.stdout.strip():
+            try:
+                data = json.loads(cp.stdout)
+                if isinstance(data, list):
+                    return data
+            except json.JSONDecodeError:
+                pass
+        cp_cli = self._run_gh(["org", "list", "-L", str(max(1, int(limit)))], timeout_s=20)
+        if cp_cli.returncode != 0:
+            raise RuntimeError((cp_cli.stderr or cp_cli.stdout or "failed to list organizations").strip())
+        orgs: list[dict] = []
+        for line in cp_cli.stdout.splitlines():
+            login = line.strip()
+            if login and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", login):
+                orgs.append({"login": login, "description": "", "url": f"https://github.com/{login}"})
+        return orgs
+
+    def repo_list_all(self, limit: int = 100, *, orgs_only: bool = False) -> list[dict]:
+        """List repositories across the authenticated personal account AND all joined organizations."""
+        per_page = max(1, min(100, int(limit)))
+        seen: dict[str, dict] = {}
+
+        if not orgs_only:
+            cp = self._run_gh([
+                "api",
+                f"user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page={per_page}",
+                "--jq",
+                "[.[] | {nameWithOwner: .full_name, owner: .owner.login, ownerType: .owner.type, "
+                "isPrivate: .private, isFork: .fork, updatedAt: .updated_at, "
+                "description: (.description // \"\"), primaryLanguage: {name: (.language // \"\")}, url: .html_url}]",
+            ], timeout_s=30)
+            if cp.returncode == 0 and cp.stdout.strip():
+                try:
+                    for item in json.loads(cp.stdout):
+                        key = (item.get("nameWithOwner") or "").lower()
+                        if key and key not in seen:
+                            seen[key] = item
+                except json.JSONDecodeError:
+                    pass
+
+        identity = GitHubIdentityResolver.resolve(self.workspace_root)
+        owners_to_query: list[str] = []
+        if not orgs_only and identity.username:
+            owners_to_query.append(identity.username)
+        org_logins = list(identity.organizations)
+        if not org_logins:
+            try:
+                org_logins = [o["login"] for o in self.org_list() if o.get("login")]
+            except Exception:
+                org_logins = []
+        owners_to_query.extend(org_logins)
+
+        represented_owners = {
+            (item.get("owner") or item.get("nameWithOwner", "").split("/", 1)[0]).lower()
+            for item in seen.values()
+        }
+        for owner in owners_to_query:
+            if not orgs_only and owner.lower() in represented_owners and len(seen) >= limit:
+                continue
+            if orgs_only or owner.lower() not in represented_owners or not seen:
+                try:
+                    for item in self.repo_list(owner, limit=min(50, per_page)):
+                        name = item.get("nameWithOwner") or ""
+                        if not name:
+                            continue
+                        item.setdefault("owner", name.split("/", 1)[0])
+                        item.setdefault("ownerType", "Organization" if owner in org_logins else "User")
+                        seen.setdefault(name.lower(), item)
+                except Exception:
+                    continue
+
+        results = sorted(seen.values(), key=lambda r: r.get("updatedAt") or "", reverse=True)
+        return results[:max(1, int(limit))]
 
     def repo_delete(self, repo: str | None = None, force: bool = False) -> str:
         """
@@ -186,10 +267,57 @@ class GitHubAccessManager:
             raise RuntimeError((cp.stderr or cp.stdout or f"Failed to fork repository {resolved}").strip())
         return (cp.stdout or "").strip()
 
-    def repo_readme(self, repo: str) -> str:
-        """Fetch and return the README of any GitHub repository in markdown format."""
-        resolved = self._resolve_repo(repo) or repo
-        cp = self._run_gh(["repo", "view", resolved])
+    def resolve_repo_across_accounts(self, repo_or_name: str) -> str:
+        """Resolve `owner/repo` directly or search bare `<repo>` across user & joined orgs."""
+        cleaned = (repo_or_name or "").strip()
+        if not cleaned:
+            if self._default_repo:
+                return self._default_repo
+            raise ValueError("Repository name is required.")
+        if "/" in cleaned:
+            owner_part, repo_part = cleaned.split("/", 1)
+            resolved_owner = GitHubIdentityResolver.resolve_owner(owner_part)
+            return self._validate_repo(f"{resolved_owner}/{repo_part.strip()}")
+
+        short = self._validate_token(cleaned, "repository name")
+        identity = GitHubIdentityResolver.resolve(self.workspace_root)
+        candidates: list[str] = []
+        if identity.username:
+            candidates.append(f"{identity.username}/{short}")
+        for org in identity.organizations:
+            candidates.append(f"{org}/{short}")
+
+        for cand in candidates:
+            cp = self._run_gh(["repo", "view", cand, "--json", "nameWithOwner"], timeout_s=15)
+            if cp.returncode == 0 and cp.stdout.strip():
+                try:
+                    resolved = json.loads(cp.stdout).get("nameWithOwner")
+                    if resolved:
+                        return resolved
+                except json.JSONDecodeError:
+                    return cand
+
+        try:
+            for item in self.repo_list_all(limit=100):
+                nwo = item.get("nameWithOwner") or ""
+                if "/" in nwo and nwo.split("/", 1)[1].lower() == short.lower():
+                    return nwo
+        except Exception:
+            pass
+        return candidates[0] if candidates else short
+
+    def repo_readme(self, repo: str, *, web: bool = False) -> str:
+        """Fetch and return (or open in browser) the README of any personal, org, or public repo."""
+        if "/" in (repo or ""):
+            resolved = self._validate_repo(repo)
+        elif self._default_repo and not (repo or "").strip():
+            resolved = self._default_repo
+        else:
+            resolved = self.resolve_repo_across_accounts(repo)
+        args = ["repo", "view", resolved]
+        if web:
+            args.append("--web")
+        cp = self._run_gh(args)
         if cp.returncode != 0:
             raise RuntimeError((cp.stderr or cp.stdout or f"Failed to view README for {repo}").strip())
         return cp.stdout
@@ -318,16 +446,22 @@ class GitHubIdentity:
     default_repo: str | None = None
     origin_repo: str | None = None
     install_command: str = ""
+    organizations: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
+        org_line = (
+            f"\nOrganizations: {', '.join(self.organizations)}"
+            if self.organizations
+            else ""
+        )
         if self.cli_installed and self.authenticated and self.username:
             repo_info = f" | Current Repo: {self.origin_repo}" if self.origin_repo else ""
             return (
                 f"GitHub CLI: Available (Authenticated as @{self.username}{repo_info})\n"
-                f"Profile URL: {self.profile_url or f'https://github.com/{self.username}'}"
+                f"Profile URL: {self.profile_url or f'https://github.com/{self.username}'}{org_line}"
             )
         elif self.cli_installed and self.authenticated:
-            return "GitHub CLI: Available (Authenticated)\nProfile URL: https://github.com"
+            return f"GitHub CLI: Available (Authenticated)\nProfile URL: https://github.com{org_line}"
         elif self.cli_installed:
             return f"GitHub CLI: Installed ({self.cli_version or 'detected'}), but not authenticated. Run 'gh auth login' to connect your GitHub."
         elif self.username:
@@ -449,6 +583,41 @@ class GitHubIdentityResolver:
                 except Exception:
                     pass
 
+            # Dynamically discover all GitHub organizations for the authenticated account
+            if not airgapped and identity.authenticated:
+                try:
+                    from core.scope_client import require_scope
+                    require_scope('unconfined', 'GitHub organization lookup')
+                    cp_orgs = subprocess.run(
+                        [gh_path, "api", "user/orgs", "--jq", ".[].login"],
+                        cwd=str(ws),
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                    )
+                    orgs: list[str] = []
+                    if cp_orgs.returncode == 0 and cp_orgs.stdout.strip():
+                        for ln in cp_orgs.stdout.splitlines():
+                            tok = ln.strip()
+                            if tok and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", tok) and tok not in orgs:
+                                orgs.append(tok)
+                    if not orgs:
+                        cp_org_list = subprocess.run(
+                            [gh_path, "org", "list"],
+                            cwd=str(ws),
+                            capture_output=True,
+                            text=True,
+                            timeout=4,
+                        )
+                        if cp_org_list.returncode == 0 and cp_org_list.stdout.strip():
+                            for ln in cp_org_list.stdout.splitlines():
+                                tok = ln.strip()
+                                if tok and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", tok) and tok not in orgs:
+                                    orgs.append(tok)
+                    identity.organizations = orgs
+                except Exception:
+                    pass
+
         # 2. Extract git repo and user fallbacks from local workspace
         try:
             cp_remote = subprocess.run(["git", "remote", "get-url", "origin"], cwd=str(ws), capture_output=True, text=True, timeout=3)
@@ -484,6 +653,35 @@ class GitHubIdentityResolver:
             cls._last_resolved = time.monotonic()
         return identity
 
+    @classmethod
+    def resolve_owner(cls, raw_owner: str, identity: GitHubIdentity | None = None) -> str:
+        """Dynamically map casual user/org references to the canonical GitHub login without hardcoding."""
+        cleaned = (raw_owner or "").strip().lstrip("@")
+        if not cleaned:
+            return cleaned
+        ident = identity or cls.resolve()
+        low = cleaned.lower()
+        norm_q = re.sub(r"[^a-z0-9]+", "", low)
+
+        candidates: list[str] = []
+        if ident.username:
+            candidates.append(ident.username)
+        candidates.extend(ident.organizations)
+
+        for c in candidates:
+            if c.lower() == low:
+                return c
+        for c in candidates:
+            if re.sub(r"[^a-z0-9]+", "", c.lower()) == norm_q and norm_q:
+                return c
+        prefix_hits = [c for c in candidates if norm_q and re.sub(r"[^a-z0-9]+", "", c.lower()).startswith(norm_q)]
+        if len(prefix_hits) == 1:
+            return prefix_hits[0]
+        sub_hits = [c for c in candidates if norm_q and len(norm_q) >= 3 and norm_q in re.sub(r"[^a-z0-9]+", "", c.lower())]
+        if len(sub_hits) == 1:
+            return sub_hits[0]
+        return cleaned
+
 
 def get_cached_github_identity(workspace_root: Path | None = None, force_refresh: bool = False) -> GitHubIdentity:
     """Retrieve the cached GitHub environment and user identity."""
@@ -509,4 +707,111 @@ def install_github_cli() -> subprocess.CompletedProcess:
     GitHubIdentityResolver._cached_identity = None
     GitHubIdentityResolver._last_resolved = 0.0
     return res
+
+
+def _format_repo_line(r: dict, indent: str = "  ") -> str:
+    vis = "private" if r.get("isPrivate") else "public"
+    lang = ((r.get("primaryLanguage") or {}).get("name") or "").strip()
+    lang_lbl = f" [{lang}]" if lang else ""
+    desc = f" — {(r.get('description') or '').strip()}" if r.get("description") else ""
+    return f"{indent}• {r.get('nameWithOwner', ''):<36} ({vis}){lang_lbl}{desc}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for `github` built-in commands (repos across personal + orgs, orgs, readme, status)."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="github", description="NeuroShell dynamic GitHub navigator")
+    sub = parser.add_subparsers(dest="action")
+
+    p_repos = sub.add_parser("repos", help="List GitHub repositories across personal account and organizations")
+    p_repos.add_argument("owner", nargs="?", default=None, help="Optional user or organization login/alias")
+    p_repos.add_argument("--orgs", action="store_true", help="List organization repositories only")
+    p_repos.add_argument("--limit", type=int, default=60, help="Maximum repositories to display")
+
+    sub.add_parser("orgs", help="List GitHub organizations you belong to")
+
+    p_org_repos = sub.add_parser("org-repos", help="List repositories inside your GitHub organizations")
+    p_org_repos.add_argument("owner", nargs="?", default=None)
+    p_org_repos.add_argument("--limit", type=int, default=60)
+
+    p_readme = sub.add_parser("readme", help="View repository README (auto-searches personal and organization repos)")
+    p_readme.add_argument("repo", help="owner/repo or bare repository name")
+    p_readme.add_argument("-w", "--web", action="store_true", help="Open in default browser")
+
+    sub.add_parser("status", help="Show authenticated GitHub account, organizations, and workspace repo")
+
+    args = parser.parse_args(argv)
+    action = args.action or "status"
+    mgr = GitHubAccessManager(Path.cwd())
+
+    try:
+        if action == "status":
+            print(get_cached_github_identity(force_refresh=True).summary())
+            return 0
+
+        if action == "orgs":
+            ident = get_cached_github_identity(force_refresh=True)
+            orgs = mgr.org_list()
+            if not orgs:
+                print("No GitHub organizations found for the authenticated account.")
+                return 0
+            print(f"\nGitHub Organizations ({len(orgs)}) for @{ident.username or 'authenticated'}:")
+            for o in orgs:
+                desc = f" — {o['description']}" if o.get("description") else ""
+                print(f"  • {o['login']:<24} {o.get('url', '')}{desc}")
+            print(f"\nTip: run `github repos {orgs[0]['login']}` or `github repos --orgs`")
+            return 0
+
+        if action in ("repos", "org-repos"):
+            ident = get_cached_github_identity()
+            owner_arg = getattr(args, "owner", None)
+            orgs_only = action == "org-repos" or getattr(args, "orgs", False)
+            limit = max(1, int(getattr(args, "limit", 60)))
+
+            if owner_arg:
+                resolved = GitHubIdentityResolver.resolve_owner(owner_arg, ident)
+                repos = mgr.repo_list(resolved, limit=limit)
+                if not repos:
+                    print(f"No repositories found for '{resolved}'.")
+                    return 0
+                print(f"\nRepositories for {resolved} ({len(repos)}):")
+                for r in repos:
+                    print(_format_repo_line(r))
+                return 0
+
+            repos = mgr.repo_list_all(limit=limit, orgs_only=orgs_only)
+            if not repos:
+                print("No repositories found.")
+                return 0
+            grouped: dict[str, list[dict]] = {}
+            for r in repos:
+                nwo = r.get("nameWithOwner") or ""
+                owner_key = r.get("owner") or (nwo.split("/", 1)[0] if "/" in nwo else "other")
+                grouped.setdefault(owner_key, []).append(r)
+
+            scope_lbl = "Organization Repositories" if orgs_only else "All GitHub Repositories (Personal + Organizations)"
+            print(f"\n{scope_lbl} — {len(repos)} total across {len(grouped)} account(s):")
+            for owner_key, items in grouped.items():
+                kind = "Personal" if ident.username and owner_key.lower() == ident.username.lower() else "Organization"
+                print(f"\n  [{kind}: {owner_key}] ({len(items)})")
+                for r in items:
+                    print(_format_repo_line(r, indent="    "))
+            print("\nTip: `github repos <owner>` · `github orgs` · `readme <owner>/<repo>` · `readme <repo>`")
+            return 0
+
+        if action == "readme":
+            out = mgr.repo_readme(args.repo, web=bool(args.web))
+            if out:
+                print(out)
+            return 0
+    except Exception as exc:
+        print(f"GitHub error: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
