@@ -96,27 +96,7 @@ for extra in ("assets", "licenses"):
 PY
 
 PY_TAR="$WORK_DIR/python-standalone.tar.gz"
-PY_URL="$(python3 - <<'PY'
-import json, os, re, urllib.request
-pinned = os.environ.get("PYTHON_STANDALONE_URL", "").strip()
-if pinned:
-    print(pinned)
-    raise SystemExit(0)
-req = urllib.request.Request(
-    "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
-    headers={"Accept": "application/vnd.github+json", "User-Agent": "NeuroShell-Builder"},
-)
-with urllib.request.urlopen(req, timeout=30) as resp:
-    data = json.loads(resp.read().decode("utf-8"))
-pat = re.compile(r"^cpython-3\.12\.\d+\+.*-x86_64-unknown-linux-gnu-install_only_stripped\.tar\.gz$")
-for asset in data.get("assets", []):
-    name = asset.get("name", "")
-    if pat.match(name):
-        print(asset["browser_download_url"])
-        raise SystemExit(0)
-raise SystemExit("ERROR: Could not locate Python 3.12 x86_64-unknown-linux-gnu standalone archive")
-PY
-)"
+PY_URL="${PYTHON_STANDALONE_URL:-https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz}"
 echo "==> Downloading standalone Python: $PY_URL"
 curl -fsSL --retry 3 --retry-delay 2 -o "$PY_TAR" "$PY_URL"
 
