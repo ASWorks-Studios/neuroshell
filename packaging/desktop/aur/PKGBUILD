@@ -1,0 +1,29 @@
+# Maintainer: Abneesh Singh <singhabneesh250@gmail.com>
+pkgname=neuroshell-terminal-bin
+pkgver=5.20.0
+pkgrel=1
+pkgdesc="Local-first AI-assisted developer terminal with offline Dual-Engine v2 models"
+arch=('x86_64')
+url="https://github.com/ASWorks-Studios/neuroshell"
+license=('Apache-2.0')
+depends=('webkit2gtk-4.1' 'gtk3' 'python' 'python-numpy' 'unzip')
+optdepends=(
+  'wl-clipboard: Wayland clipboard support'
+  'xclip: X11 clipboard support'
+  'xsel: X11 clipboard fallback'
+  'github-cli: GitHub repo and README commands'
+)
+provides=('neuroshell-terminal')
+conflicts=('neuroshell-terminal')
+options=('!strip')
+source_x86_64=("NeuroShell-Terminal-${pkgver}-amd64.AppImage::https://github.com/ASWorks-Studios/neuroshell/releases/download/v${pkgver}/NeuroShell-Terminal-${pkgver}-amd64.AppImage"
+               "dev.neuroshell.terminal.desktop::https://raw.githubusercontent.com/ASWorks-Studios/neuroshell/v${pkgver}/packaging/desktop/linux/dev.neuroshell.terminal.desktop")
+sha256sums_x86_64=('REPLACE_AT_RELEASE'
+                   'REPLACE_AT_RELEASE')
+
+package() {
+  install -Dm755 "${srcdir}/NeuroShell-Terminal-${pkgver}-amd64.AppImage" "${pkgdir}/opt/neuroshell-terminal/neuroshell-terminal.AppImage"
+  install -dm755 "${pkgdir}/usr/bin"
+  ln -s "/opt/neuroshell-terminal/neuroshell-terminal.AppImage" "${pkgdir}/usr/bin/neuroshell-terminal"
+  install -Dm644 "${srcdir}/dev.neuroshell.terminal.desktop" "${pkgdir}/usr/share/applications/dev.neuroshell.terminal.desktop"
+}

@@ -7,8 +7,11 @@ temperature-scaled softmax, persistent corrections.
 """
 
 import hashlib
+import hmac
 import json
 import math
+import os
+import stat
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,6 +52,26 @@ def _compute_file_hash(path: Path) -> str:
     return h.hexdigest()
 
 
+def _is_safe_model_file(path: Path) -> bool:
+    """Reject symlinks, non-regular files, and untrusted ownership/permissions."""
+    try:
+        if path.is_symlink():
+            return False
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if os.name != "nt":
+            if st.st_mode & 0o002:
+                return False
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                return False
+            if (st.st_mode & 0o020) and hasattr(os, "getgid") and st.st_gid != os.getgid():
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def _safe_model_save(model, path: Path):
     """Save model with a SHA-256 sidecar file for tamper detection."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -60,38 +83,60 @@ def _safe_model_save(model, path: Path):
     # Write hash sidecar
     hash_path = path.with_suffix(".sha256")
     hash_path.write_text(_compute_file_hash(path), encoding="utf-8")
+    if os.name != "nt":
+        for p in (path, hash_path):
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
 
 
 def _safe_model_load(path: Path):
-    """Load model only if the cache is trustworthy for the current runtime.
+    """Load model only if the cache has a valid pre-existing SHA-256 sidecar.
 
-    Returns None when the file is tampered or serialized by an incompatible
-    scikit-learn version so the caller can retrain safely.
+    Returns None when the file is unverified, tampered, has unsafe permissions,
+    or was serialized by an incompatible scikit-learn version so the caller can
+    retrain or fall back safely without executing untrusted pickle payloads.
     """
+    import logging
+    logger = logging.getLogger("neuroshell.nlp")
+
+    if not _is_safe_model_file(path):
+        logger.error("Refusing to load model from unsafe file or symlink: %s", path)
+        return None
+
     hash_path = path.with_suffix(".sha256")
-    if hash_path.exists():
+    if not hash_path.exists() or not _is_safe_model_file(hash_path):
+        logger.warning(
+            "Model SHA-256 sidecar missing or unsafe for %s — refusing to unpickle unverified file.",
+            path,
+        )
+        return None
+
+    try:
         expected = hash_path.read_text(encoding="utf-8").strip()
-        actual = _compute_file_hash(path)
-        if actual != expected:
-            import logging
-            logging.getLogger("neuroshell.nlp").error(
-                "Model file hash mismatch — possible tampering! Rejecting load. "
-                "Delete %s to retrain.", path
-            )
-            return None  # Caller will retrain
-    else:
-        # Legacy model file without sidecar: generate sidecar on load
-        try:
-            hash_path.write_text(_compute_file_hash(path), encoding="utf-8")
-        except OSError:
-            pass
+    except OSError:
+        logger.error("Unable to read model hash sidecar %s — rejecting load.", hash_path)
+        return None
+
+    if not expected:
+        logger.error("Empty model hash sidecar %s — rejecting load.", hash_path)
+        return None
+
+    actual = _compute_file_hash(path)
+    if not hmac.compare_digest(actual, expected):
+        logger.error(
+            "Model file hash mismatch — possible tampering! Rejecting load. "
+            "Delete %s to retrain.", path
+        )
+        return None  # Caller will retrain
 
     if HAS_JOBLIB:
         load_fn = joblib.load
     else:
         def load_fn(target_path: Path):
             with open(target_path, "rb") as f:
-                return pickle.load(f)  # noqa: S301 — gated by hash check above
+                return pickle.load(f)  # noqa: S301 — gated by verified sidecar hash above
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

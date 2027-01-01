@@ -139,7 +139,7 @@ exclude_lines  = [
 # ─── Ruff Linter ──────────────────────────────────────────────────────────────
 [tool.ruff]
 line-length = 110
-target-version = "py310"
+target-version = "py311"
 exclude = ["dist", "build", ".venv", "tests"]
 
 [tool.ruff.lint]

@@ -22,6 +22,7 @@ jobs:
     env:
       NEUROSHELL_MODEL_BUNDLE_URL: ${{ vars.NEUROSHELL_MODEL_BUNDLE_URL }}
       NEUROSHELL_MODEL_BUNDLE_SHA256: ${{ vars.NEUROSHELL_MODEL_BUNDLE_SHA256 }}
+      NEUROSHELL_UPDATE_PUBKEY: ${{ vars.NEUROSHELL_RELEASE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -133,7 +134,7 @@ jobs:
           for name in sorted(p.name for p in out.iterdir() if p.is_file() and p.suffix in ('.zip', '.vsix')):
               with (out/name).open('rb') as stream:
                   checksum_lines.append(f'{hashlib.file_digest(stream, "sha256").hexdigest()}  {name}\n')
-          checksum_file.write_text(''.join(checksum_lines), encoding='utf-8')
+          checksum_file.write_text(''.join(checksum_lines), encoding='utf-8', newline='\n')
           sbom_args = []
           for name in sorted(expected):
               sbom_args += ['--artifact', f'{name}:{out/name}']
@@ -142,8 +143,9 @@ jobs:
                           os.environ['GITHUB_REF_NAME'].removeprefix('v'),
                           '--out', str(sbom_out), *sbom_args], check=True)
           checksum_file.write_text(
-              checksum_file.read_text() + f'{hashlib.sha256(sbom_out.read_bytes()).hexdigest()}  {sbom_out.name}\n',
+              checksum_file.read_text(encoding='utf-8') + f'{hashlib.sha256(sbom_out.read_bytes()).hexdigest()}  {sbom_out.name}\n',
               encoding='utf-8',
+              newline='\n',
           )
           candidate_dir = Path('release-manifests-review-only')
           gate = [sys.executable, 'scripts/check_packaging_consistency.py']
@@ -161,8 +163,8 @@ jobs:
               'size': candidate_archive.stat().st_size,
               'channel_certified': False,
           }]
-          Path(manifest).write_text(json.dumps(document, indent=2) + '\n', encoding='utf-8')
-          checksum_file.write_text(checksum_file.read_text() + f'{hashlib.sha256(candidate_archive.read_bytes()).hexdigest()}  {candidate_archive.name}\n', encoding='utf-8')
+          Path(manifest).write_text(json.dumps(document, indent=2) + '\n', encoding='utf-8', newline='\n')
+          checksum_file.write_text(checksum_file.read_text(encoding='utf-8') + f'{hashlib.sha256(candidate_archive.read_bytes()).hexdigest()}  {candidate_archive.name}\n', encoding='utf-8', newline='\n')
           with tempfile.TemporaryDirectory() as temporary:
               private = Path(temporary)/'release.key'; private.write_text(key); private.chmod(0o600)
               subprocess.run([sys.executable,'scripts/sign_release.py','sign','--key',str(private),'--manifest',manifest,'--out',manifest+'.sig'],check=True)

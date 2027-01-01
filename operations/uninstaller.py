@@ -355,7 +355,13 @@ class UniversalUninstaller:
             print(f"  {C_BOLD}{C_YELLOW}Executing Uninstaller:{C_RESET} {C_WHITE}{exec_cmd}{C_RESET}\n")
             from core.scope_client import require_scope
             require_scope('unconfined', 'uninstaller programs and package hooks')
-            proc = subprocess.run(args, shell=False, executable=executable)
+            spawn_executable = executable
+            if _IS_WINDOWS and spawn_executable and not os.path.isabs(spawn_executable):
+                if spawn_executable.lower() == 'msiexec.exe':
+                    spawn_executable = shutil.which('msiexec.exe') or os.path.join(
+                        os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'msiexec.exe'
+                    )
+            proc = subprocess.run(args, shell=False, executable=spawn_executable)
             success = proc.returncode == 0
             if success:
                 print(f"\n  {C_GREEN}✔ Uninstallation of '{best_match.name}' completed successfully.{C_RESET}\n")
@@ -398,12 +404,19 @@ class UniversalUninstaller:
         if not command or any(ord(c) < 32 for c in command):
             raise ValueError('No valid registered uninstall command; use the operating system application settings')
         if _IS_WINDOWS:
-            # Preserve Windows quoting. Supply the executable separately so an
-            # unquoted path cannot select C:\\Program.exe by mistake.
-            match = re.match(r'^(?:"([^"]+)"|([^\s"]+))(?:\s|$)', command)
-            if not match:
+            # Preserve Windows quoting and reject unquoted paths containing spaces
+            # (prevents CWE-428 unquoted executable hijacking such as C:\Program.exe).
+            executable = ""
+            if command.startswith('"'):
+                end_quote = command.find('"', 1)
+                if end_quote > 1:
+                    executable = command[1:end_quote].strip()
+            else:
+                match = re.match(r'^([^\s"]+)(?:\s|$)', command)
+                if match:
+                    executable = match.group(1)
+            if not executable:
                 raise ValueError('Invalid registered executable')
-            executable = match.group(1) or match.group(2)
             name = executable.replace('\\', '/').rsplit('/', 1)[-1].lower()
             _blocked_win_bins = {
                 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'wscript.exe', 'cscript.exe',

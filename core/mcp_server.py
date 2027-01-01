@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sys
 import threading
@@ -44,6 +45,8 @@ from pathlib import Path
 
 from core.command_policy import ApprovalStore, CommandPlan, assess_execution
 from core.mcp_transport import MAX_FRAME_BYTES, InvalidFrame, decode_frame
+
+_mcp_log = logging.getLogger("neuroshell.mcp")
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "neuroshell"
@@ -165,36 +168,54 @@ class MCPAuditLog:
     previous entry — editing any line breaks verification of every line
     after it."""
 
+    _LOCK_RETRIES = 25
+    _LOCK_BACKOFF_S = 0.02
+
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.Lock()
-        self._prev_hash = self._load_tail_hash()
+        self._prev_hash, self._last_size = self._load_tail_state()
 
-    def _load_tail_hash(self) -> str:
+    def _load_tail_state(self) -> tuple[str, int]:
         try:
+            st = os.stat(self.path)
+            size = st.st_size
+            if size == 0:
+                return "", 0
             with open(self.path, "rb") as f:
                 last = b""
                 for line in f:
                     if line.strip():
                         last = line
                 if last:
-                    return json.loads(last).get("entry_hash", "")
+                    return json.loads(last).get("entry_hash", ""), size
+                return "", size
+        except FileNotFoundError:
+            return "", 0
         except (OSError, ValueError):
-            pass
-        return ""
+            return "", -1
 
-    @staticmethod
-    def _lock_file(fh) -> None:
-        try:
-            if sys.platform == "win32":
-                import msvcrt
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        except OSError:
-            pass
+    def _load_tail_hash(self) -> str:
+        tail_hash, _ = self._load_tail_state()
+        return tail_hash
+
+    @classmethod
+    def _lock_file(cls, fh) -> None:
+        last_exc: OSError | None = None
+        for attempt in range(cls._LOCK_RETRIES):
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError as exc:
+                last_exc = exc
+                time.sleep(cls._LOCK_BACKOFF_S * min(attempt + 1, 5))
+        raise OSError(f"Failed to acquire audit log file lock after {cls._LOCK_RETRIES} retries: {last_exc}") from last_exc
 
     @staticmethod
     def _unlock_file(fh) -> None:
@@ -222,16 +243,20 @@ class MCPAuditLog:
             lock_fh = None
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    lock_fh = open(lock_path, "a+b")
-                    self._lock_file(lock_fh)
-                except OSError:
-                    lock_fh = None
+                lock_fh = open(lock_path, "a+b")
+                self._lock_file(lock_fh)
 
-                # Refresh tail hash under cross-process lock so multi-process writers never fork the chain.
-                tail_hash = self._load_tail_hash()
-                if tail_hash:
+                # Refresh tail hash under cross-process lock; handle rotation/truncation/growth.
+                tail_hash, size = self._load_tail_state()
+                if size == 0:
+                    self._prev_hash = ""
+                    self._last_size = 0
+                elif size < 0:
+                    _mcp_log.error("Audit log %s is unreadable or corrupted; refusing to append.", self.path)
+                    return self._prev_hash
+                elif size != self._last_size or not self._prev_hash:
                     self._prev_hash = tail_hash
+                    self._last_size = size
 
                 entry["prev_hash"] = self._prev_hash
                 digest = hashlib.sha256(
@@ -242,10 +267,15 @@ class MCPAuditLog:
                 with open(self.path, "a", encoding="utf-8") as f:
                     f.write(json.dumps(entry, sort_keys=True) + "\n")
                     f.flush()
+                    try:
+                        self._last_size = os.fstat(f.fileno()).st_size
+                    except OSError:
+                        self._last_size = -1
                 # Advance chain state ONLY after the record is durably written.
                 self._prev_hash = digest
                 return digest
-            except OSError:
+            except OSError as exc:
+                _mcp_log.error("Audit log write failed for %s: %s", self.path, exc)
                 return self._prev_hash
             finally:
                 if lock_fh is not None:
@@ -384,6 +414,9 @@ class MCPServer:
             read_only = os.environ.get("NEUROSHELL_MCP_READONLY", "") not in ("", "0")
         self.read_only = read_only
         self._initialized = False
+        self._initialize_seen = False
+        self._in_stdio_session = False
+        self._require_initialized = False
         self.approvals = ApprovalStore()
 
     # ── transport ──────────────────────────────────────────
@@ -395,6 +428,8 @@ class MCPServer:
         sys.stdout = sys.stderr
         self.approvals = ApprovalStore()
         self._initialized = False
+        self._initialize_seen = False
+        self._in_stdio_session = True
         try:
             stdin = sys.stdin.buffer
             while True:
@@ -422,6 +457,8 @@ class MCPServer:
         finally:
             self.approvals = ApprovalStore()
             self._initialized = False
+            self._initialize_seen = False
+            self._in_stdio_session = False
             try:
                 if self._owns_engine:
                     self.engine.close()
@@ -437,14 +474,14 @@ class MCPServer:
 
     def _send(self, obj: dict) -> None:
         payload = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
-        out_buf = getattr(self._proto_out, "buffer", None) or getattr(sys.stdout, "buffer", None)
-        if out_buf:
+        target = self._proto_out if self._proto_out is not None else sys.stdout
+        out_buf = getattr(target, "buffer", None)
+        if out_buf is not None:
             out_buf.write(payload)
             out_buf.flush()
         else:
-            out = self._proto_out or sys.stdout
-            out.write(json.dumps(obj, ensure_ascii=False) + "\n")
-            out.flush()
+            target.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            target.flush()
 
     # ── JSON-RPC dispatch ──────────────────────────────────
 
@@ -460,27 +497,23 @@ class MCPServer:
         # Notifications never invoke tools or create approval tickets.
         if "id" not in msg:
             if method == "notifications/initialized":
-                self._initialized = True
+                if self._initialize_seen or not self._in_stdio_session:
+                    self._initialized = True
             return None
         raw_params = msg.get("params")
         if raw_params is not None and not isinstance(raw_params, dict):
             return {"jsonrpc": "2.0", "id": msg_id,
                     "error": {"code": -32602, "message": "Invalid params: object expected"}}
         params = raw_params or {}
-        is_notification = "id" not in msg
 
         if not isinstance(method, str):
-            if is_notification:
-                return None
             return {"jsonrpc": "2.0", "id": msg_id,
                     "error": {"code": -32600, "message": "Missing method"}}
 
         try:
             if method == "initialize":
+                self._initialize_seen = True
                 result = self._on_initialize(params)
-            elif method == "notifications/initialized":
-                self._initialized = True
-                return None
             elif method.startswith("notifications/"):
                 return None
             elif method == "ping":
@@ -488,24 +521,27 @@ class MCPServer:
             elif method == "tools/list":
                 result = {"tools": TOOL_DEFINITIONS}
             elif method == "tools/call":
+                if (self._in_stdio_session or self._require_initialized) and not self._initialized:
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {
+                            "code": -32002,
+                            "message": "Server not initialized; send initialize and notifications/initialized before tools/call",
+                        },
+                    }
                 result = self._on_tools_call(params)
             elif method == "prompts/list":
                 result = {"prompts": []}
             elif method == "resources/list":
                 result = {"resources": []}
             else:
-                if is_notification:
-                    return None
                 return {"jsonrpc": "2.0", "id": msg_id,
                         "error": {"code": -32601, "message": f"Method not found: {method}"}}
         except Exception as exc:  # noqa: BLE001 — protocol boundary
-            if is_notification:
-                return None
             return {"jsonrpc": "2.0", "id": msg_id,
                     "error": {"code": -32603, "message": f"Internal error: {exc}"}}
 
-        if is_notification:
-            return None
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
     def _on_initialize(self, params: dict) -> dict:
@@ -555,6 +591,30 @@ class MCPServer:
         payload.update(extra)
         return cls._tool_result(payload, is_error=True)
 
+    @staticmethod
+    def _validate_cwd_path(path: str, *, require_write: bool = True) -> tuple[bool, str]:
+        """Validate a directory against protected segments and NEUROSHELL_MCP_WORKSPACE confinement."""
+        if not isinstance(path, str) or not path or not os.path.isdir(path):
+            return False, "'cwd' must name an existing directory."
+        resolved = Path(path).resolve()
+        from intelligence.mcp.policy_limits import PolicyLimits
+        if PolicyLimits._contains_protected_segment(resolved):
+            return False, "'cwd' targets a protected directory (.git/.env/.ssh/.aws)."
+        extra_protected = {".gnupg", ".kube", ".neuroshell"}
+        if any(part.lower() in extra_protected for part in resolved.parts):
+            return False, "'cwd' targets a protected directory (.gnupg/.kube/.neuroshell)."
+        ws_env = os.environ.get("NEUROSHELL_MCP_WORKSPACE", "").strip()
+        if ws_env:
+            ws_root = Path(ws_env).resolve()
+            if not resolved.is_relative_to(ws_root):
+                return False, f"'cwd' rejected by MCP workspace policy: outside workspace {ws_root}."
+            ok_cwd, cwd_reason = PolicyLimits(str(ws_root)).validate_path(
+                str(resolved), require_write_access=require_write
+            )
+            if not ok_cwd:
+                return False, f"'cwd' rejected by MCP workspace policy: {cwd_reason}"
+        return True, str(resolved)
+
     # ── neuroshell_execute ─────────────────────────────────
 
     def _tool_execute(self, args: dict) -> dict:
@@ -567,16 +627,9 @@ class MCPServer:
         confirm = args.get("confirm", False)
         cwd = args.get("cwd")
         if cwd is not None:
-            if not isinstance(cwd, str) or not cwd or not os.path.isdir(cwd):
-                return self._tool_error("'cwd' must name an existing directory.")
-            from intelligence.mcp.policy_limits import PolicyLimits
-            if PolicyLimits._contains_protected_segment(Path(cwd).resolve()):
-                return self._tool_error("'cwd' targets a protected directory (.git/.env/.ssh/.aws).")
-            ws_env = os.environ.get("NEUROSHELL_MCP_WORKSPACE", "").strip()
-            if ws_env:
-                ok_cwd, cwd_reason = PolicyLimits(ws_env).validate_path(cwd, require_write_access=False)
-                if not ok_cwd:
-                    return self._tool_error(f"'cwd' rejected by MCP workspace policy: {cwd_reason}")
+            ok_cwd, cwd_info = self._validate_cwd_path(cwd, require_write=True)
+            if not ok_cwd:
+                return self._tool_error(cwd_info)
         timeout = args.get("timeout", DEFAULT_TIMEOUT_S)
         if type(timeout) is not int or timeout <= 0:
             timeout = DEFAULT_TIMEOUT_S
@@ -616,10 +669,27 @@ class MCPServer:
                 risk_level=risk,
             )
 
+        # Enforce confinement on the effective working directory (explicit or persistent executor.cwd).
+        effective_cwd = os.path.abspath(cwd) if cwd else self.engine.executor.cwd
+        if cwd is None:
+            ok_effective, effective_info = self._validate_cwd_path(effective_cwd, require_write=True)
+            if not ok_effective:
+                ws_env = os.environ.get("NEUROSHELL_MCP_WORKSPACE", "").strip()
+                if ws_env and os.path.isdir(ws_env):
+                    safe_ws = str(Path(ws_env).resolve())
+                    ok_ws, _ = self._validate_cwd_path(safe_ws, require_write=True)
+                    if ok_ws:
+                        self.engine.executor._cwd = safe_ws
+                        effective_cwd = safe_ws
+                    else:
+                        return self._tool_error(effective_info)
+                else:
+                    return self._tool_error(effective_info)
+
         needs_confirm = (safety.needs_confirmation
                          or risk in ("DANGER",)
                          or decision.requires_confirmation)
-        plan = CommandPlan(command, os.path.abspath(cwd) if cwd else self.engine.executor.cwd,
+        plan = CommandPlan(command, effective_cwd,
                            self.engine.config.default_shell, source='mcp')
 
         class _CachedSafety:
@@ -663,6 +733,7 @@ class MCPServer:
         # Execute through the shared executor (injection guard, timeout,
         # background detection all live there).
         executor = self.engine.executor
+        prev_cwd = executor.cwd
         if cwd is not None and (not isinstance(cwd, str) or not cwd):
             return self._tool_error("'cwd' must be a non-empty directory path.")
         if isinstance(cwd, str) and cwd:
@@ -678,6 +749,24 @@ class MCPServer:
         finally:
             if executor is not self.engine.executor:
                 executor.shutdown()
+
+        # Re-verify persistent executor.cwd after execution so `cd` cannot escape confinement.
+        if executor is self.engine.executor:
+            post_cwd = executor.cwd
+            ok_post, post_reason = self._validate_cwd_path(post_cwd, require_write=True)
+            if not ok_post:
+                executor._cwd = prev_cwd
+                self.audit.record({
+                    "tool": "execute",
+                    "command": command,
+                    "decision": "reverted_cwd_escape",
+                    "risk": risk,
+                    "attempted_cwd": post_cwd,
+                })
+                return self._tool_error(
+                    f"Working directory change rejected and reverted: {post_reason}",
+                    cwd=prev_cwd,
+                )
 
         # Layer C: DLP — bound output before regex scanning, then scrub secrets.
         from intelligence.pii_scrubber import scrub
@@ -724,9 +813,10 @@ class MCPServer:
             translator = self.engine.translator
             cwd = args.get("cwd")
             if cwd is not None:
-                if not isinstance(cwd, str) or not os.path.isdir(cwd):
-                    return self._tool_error("'cwd' must name an existing directory.")
-                translator = translator.for_directory(os.path.abspath(cwd))
+                ok_cwd, cwd_info = self._validate_cwd_path(cwd, require_write=False)
+                if not ok_cwd:
+                    return self._tool_error(cwd_info)
+                translator = translator.for_directory(cwd_info)
             translation = translator.translate(query.strip())
         except Exception as exc:  # noqa: BLE001 — LLM/provider failures
             return self._tool_error(f"Translation failed: {exc}")

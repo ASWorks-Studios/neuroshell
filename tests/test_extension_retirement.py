@@ -84,7 +84,8 @@ def test_remaining_public_exports_resolve_lazily():
 
 @pytest.mark.parametrize('windows,command,error,exit_code,expected', [
     (False, 'python app.py', "ModuleNotFoundError: No module named 'pytest'", 1, 'pip install pytest'),
-    (True, 'missing', "'missing' is not recognized as an internal or external command", 1, None),
+    (True, 'missing', "'missing' is not recognized as an internal or external command", 1, 'where missing 2>nul || echo "missing not found in PATH"'),
+    (True, 'bad', "'foo; calc' is not recognized as an internal or external command", 1, None),
     (False, 'echo ok', '', 0, None),
     (False, 'unknown', 'unrecognized fixture failure', 1, None),
 ])

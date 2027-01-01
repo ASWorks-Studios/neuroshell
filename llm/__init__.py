@@ -2,3 +2,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # NeuroShell LLM Integration
 from llm.client import LLMClient
+
+__all__ = ["LLMClient"]

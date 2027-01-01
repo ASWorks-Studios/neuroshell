@@ -59,6 +59,8 @@ class LSPTool(BaseTool):
         def _fetch():
             if action == "definition":
                 return self.lsp.get_definition(uri, line, char)
+            if action == "references":
+                return self.lsp.get_references(uri, line, char)
             return {"error": "Unsupported LSP action"}
 
         try:

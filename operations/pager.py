@@ -40,6 +40,39 @@ C_WHITE = "\033[37m"
 C_MUTED = "\033[90m"
 
 
+_ANSI_TOKEN_RE = re.compile(r"(\x1b\[[0-9;?]*[ -/]*[@-~])")
+
+
+def _truncate_ansi(text: str, max_width: int) -> str:
+    """Truncate text to max_width visible columns without cutting mid-ANSI escape."""
+    if max_width <= 0:
+        return ""
+    out: list[str] = []
+    vis = 0
+    saw_ansi = False
+    for token in _ANSI_TOKEN_RE.split(text):
+        if not token:
+            continue
+        if token.startswith("\x1b["):
+            out.append(token)
+            saw_ansi = True
+            continue
+        remaining = max_width - vis
+        if remaining <= 0:
+            break
+        if len(token) <= remaining:
+            out.append(token)
+            vis += len(token)
+        else:
+            out.append(token[:remaining])
+            vis += remaining
+            break
+    result = "".join(out)
+    if saw_ansi and not result.endswith(C_RESET):
+        result += C_RESET
+    return result
+
+
 class TerminalPager:
     """
     High-performance in-memory interactive viewport pager with AI inspection.
@@ -105,12 +138,14 @@ class TerminalPager:
                 )
 
             if is_cursor:
-                # Highlight active selected line
-                _clean = strip_ansi(line)
+                # Highlight active selected line (ANSI-safe truncation)
                 padded = f" ❯ {line_no}{display_line}"
-                sys.stdout.write(f"{C_REVERSE}{padded[:cols]}{C_RESET}\n")
+                sys.stdout.write(f"{C_REVERSE}{_truncate_ansi(padded, cols)}{C_RESET}\n")
             else:
-                sys.stdout.write(f"   {C_MUTED}{line_no}{C_RESET}{display_line[:cols - 8]}\n")
+                content_width = max(1, cols - 3 - visual_len(line_no))
+                sys.stdout.write(
+                    f"   {C_MUTED}{line_no}{C_RESET}{_truncate_ansi(display_line, content_width)}\n"
+                )
 
         # Fill remaining empty viewport rows
         rendered_count = min(len(self.raw_lines) - self.top_line, viewport_height)

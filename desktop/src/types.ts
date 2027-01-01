@@ -82,6 +82,7 @@ export interface ModelBootstrapState {
     | "verifying"
     | "loading"
     | "ready"
+    | "disabled"
     | "error";
   is_first_setup: boolean;
   tier1_ready: boolean;
@@ -133,6 +134,8 @@ export interface DiagnoseResponseDto {
   root_cause: string;
   auto_fix: string;
   confidence: number;
+  risk_level?: string;
+  needs_confirmation?: boolean;
 }
 
 export interface PaneMeta {
@@ -146,6 +149,8 @@ export interface PaneMeta {
   shellTitle?: string;
   gitBranch: string;
   lastExitCode: number | null;
+  lastDurationMs?: number | null;
+  hasUnreadActivity?: boolean;
   lastCommand: string;
   exited: boolean;
 }
@@ -173,6 +178,9 @@ export interface TerminalTab {
 export interface AppSettings {
   theme: ThemeId;
   fontSize: number;
+  fontFamily: string;
+  lineHeight: number;
+  cursorStyle: "bar" | "block" | "underline";
   defaultShellId: string;
   aiEnabled: boolean;
   drawerSide: "right" | "bottom";

@@ -280,46 +280,52 @@ def text_prompt(
     """
     Clean interactive inline text/password prompt.
     """
-    sys.stdout.write(f"  {C_CYAN}❯{C_RESET} {C_BOLD}{prompt_text}{C_RESET}")
-    if default:
-        sys.stdout.write(f" {C_MUTED}[{default}]{C_RESET}")
-    sys.stdout.write(": ")
-    sys.stdout.flush()
+    while True:
+        sys.stdout.write(f"  {C_CYAN}❯{C_RESET} {C_BOLD}{prompt_text}{C_RESET}")
+        if default:
+            sys.stdout.write(f" {C_MUTED}[{default}]{C_RESET}")
+        sys.stdout.write(": ")
+        sys.stdout.flush()
 
-    if password:
-        # Masked input
-        chars = []
-        try:
-            while True:
-                key = _read_key()
-                if key == Key.ENTER:
-                    sys.stdout.write("\n")
-                    sys.stdout.flush()
-                    break
-                elif key in (Key.ESCAPE, Key.CTRL_C):
-                    sys.stdout.write("\n")
-                    sys.stdout.flush()
-                    return None
-                elif key == Key.BACKSPACE:
-                    if chars:
-                        chars.pop()
-                        sys.stdout.write("\b \b")
+        if password:
+            # Masked input
+            chars = []
+            try:
+                while True:
+                    key = _read_key()
+                    if key == Key.ENTER:
+                        sys.stdout.write("\n")
                         sys.stdout.flush()
-                elif len(key) == 1 and ord(key) >= 32:
-                    chars.append(key)
-                    sys.stdout.write(f"{C_CYAN}•{C_RESET}")
-                    sys.stdout.flush()
-            val = "".join(chars)
-            return val if val else default
-        except Exception:
-            return default
-    else:
-        try:
-            val = input().strip()
-            return val if val else default
-        except (KeyboardInterrupt, EOFError):
-            print()
-            return None
+                        break
+                    elif key in (Key.ESCAPE, Key.CTRL_C):
+                        sys.stdout.write("\n")
+                        sys.stdout.flush()
+                        return None
+                    elif key == Key.BACKSPACE:
+                        if chars:
+                            chars.pop()
+                            sys.stdout.write("\b \b")
+                            sys.stdout.flush()
+                    elif len(key) == 1 and ord(key) >= 32:
+                        chars.append(key)
+                        sys.stdout.write(f"{C_CYAN}•{C_RESET}")
+                        sys.stdout.flush()
+                raw_val = "".join(chars)
+                result = raw_val if raw_val else default
+            except Exception:
+                result = default
+        else:
+            try:
+                raw_val = input().strip()
+                result = raw_val if raw_val else default
+            except (KeyboardInterrupt, EOFError):
+                print()
+                return None
+
+        if validator is None or validator(result):
+            return result
+        sys.stdout.write(f"  {C_YELLOW}Invalid input. Please try again.{C_RESET}\n")
+        sys.stdout.flush()
 
 
 def confirm_prompt(question: str, default: bool = True) -> bool:

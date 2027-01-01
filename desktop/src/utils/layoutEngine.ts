@@ -113,6 +113,31 @@ export function removeLeafFromTree(node: SplitNode, targetPaneId: string): Split
   return { ...node, first, second };
 }
 
+function findParentDirection(node: SplitNode, targetPaneId: string): "vertical" | "horizontal" | null {
+  if (node.type === "leaf") return null;
+  if (
+    (node.first.type === "leaf" && node.first.paneId === targetPaneId) ||
+    (node.second.type === "leaf" && node.second.paneId === targetPaneId)
+  ) {
+    return node.direction;
+  }
+  return (
+    findParentDirection(node.first, targetPaneId) ??
+    findParentDirection(node.second, targetPaneId)
+  );
+}
+
+/**
+ * Removes a leaf pane and rebalances sibling splits along the removed pane's
+ * axis so closing 1 of 3 columns snaps cleanly back to 50% / 50%.
+ */
+export function removeLeafBalanced(node: SplitNode, targetPaneId: string): SplitNode | null {
+  const dir = findParentDirection(node, targetPaneId);
+  const next = removeLeafFromTree(node, targetPaneId);
+  if (!next || !dir) return next;
+  return equalizeMatchingChain(next, dir);
+}
+
 export function updateSplitRatio(node: SplitNode, splitId: string, ratio: number): SplitNode {
   if (node.type === "leaf") return node;
   if (node.id === splitId) return { ...node, ratio };

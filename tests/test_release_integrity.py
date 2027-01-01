@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from __version__ import __version__ as CURRENT_VERSION
 from scripts import build_release, prepare_release
 from scripts import install_runtime as runtime
 
@@ -26,21 +27,23 @@ def bundle(tmp_path):
     root = tmp_path / 'bundle & fixture'
     root.mkdir()
     host = 'NeuroShell.exe' if os.name == 'nt' else 'neuroshell-host'
+    wheel_name = f'wheels/neuroshell-{CURRENT_VERSION}-py3-none-any.whl'
     names = {'README.md', 'LICENSE.txt', 'install_runtime.py', host,
-             'wheels/neuroshell-5.18.0-py3-none-any.whl', 'wheels/dependency-1-py3-none-any.whl'}
+             wheel_name, 'wheels/dependency-1-py3-none-any.whl'}
     names |= {'models/native_ai/' + name for name in runtime.MODEL_FILES}
     if os.name != 'nt': names.add('neuroshell')
     for name in names:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'fixture')
-    with zipfile.ZipFile(root / 'wheels/neuroshell-5.18.0-py3-none-any.whl', 'w') as wheel:
+    with zipfile.ZipFile(root / wheel_name, 'w') as wheel:
         wheel.writestr('server.py', (Path(__file__).resolve().parents[1] / 'server.py').read_bytes())
         wheel.writestr('extensions/plugin_system.py', (Path(__file__).resolve().parents[1] / 'extensions/plugin_system.py').read_bytes())
-        wheel.writestr('neuroshell-5.18.0.dist-info/METADATA', 'Metadata-Version: 2.1\nName: neuroshell\nVersion: 5.18.0\n')
+        wheel.writestr(f'neuroshell-{CURRENT_VERSION}.dist-info/METADATA',
+                       f'Metadata-Version: 2.1\nName: neuroshell\nVersion: {CURRENT_VERSION}\n')
     with zipfile.ZipFile(root / 'wheels/dependency-1-py3-none-any.whl', 'w') as wheel:
         wheel.writestr('dependency-1.dist-info/METADATA', 'Metadata-Version: 2.1\nName: dependency\nVersion: 1\n')
-    (root / 'bundle-info.json').write_text(json.dumps({'schema': 1, 'version': '5.18.0', 'python': '3.12',
+    (root / 'bundle-info.json').write_text(json.dumps({'schema': 1, 'version': CURRENT_VERSION, 'python': '3.12',
         'platform': sys.platform, 'machine': runtime.machine_name()}))
     refresh_inventory(root)
     return root
@@ -146,7 +149,7 @@ def assembly(tmp_path, monkeypatch):
     monkeypatch.setattr(prepare_release.sys, 'version_info', (3, 12))
     host = tmp_path / 'host'
     host.write_bytes(b'host')
-    run = Mock(return_value=SimpleNamespace(stdout='NeuroShell v5.18.0 (fixture)', returncode=0))
+    run = Mock(return_value=SimpleNamespace(stdout=f'NeuroShell v{CURRENT_VERSION} (fixture)', returncode=0))
     monkeypatch.setattr(prepare_release.subprocess, 'run', run)
     return host, tmp_path / 'output', run
 
@@ -219,7 +222,7 @@ def test_missing_dependency_prevents_bundle_publication(assembly, bundle):
     host, output, run = assembly
     models = bundle / 'models/native_ai'
     write_manifest(models, provenance='test fixture')
-    run.side_effect = [SimpleNamespace(stdout='NeuroShell v5.18.0 (fixture)'), subprocess.CalledProcessError(1, 'pip')]
+    run.side_effect = [SimpleNamespace(stdout=f'NeuroShell v{CURRENT_VERSION} (fixture)'), subprocess.CalledProcessError(1, 'pip')]
     with pytest.raises(subprocess.CalledProcessError):
         prepare_release.assemble_bundle(host, output, model_dir=models, wheelhouse=bundle / 'wheels')
     assert not output.exists()
@@ -280,7 +283,7 @@ def test_installer_bootstrap_waits_propagates_failure_and_excludes_bundle_module
 
 @pytest.mark.parametrize('mutation', ['web-assets', 'old-server', 'missing-server', 'metadata-web', 'extra-web-wheel', 'duplicate', 'bad-zip'])
 def test_bundle_cannot_resurrect_retired_browser(bundle, mutation):
-    wheel = bundle / 'wheels/neuroshell-5.18.0-py3-none-any.whl'
+    wheel = bundle / f'wheels/neuroshell-{CURRENT_VERSION}-py3-none-any.whl'
     if mutation == 'bad-zip':
         wheel.write_bytes(b'not a wheel')
     elif mutation == 'extra-web-wheel':
@@ -290,9 +293,9 @@ def test_bundle_cannot_resurrect_retired_browser(bundle, mutation):
         with zipfile.ZipFile(wheel, 'w') as archive:
             if mutation != 'missing-server':
                 archive.writestr('server.py', b'import uvicorn' if mutation == 'old-server' else server)
-            metadata = 'Metadata-Version: 2.1\nName: neuroshell\nVersion: 5.18.0\n'
+            metadata = f'Metadata-Version: 2.1\nName: neuroshell\nVersion: {CURRENT_VERSION}\n'
             if mutation == 'metadata-web': metadata += 'Requires-Dist: FastAPI>=0.1; extra == "server"\n'
-            archive.writestr('neuroshell-5.18.0.dist-info/METADATA', metadata)
+            archive.writestr(f'neuroshell-{CURRENT_VERSION}.dist-info/METADATA', metadata)
             if mutation == 'web-assets': archive.writestr('ui/web/assets/terminal.js', 'old dashboard')
             if mutation == 'duplicate': archive.writestr('server.py', server)
     refresh_inventory(bundle)
@@ -300,7 +303,7 @@ def test_bundle_cannot_resurrect_retired_browser(bundle, mutation):
 
 
 def test_supplied_stale_wheel_is_rejected_before_pip(bundle, tmp_path, monkeypatch):
-    wheel = bundle / 'wheels/neuroshell-5.18.0-py3-none-any.whl'
+    wheel = bundle / f'wheels/neuroshell-{CURRENT_VERSION}-py3-none-any.whl'
     with zipfile.ZipFile(wheel, 'a') as archive:
         archive.writestr('ui/web/index.html', 'old dashboard')
     run = Mock()
@@ -311,21 +314,21 @@ def test_supplied_stale_wheel_is_rejected_before_pip(bundle, tmp_path, monkeypat
 
 
 def test_retired_endpoint_allows_windows_checkout_line_endings(tmp_path):
-    wheel = tmp_path / 'neuroshell-5.18.0-py3-none-any.whl'
+    wheel = tmp_path / f'neuroshell-{CURRENT_VERSION}-py3-none-any.whl'
     source = (Path(__file__).resolve().parents[1] / 'server.py').read_bytes().replace(b'\r\n', b'\n')
     with zipfile.ZipFile(wheel, 'w') as archive:
         archive.writestr('server.py', source.replace(b'\n', b'\r\n'))
         archive.writestr('extensions/plugin_system.py', (Path(__file__).resolve().parents[1] / 'extensions/plugin_system.py').read_bytes())
-        archive.writestr('neuroshell-5.18.0.dist-info/METADATA', 'Name: neuroshell\nVersion: 5.18.0\n')
+        archive.writestr(f'neuroshell-{CURRENT_VERSION}.dist-info/METADATA', f'Name: neuroshell\nVersion: {CURRENT_VERSION}\n')
     runtime.verify_wheel_retirement([wheel])
 
 
 def test_stale_python_plugin_loader_rejects_even_rehashed_bundle(bundle):
-    wheel = bundle / 'wheels/neuroshell-5.18.0-py3-none-any.whl'
+    wheel = bundle / f'wheels/neuroshell-{CURRENT_VERSION}-py3-none-any.whl'
     with zipfile.ZipFile(wheel, 'w') as archive:
         archive.writestr('server.py', (Path(__file__).resolve().parents[1] / 'server.py').read_bytes())
         archive.writestr('extensions/plugin_system.py', 'import importlib; print("stale loader")')
-        archive.writestr('neuroshell-5.18.0.dist-info/METADATA', 'Name: neuroshell\nVersion: 5.18.0\n')
+        archive.writestr(f'neuroshell-{CURRENT_VERSION}.dist-info/METADATA', f'Name: neuroshell\nVersion: {CURRENT_VERSION}\n')
     refresh_inventory(bundle)
     with pytest.raises(ValueError, match='Python plugin loader'):
         runtime.verify_bundle(bundle)

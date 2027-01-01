@@ -68,8 +68,9 @@ fn collect_open_ports(pid_names: &HashMap<u32, String>) -> Vec<OpenPortSnapshot>
     };
 
     let mut ports = Vec::new();
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     unsafe {
-        // TCP listeners (IPv4)
+        // TCP listeners (IPv4) with 3x ERROR_INSUFFICIENT_BUFFER retry
         let mut size: u32 = 0;
         let _ = GetExtendedTcpTable(
             std::ptr::null_mut(),
@@ -79,42 +80,51 @@ fn collect_open_ports(pid_names: &HashMap<u32, String>) -> Vec<OpenPortSnapshot>
             TCP_TABLE_OWNER_PID_LISTENER,
             0,
         );
-        if size > 0 {
-            let mut buf = vec![0u8; size as usize];
-            if GetExtendedTcpTable(
-                buf.as_mut_ptr() as *mut _,
+        for _ in 0..3 {
+            if (size as usize) < std::mem::size_of::<u32>() {
+                break;
+            }
+            let mut words = vec![0u32; (size as usize).div_ceil(4) + 8];
+            let buf_bytes = words.len() * 4;
+            size = buf_bytes as u32;
+            let rc = GetExtendedTcpTable(
+                words.as_mut_ptr() as *mut _,
                 &mut size,
                 0,
                 AF_INET as u32,
                 TCP_TABLE_OWNER_PID_LISTENER,
                 0,
-            ) == 0
-            {
-                let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-                let count = table.dwNumEntries as usize;
-                let rows_ptr = table.table.as_ptr() as *const MIB_TCPROW_OWNER_PID;
-                for i in 0..count {
-                    let row = &*rows_ptr.add(i);
+            );
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if rc == 0 {
+                let base = words.as_ptr() as *const u8;
+                let count = words[0] as usize;
+                let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+                let header_off = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+                let max_rows = buf_bytes.saturating_sub(header_off) / row_size;
+                for i in 0..count.min(max_rows) {
+                    let row = std::ptr::read_unaligned(
+                        base.add(header_off + i * row_size) as *const MIB_TCPROW_OWNER_PID
+                    );
                     let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
                     let addr = Ipv4Addr::from(u32::from_be(row.dwLocalAddr)).to_string();
                     let pid = row.dwOwningPid;
-                    let proc_name = pid_names
-                        .get(&pid)
-                        .cloned()
-                        .unwrap_or_else(|| format!("PID {pid}"));
                     ports.push(OpenPortSnapshot {
                         protocol: "TCP".into(),
                         local_addr: addr,
                         port,
                         pid,
-                        process_name: proc_name,
+                        process_name: pid_names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}")),
                         state: "LISTEN".into(),
                     });
                 }
             }
+            break;
         }
 
-        // TCP listeners (IPv6)
+        // TCP listeners (IPv6) with 3x retry
         let mut size6: u32 = 0;
         let _ = GetExtendedTcpTable(
             std::ptr::null_mut(),
@@ -124,42 +134,51 @@ fn collect_open_ports(pid_names: &HashMap<u32, String>) -> Vec<OpenPortSnapshot>
             TCP_TABLE_OWNER_PID_LISTENER,
             0,
         );
-        if size6 > 0 {
-            let mut buf = vec![0u8; size6 as usize];
-            if GetExtendedTcpTable(
-                buf.as_mut_ptr() as *mut _,
+        for _ in 0..3 {
+            if (size6 as usize) < std::mem::size_of::<u32>() {
+                break;
+            }
+            let mut words = vec![0u32; (size6 as usize).div_ceil(4) + 8];
+            let buf_bytes = words.len() * 4;
+            size6 = buf_bytes as u32;
+            let rc = GetExtendedTcpTable(
+                words.as_mut_ptr() as *mut _,
                 &mut size6,
                 0,
                 AF_INET6 as u32,
                 TCP_TABLE_OWNER_PID_LISTENER,
                 0,
-            ) == 0
-            {
-                let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-                let count = table.dwNumEntries as usize;
-                let rows_ptr = table.table.as_ptr() as *const MIB_TCP6ROW_OWNER_PID;
-                for i in 0..count {
-                    let row = &*rows_ptr.add(i);
+            );
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if rc == 0 {
+                let base = words.as_ptr() as *const u8;
+                let count = words[0] as usize;
+                let row_size = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+                let header_off = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+                let max_rows = buf_bytes.saturating_sub(header_off) / row_size;
+                for i in 0..count.min(max_rows) {
+                    let row = std::ptr::read_unaligned(
+                        base.add(header_off + i * row_size) as *const MIB_TCP6ROW_OWNER_PID
+                    );
                     let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
                     let addr = format!("[{}]", Ipv6Addr::from(row.ucLocalAddr));
                     let pid = row.dwOwningPid;
-                    let proc_name = pid_names
-                        .get(&pid)
-                        .cloned()
-                        .unwrap_or_else(|| format!("PID {pid}"));
                     ports.push(OpenPortSnapshot {
                         protocol: "TCP6".into(),
                         local_addr: addr,
                         port,
                         pid,
-                        process_name: proc_name,
+                        process_name: pid_names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}")),
                         state: "LISTEN".into(),
                     });
                 }
             }
+            break;
         }
 
-        // UDP listeners (IPv4)
+        // UDP listeners (IPv4) with 3x retry
         let mut usize_b: u32 = 0;
         let _ = GetExtendedUdpTable(
             std::ptr::null_mut(),
@@ -169,42 +188,51 @@ fn collect_open_ports(pid_names: &HashMap<u32, String>) -> Vec<OpenPortSnapshot>
             UDP_TABLE_OWNER_PID,
             0,
         );
-        if usize_b > 0 {
-            let mut buf = vec![0u8; usize_b as usize];
-            if GetExtendedUdpTable(
-                buf.as_mut_ptr() as *mut _,
+        for _ in 0..3 {
+            if (usize_b as usize) < std::mem::size_of::<u32>() {
+                break;
+            }
+            let mut words = vec![0u32; (usize_b as usize).div_ceil(4) + 8];
+            let buf_bytes = words.len() * 4;
+            usize_b = buf_bytes as u32;
+            let rc = GetExtendedUdpTable(
+                words.as_mut_ptr() as *mut _,
                 &mut usize_b,
                 0,
                 AF_INET as u32,
                 UDP_TABLE_OWNER_PID,
                 0,
-            ) == 0
-            {
-                let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-                let count = table.dwNumEntries as usize;
-                let rows_ptr = table.table.as_ptr() as *const MIB_UDPROW_OWNER_PID;
-                for i in 0..count {
-                    let row = &*rows_ptr.add(i);
+            );
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if rc == 0 {
+                let base = words.as_ptr() as *const u8;
+                let count = words[0] as usize;
+                let row_size = std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+                let header_off = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
+                let max_rows = buf_bytes.saturating_sub(header_off) / row_size;
+                for i in 0..count.min(max_rows) {
+                    let row = std::ptr::read_unaligned(
+                        base.add(header_off + i * row_size) as *const MIB_UDPROW_OWNER_PID
+                    );
                     let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
                     let addr = Ipv4Addr::from(u32::from_be(row.dwLocalAddr)).to_string();
                     let pid = row.dwOwningPid;
-                    let proc_name = pid_names
-                        .get(&pid)
-                        .cloned()
-                        .unwrap_or_else(|| format!("PID {pid}"));
                     ports.push(OpenPortSnapshot {
                         protocol: "UDP".into(),
                         local_addr: addr,
                         port,
                         pid,
-                        process_name: proc_name,
+                        process_name: pid_names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}")),
                         state: "OPEN".into(),
                     });
                 }
             }
+            break;
         }
 
-        // UDP listeners (IPv6)
+        // UDP listeners (IPv6) with 3x retry
         let mut usize_b6: u32 = 0;
         let _ = GetExtendedUdpTable(
             std::ptr::null_mut(),
@@ -214,47 +242,260 @@ fn collect_open_ports(pid_names: &HashMap<u32, String>) -> Vec<OpenPortSnapshot>
             UDP_TABLE_OWNER_PID,
             0,
         );
-        if usize_b6 > 0 {
-            let mut buf = vec![0u8; usize_b6 as usize];
-            if GetExtendedUdpTable(
-                buf.as_mut_ptr() as *mut _,
+        for _ in 0..3 {
+            if (usize_b6 as usize) < std::mem::size_of::<u32>() {
+                break;
+            }
+            let mut words = vec![0u32; (usize_b6 as usize).div_ceil(4) + 8];
+            let buf_bytes = words.len() * 4;
+            usize_b6 = buf_bytes as u32;
+            let rc = GetExtendedUdpTable(
+                words.as_mut_ptr() as *mut _,
                 &mut usize_b6,
                 0,
                 AF_INET6 as u32,
                 UDP_TABLE_OWNER_PID,
                 0,
-            ) == 0
-            {
-                let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
-                let count = table.dwNumEntries as usize;
-                let rows_ptr = table.table.as_ptr() as *const MIB_UDP6ROW_OWNER_PID;
-                for i in 0..count {
-                    let row = &*rows_ptr.add(i);
+            );
+            if rc == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if rc == 0 {
+                let base = words.as_ptr() as *const u8;
+                let count = words[0] as usize;
+                let row_size = std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+                let header_off = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
+                let max_rows = buf_bytes.saturating_sub(header_off) / row_size;
+                for i in 0..count.min(max_rows) {
+                    let row = std::ptr::read_unaligned(
+                        base.add(header_off + i * row_size) as *const MIB_UDP6ROW_OWNER_PID
+                    );
                     let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
                     let addr = format!("[{}]", Ipv6Addr::from(row.ucLocalAddr));
                     let pid = row.dwOwningPid;
-                    let proc_name = pid_names
-                        .get(&pid)
-                        .cloned()
-                        .unwrap_or_else(|| format!("PID {pid}"));
                     ports.push(OpenPortSnapshot {
                         protocol: "UDP6".into(),
                         local_addr: addr,
                         port,
                         pid,
-                        process_name: proc_name,
+                        process_name: pid_names.get(&pid).cloned().unwrap_or_else(|| format!("PID {pid}")),
                         state: "OPEN".into(),
                     });
                 }
             }
+            break;
         }
     }
-    ports.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.protocol.cmp(&b.protocol)));
+    // Prioritize TCP LISTEN sockets before UDP OPEN before truncating to 128
+    ports.sort_by(|a, b| {
+        let rank_a = if a.state == "LISTEN" { 0 } else { 1 };
+        let rank_b = if b.state == "LISTEN" { 0 } else { 1 };
+        rank_a.cmp(&rank_b).then_with(|| a.port.cmp(&b.port)).then_with(|| a.protocol.cmp(&b.protocol))
+    });
     ports.truncate(128);
     ports
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_net_table(
+    content: &str,
+    proto: &str,
+    is_v6: bool,
+    tcp_listen_only: bool,
+) -> Vec<(String, String, u16, u64, &'static str)> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    let mut rows = Vec::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let state_hex = cols[3];
+        if tcp_listen_only && state_hex != "0A" {
+            continue;
+        }
+        let state_label = if tcp_listen_only { "LISTEN" } else { "OPEN" };
+        let Some((ip_hex, port_hex)) = cols[1].split_once(':') else {
+            continue;
+        };
+        let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+            continue;
+        };
+        let Ok(inode) = cols[9].parse::<u64>() else {
+            continue;
+        };
+        let addr = if is_v6 {
+            if ip_hex.len() != 32 {
+                continue;
+            }
+            let mut bytes = [0u8; 16];
+            let mut ok = true;
+            for i in 0..4 {
+                if let Ok(word) = u32::from_str_radix(&ip_hex[i * 8..(i + 1) * 8], 16) {
+                    bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            format!("[{}]", Ipv6Addr::from(bytes))
+        } else {
+            let Ok(word) = u32::from_str_radix(ip_hex, 16) else {
+                continue;
+            };
+            Ipv4Addr::from(word.to_ne_bytes()).to_string()
+        };
+        rows.push((proto.to_string(), addr, port, inode, state_label));
+    }
+    rows
+}
+
+#[cfg(target_os = "linux")]
+fn collect_open_ports(pid_names: &HashMap<u32, String>) -> Vec<OpenPortSnapshot> {
+    let mut inode_to_pid: HashMap<u64, u32> = HashMap::new();
+    if let Ok(proc_entries) = fs::read_dir("/proc") {
+        for entry in proc_entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let fd_dir = entry.path().join("fd");
+            let Ok(fds) = fs::read_dir(fd_dir) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                if let Ok(target) = fs::read_link(fd.path()) {
+                    let s = target.to_string_lossy();
+                    if let Some(rest) = s.strip_prefix("socket:[").and_then(|x| x.strip_suffix(']')) {
+                        if let Ok(inode) = rest.parse::<u64>() {
+                            inode_to_pid.entry(inode).or_insert(pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ports = Vec::new();
+    for (path, proto, is_v6, tcp_listen_only) in [
+        ("/proc/net/tcp", "TCP", false, true),
+        ("/proc/net/tcp6", "TCP6", true, true),
+        ("/proc/net/udp", "UDP", false, false),
+        ("/proc/net/udp6", "UDP6", true, false),
+    ] {
+        if let Ok(content) = fs::read_to_string(path) {
+            for (protocol, local_addr, port, inode, state) in
+                parse_proc_net_table(&content, proto, is_v6, tcp_listen_only)
+            {
+                let pid = inode_to_pid.get(&inode).copied().unwrap_or(0);
+                let process_name = if pid > 0 {
+                    pid_names
+                        .get(&pid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("PID {pid}"))
+                } else {
+                    "—".into()
+                };
+                ports.push(OpenPortSnapshot {
+                    protocol,
+                    local_addr,
+                    port,
+                    pid,
+                    process_name,
+                    state: state.into(),
+                });
+            }
+        }
+    }
+    ports.sort_by(|a, b| {
+        let rank_a = if a.state == "LISTEN" { 0 } else { 1 };
+        let rank_b = if b.state == "LISTEN" { 0 } else { 1 };
+        rank_a
+            .cmp(&rank_b)
+            .then_with(|| a.port.cmp(&b.port))
+            .then_with(|| a.protocol.cmp(&b.protocol))
+    });
+    ports.truncate(128);
+    ports
+}
+
+#[cfg(target_os = "macos")]
+fn collect_open_ports(pid_names: &HashMap<u32, String>) -> Vec<OpenPortSnapshot> {
+    let Ok(out) = std::process::Command::new("lsof")
+        .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-F", "pcnP"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut ports = Vec::new();
+    let mut cur_pid: u32 = 0;
+    let mut cur_cmd = String::new();
+    let mut cur_proto = "TCP".to_string();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            cur_pid = rest.parse::<u32>().unwrap_or(0);
+            cur_cmd.clear();
+            cur_proto = "TCP".into();
+        } else if let Some(rest) = line.strip_prefix('c') {
+            cur_cmd = rest.to_string();
+        } else if let Some(rest) = line.strip_prefix('P') {
+            cur_proto = rest.to_ascii_uppercase();
+        } else if let Some(rest) = line.strip_prefix('n') {
+            let Some((host, port_str)) = rest.rsplit_once(':') else {
+                continue;
+            };
+            let Ok(port) = port_str.parse::<u16>() else {
+                continue;
+            };
+            let is_v6 = host.starts_with('[') && host.ends_with(']');
+            let protocol = match (cur_proto.as_str(), is_v6) {
+                ("UDP", true) => "UDP6",
+                ("UDP", false) => "UDP",
+                (_, true) => "TCP6",
+                _ => "TCP",
+            };
+            let state = if protocol.starts_with("TCP") {
+                "LISTEN"
+            } else {
+                "OPEN"
+            };
+            let process_name = if !cur_cmd.is_empty() {
+                cur_cmd.clone()
+            } else {
+                pid_names
+                    .get(&cur_pid)
+                    .cloned()
+                    .unwrap_or_else(|| format!("PID {cur_pid}"))
+            };
+            ports.push(OpenPortSnapshot {
+                protocol: protocol.into(),
+                local_addr: host.to_string(),
+                port,
+                pid: cur_pid,
+                process_name,
+                state: state.into(),
+            });
+        }
+    }
+    ports.sort_by(|a, b| {
+        let rank_a = if a.state == "LISTEN" { 0 } else { 1 };
+        let rank_b = if b.state == "LISTEN" { 0 } else { 1 };
+        rank_a
+            .cmp(&rank_b)
+            .then_with(|| a.port.cmp(&b.port))
+            .then_with(|| a.protocol.cmp(&b.protocol))
+    });
+    ports.truncate(128);
+    ports
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn collect_open_ports(_pid_names: &HashMap<u32, String>) -> Vec<OpenPortSnapshot> {
     Vec::new()
 }
@@ -289,11 +530,13 @@ impl TelemetryMonitor {
         let store = Arc::clone(&self.latest);
         let detailed_flag = Arc::clone(&self.detailed);
         thread::spawn(move || {
-            let mut sys = System::new_all();
+            let mut sys = System::new();
             let mut disks = Disks::new_with_refreshed_list();
             let mut networks = Networks::new_with_refreshed_list();
+            sys.refresh_memory();
             sys.refresh_cpu_all();
             thread::sleep(Duration::from_millis(250));
+            let mut last_net_sample = Instant::now();
             let mut tick_count: u64 = 0;
 
             loop {
@@ -310,6 +553,8 @@ impl TelemetryMonitor {
                     );
                 }
                 networks.refresh(true);
+                let net_dt = last_net_sample.elapsed().as_secs_f64().max(0.25);
+                last_net_sample = Instant::now();
                 if (is_detailed && tick_count % 5 == 0) || tick_count % 15 == 0 {
                     disks.refresh(true);
                 }
@@ -333,16 +578,18 @@ impl TelemetryMonitor {
                     0.0
                 };
 
-                let mut rx_sec: u64 = 0;
-                let mut tx_sec: u64 = 0;
+                let mut rx_total: u64 = 0;
+                let mut tx_total: u64 = 0;
                 for (_name, net) in networks.iter() {
-                    rx_sec = rx_sec.saturating_add(net.received());
-                    tx_sec = tx_sec.saturating_add(net.transmitted());
+                    rx_total = rx_total.saturating_add(net.received());
+                    tx_total = tx_total.saturating_add(net.transmitted());
                 }
+                let rx_sec = (rx_total as f64 / net_dt).round() as u64;
+                let tx_sec = (tx_total as f64 / net_dt).round() as u64;
 
                 let mut pid_names = HashMap::new();
                 let procs: Vec<ProcessSnapshot> = if poll_procs {
-                    let mut list: Vec<ProcessSnapshot> = sys
+                    let all: Vec<ProcessSnapshot> = sys
                         .processes()
                         .iter()
                         .map(|(pid, p)| {
@@ -357,9 +604,20 @@ impl TelemetryMonitor {
                             }
                         })
                         .collect();
-                    list.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
-                    list.truncate(24);
-                    list
+                    let mut by_ram = all.clone();
+                    by_ram.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
+                    let mut by_cpu = all;
+                    by_cpu.sort_by(|a, b| b.cpu_pct.partial_cmp(&a.cpu_pct).unwrap_or(std::cmp::Ordering::Equal));
+                    let mut seen = std::collections::HashSet::new();
+                    let mut merged = Vec::with_capacity(28);
+                    for p in by_ram.into_iter().take(16).chain(by_cpu.into_iter().take(12)) {
+                        if seen.insert(p.pid) {
+                            merged.push(p);
+                        }
+                    }
+                    merged.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
+                    merged.truncate(28);
+                    merged
                 } else {
                     store
                         .lock()
@@ -418,9 +676,10 @@ impl TelemetryMonitor {
                 let _ = app.emit("telemetry:snapshot", &snap);
 
                 tick_count += 1;
+                let sleep_ms = if is_detailed { 1000 } else { 2000 };
                 let elapsed = tick_start.elapsed();
-                if elapsed < Duration::from_millis(1000) {
-                    thread::sleep(Duration::from_millis(1000) - elapsed);
+                if elapsed < Duration::from_millis(sleep_ms) {
+                    thread::sleep(Duration::from_millis(sleep_ms) - elapsed);
                 }
             }
         });
@@ -447,7 +706,11 @@ pub fn kill_process_by_pid(pid: u32) -> Result<(), String> {
 pub fn read_git_branch(cwd: &str) -> String {
     let mut normalized = cwd.trim().to_string();
     if cfg!(windows) && normalized.starts_with('/') {
-        let after = normalized.strip_prefix("/cygdrive/").or_else(|| normalized.strip_prefix('/')).unwrap_or("");
+        let after = normalized
+            .strip_prefix("/cygdrive/")
+            .or_else(|| normalized.strip_prefix("/mnt/"))
+            .or_else(|| normalized.strip_prefix('/'))
+            .unwrap_or("");
         let ab = after.as_bytes();
         if !after.is_empty() && ab[0].is_ascii_alphabetic() && (ab.len() == 1 || ab[1] == b'/') {
             let d = (ab[0] as char).to_ascii_uppercase();
@@ -457,14 +720,29 @@ pub fn read_git_branch(cwd: &str) -> String {
     }
     let mut cur = Path::new(&normalized);
     loop {
-        let head = cur.join(".git").join("HEAD");
-        if head.is_file() {
-            if let Ok(content) = fs::read_to_string(&head) {
-                let trimmed = content.trim();
-                if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-                    return branch.to_string();
+        let dot_git = cur.join(".git");
+        let head_path = if dot_git.is_dir() {
+            Some(dot_git.join("HEAD"))
+        } else if dot_git.is_file() {
+            // Support git worktrees & submodules where `.git` is a file containing `gitdir: <path>`
+            fs::read_to_string(&dot_git).ok().and_then(|txt| {
+                let raw = txt.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+                let gd = Path::new(raw);
+                let resolved = if gd.is_absolute() { gd.to_path_buf() } else { cur.join(gd) };
+                Some(resolved.join("HEAD"))
+            })
+        } else {
+            None
+        };
+        if let Some(head) = head_path {
+            if head.is_file() {
+                if let Ok(content) = fs::read_to_string(&head) {
+                    let trimmed = content.trim();
+                    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+                        return branch.to_string();
+                    }
+                    return trimmed.chars().take(7).collect();
                 }
-                return trimmed.chars().take(7).collect();
             }
         }
         match cur.parent() {
@@ -509,5 +787,29 @@ mod tests {
             let _count = ports.len();
         }
         drop(listener);
+    }
+
+    #[test]
+    fn parses_linux_proc_net_ipv4_and_ipv6_entries() {
+        let v4 = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 42424 1 0000000000000000 100 0 0 10 0\n\
+   1: 0100007F:1F91 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 42425 1 0000000000000000 100 0 0 10 0\n";
+        let rows_v4 = parse_proc_net_table(v4, "TCP", false, true);
+        assert_eq!(rows_v4.len(), 1);
+        assert_eq!(rows_v4[0].0, "TCP");
+        assert_eq!(rows_v4[0].1, "127.0.0.1");
+        assert_eq!(rows_v4[0].2, 8080);
+        assert_eq!(rows_v4[0].3, 42424);
+        assert_eq!(rows_v4[0].4, "LISTEN");
+
+        let v6 = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 00000000000000000000000001000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 55555 1 0000000000000000 100 0 0 10 0\n";
+        let rows_v6 = parse_proc_net_table(v6, "TCP6", true, true);
+        assert_eq!(rows_v6.len(), 1);
+        assert_eq!(rows_v6[0].1, "[::1]");
+        assert_eq!(rows_v6[0].2, 3000);
+        assert_eq!(rows_v6[0].3, 55555);
     }
 }

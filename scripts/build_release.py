@@ -19,8 +19,20 @@ def build_host(build: Path, jobs: int = 2) -> Path:
     if jobs < 1:
         raise ValueError('Build jobs must be positive')
     build.mkdir(parents=True, exist_ok=False)
-    subprocess.run(['cmake', '-S', str(ROOT), '-B', str(build), '-DCMAKE_BUILD_TYPE=Release',
-                    '-DNEUROSHELL_BUILD_TESTS=ON', f'-DPython3_EXECUTABLE={sys.executable}'], check=True)
+    cmake_cmd = [
+        'cmake', '-S', str(ROOT), '-B', str(build), '-DCMAKE_BUILD_TYPE=Release',
+        '-DNEUROSHELL_BUILD_TESTS=ON', f'-DPython3_EXECUTABLE={sys.executable}',
+    ]
+    pubkey = (
+        os.environ.get('NEUROSHELL_UPDATE_PUBKEY')
+        or os.environ.get('NEUROSHELL_RELEASE_PUBLIC_KEY')
+        or ''
+    ).strip()
+    if pubkey:
+        if len(pubkey) != 64 or any(c not in '0123456789abcdefABCDEF' for c in pubkey):
+            raise ValueError('NEUROSHELL_UPDATE_PUBKEY must be a 64-character hex Ed25519 public key')
+        cmake_cmd.append(f'-DNEUROSHELL_UPDATE_PUBKEY={pubkey.lower()}')
+    subprocess.run(cmake_cmd, check=True)
     subprocess.run(['cmake', '--build', str(build), '--config', 'Release', '--parallel', str(jobs)], check=True)
     subprocess.run(['ctest', '--test-dir', str(build), '-C', 'Release', '--output-on-failure'], check=True)
     host = build / ('Release/NeuroShell.exe' if os.name == 'nt' else 'neuroshell')

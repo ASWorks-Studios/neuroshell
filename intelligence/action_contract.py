@@ -81,8 +81,11 @@ def destructive_intent(query: str) -> bool:
 def destructive_command(command: str) -> bool:
     """Preserve known destructive effects even if a recipe omitted its flag."""
     return bool(re.search(
-        r"\b(?:rm|rmdir|del|remove-item|stop-process|kill|fuser|shutdown|reboot)\b"
-        r"|\bgit\s+(?:reset\s+--hard|clean\s+-(?:\w*f\w*|-force)|branch\s+-[dD]|checkout\s+--)\b"
+        r"\b(?:rm|rmdir|del|remove-item|stop-process|kill|pkill|killall|taskkill|fuser|shutdown|reboot)\b"
+        r"|\b(?:format-volume|clear-disk|initialize-disk|remove-partition|clear-recyclebin|diskpart)\b"
+        r"|\breg\s+delete\b|\bchmod\s+-R\s+777\s+/"
+        r"|\bgit\s+(?:reset\s+--hard|clean\s+-(?:\w*f\w*|-force)|branch\s+-[dD]|checkout\s+--|push\s+(?:-f|--force)(?:\s|$))\b"
+        r"|\bgit\s+push\s+\S+\s+\+\S+"
         r"|\bdocker\s+(?:(?:container|image|system|volume|network)\s+prune|rm|rmi|stop)\b"
         r"|\bgh\s+repo\s+delete\b|\bterraform\s+destroy\b|\bfind\b.*\s-delete\b",
         command, re.I))
@@ -95,8 +98,19 @@ def request_constraint_reason(query: str, canonical: str, template: str, slots: 
     generative planner may handle richer requests through its own reviewed plan.
     """
     required = set(_SLOT.findall(template))
+    canonical_low = canonical.casefold()
     for key in {"dir", "file", "branch", "container", "user", "repo", "count", "ext", "pkg"} & slots.keys():
-        if key not in required and slots[key].casefold() not in canonical.casefold():
+        if key in required:
+            continue
+        val = slots[key].casefold().strip()
+        if not val:
+            continue
+        # Use token/boundary matching so e.g. ext='py' NEVER falsely matches 'python'.
+        if key == "ext":
+            ext_pat = rf"(?<![A-Za-z0-9_])\.?{re.escape(val.lstrip('.'))}(?![A-Za-z0-9_])"
+            if not re.search(ext_pat, canonical_low):
+                return f"The retrieved action does not preserve the requested {key}."
+        elif not re.search(rf"(?<![A-Za-z0-9_]){re.escape(val)}(?![A-Za-z0-9_])", canonical_low):
             return f"The retrieved action does not preserve the requested {key}."
     for match in re.finditer(
         r"\b(?:in|under|within|for|from)\s+(?:the\s+)?(?:project|directory|folder|file|user|namespace|container)\s+\S+",

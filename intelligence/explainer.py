@@ -6,6 +6,7 @@ Offline database for 50+ common commands, man-page integration,
 interactive flag drill-down, and visual pipeline diagrams.
 """
 
+import re
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -126,8 +127,8 @@ class Explainer:
         # 2. Man-page / --help
         man_result = self._explain_manpage(base_cmd)
 
-        # 3. LLM fallback
-        if self.llm:
+        # 3. LLM fallback (only when an LLM is actually available — never pay 2s context scan for retired LLM)
+        if self.llm and getattr(self.llm, "is_available", lambda: True)():
             return self._explain_llm(command, man_result)
 
         return ExplainResult(
@@ -192,15 +193,18 @@ class Explainer:
         clean_cmd = base_cmd.strip().lower()
         if clean_cmd in self.SAFE_HELP_COMMANDS:
             try:
-                r = subprocess.run([base_cmd, "--help"], capture_output=True, text=True, timeout=3)
+                r = subprocess.run([clean_cmd, "--help"], capture_output=True, text=True, timeout=3)
                 out = r.stdout or r.stderr
                 if out:
                     lines = [ln for ln in out.split("\n") if ln.strip()][:10]
                     return "\n".join(lines)
             except Exception:
                 pass
+        # Guard against flag/argument injection into `man -f`
+        if not clean_cmd or clean_cmd.startswith("-") or not re.fullmatch(r"[a-z0-9._+-]{1,64}", clean_cmd):
+            return ""
         try:
-            r = subprocess.run(["man", "-f", base_cmd], capture_output=True, text=True, timeout=3)
+            r = subprocess.run(["man", "-f", "--", clean_cmd], capture_output=True, text=True, timeout=3)
             if r.returncode == 0:
                 return r.stdout.strip()
         except Exception:

@@ -1,23 +1,22 @@
 import React from "react";
-import { AlertTriangle, CheckCircle2, Download, Loader2, RefreshCw, Sparkles, X } from "lucide-react";
-import type { ModelBootstrapState } from "../types";
+import { AlertTriangle, CheckCircle2, Download, Loader2, RefreshCw, X } from "lucide-react";
+import { useModelStatus } from "../stores/telemetryStore";
 
 interface ModelSetupToastProps {
-  status: ModelBootstrapState | null;
   minimized: boolean;
   readyFadeVisible: boolean;
   onMinimize: () => void;
   onRetry: () => void;
 }
 
-export const ModelSetupToast: React.FC<ModelSetupToastProps> = ({
-  status,
+export const ModelSetupToast: React.FC<ModelSetupToastProps> = React.memo(({
   minimized,
   readyFadeVisible,
   onMinimize,
   onRetry,
 }) => {
-  if (!status || minimized) return null;
+  const status = useModelStatus();
+  if (!status || minimized || status.phase === "disabled") return null;
 
   const isDownloading =
     status.phase === "downloading_tier1" ||
@@ -31,21 +30,15 @@ export const ModelSetupToast: React.FC<ModelSetupToastProps> = ({
 
   if (status.phase === "ready" && !isReadyBanner) return null;
 
-  // Compact single-line pill for routine startup "Model Loading..."
   if (!status.is_first_setup && isLoading) {
     return (
       <div className="model-toast model-toast-compact" role="status" aria-live="polite">
-        <Loader2 size={13} className="ns-spin" style={{ color: "var(--accent)", flexShrink: 0 }} />
-        <span className="mono" style={{ fontSize: 11.5, color: "var(--text-primary)" }}>
-          Model Loading...
+        <Loader2 size={12} className="ns-spin" style={{ color: "var(--accent)", flexShrink: 0 }} />
+        <span className="mono" style={{ fontSize: 11, color: "var(--text-primary)" }}>
+          Warming local AI...
         </span>
-        <button
-          type="button"
-          className="model-toast-close"
-          onClick={onMinimize}
-          title="Hide"
-        >
-          <X size={12} />
+        <button type="button" className="model-toast-close" onClick={onMinimize} title="Hide">
+          <X size={11} />
         </button>
       </div>
     );
@@ -90,9 +83,7 @@ export const ModelSetupToast: React.FC<ModelSetupToastProps> = ({
         </div>
       </div>
 
-      <div className="model-toast-detail mono">
-        {status.detail}
-      </div>
+      <div className="model-toast-detail mono">{status.detail}</div>
 
       {(isDownloading || (isLoading && status.is_first_setup)) && (
         <>
@@ -103,11 +94,11 @@ export const ModelSetupToast: React.FC<ModelSetupToastProps> = ({
             />
           </div>
           <div className="model-toast-foot">
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-              <Sparkles size={10} style={{ color: "var(--accent)" }} />
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <span className="tab-status-dot" style={{ background: "var(--accent)" }} />
               {status.tier1_ready
-                ? "Tier-1 Fast AI active · finishing Coder-0.5B"
-                : "Terminal ready — AI installing in background"}
+                ? "Tier-1 Router active · finishing Coder-0.5B"
+                : "Terminal ready — local AI installing in background"}
             </span>
           </div>
         </>
@@ -115,7 +106,16 @@ export const ModelSetupToast: React.FC<ModelSetupToastProps> = ({
 
       {isError && (
         <div className="model-toast-actions">
-          <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <span
+            className="mono"
+            style={{
+              fontSize: 10.5,
+              color: "var(--text-muted)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
             {status.error || "Download interrupted"}
           </span>
           {status.can_retry && (
@@ -128,4 +128,4 @@ export const ModelSetupToast: React.FC<ModelSetupToastProps> = ({
       )}
     </div>
   );
-};
+});

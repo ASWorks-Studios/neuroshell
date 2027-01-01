@@ -152,4 +152,4 @@ class NeuroShellAPI:
 # Multi-Machine Sync
 # ═══════════════════════════════════════════════════════════
 
-from extensions.config_transfer import MachineSync as MachineSync
+from extensions.config_transfer import MachineSync  # noqa: F401

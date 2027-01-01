@@ -44,11 +44,11 @@ def _safe_elevated_cmd(cmd: str) -> str:
     cleaned = (cmd or "").strip()
     if not cleaned or any(ord(c) < 32 for c in cleaned):
         return ""
-    if not _IS_WINDOWS:
-        return f"sudo {cleaned}"
     # Reject shell expansion / breakout metacharacters before generating an elevated wrapper
     if any(c in cleaned for c in ('$', '`', '"', ';', '|', '&', '%', '!', '<', '>', '\r', '\n')):
         return ""
+    if platform.system() != "Windows":
+        return f"sudo {cleaned}"
     safe_arg = cleaned.replace("'", "''")
     return f"powershell -NoProfile -Command \"Start-Process cmd -ArgumentList '/c {safe_arg}' -Verb RunAs\""
 
@@ -351,7 +351,7 @@ _PATTERNS = [
     {
         "regex": r"permission denied|Access is denied",
         "fix_fn": lambda m, cmd: FixResult(
-            fix_command=f"sudo {cmd}" if platform.system() != "Windows" else "",
+            fix_command=_safe_elevated_cmd(cmd),
             explanation="Permission denied — run with elevated privileges",
             confidence=0.85,
             root_cause="permission",
@@ -690,14 +690,26 @@ class ErrorFixer:
                             target_shell = shell_name(raw_shell, platform.system())
                             fix = slm.fix_error(failed_command, error_output, shell=target_shell)
                             if fix and (fix.fix_command or fix.explanation):
+                                safe_cmd = fix.fix_command or ""
+                                if safe_cmd:
+                                    from intelligence.sanitizer import LLMSanitizer
+                                    san = LLMSanitizer().sanitize(safe_cmd, user_input=failed_command)
+                                    if not san.is_safe:
+                                        return FixResult(
+                                            fix_command="",
+                                            explanation=f"Blocked unsafe auto-fix suggestion: {san.reason}",
+                                            confidence=0.0,
+                                            root_cause=fix.root_cause,
+                                        )
+                                    safe_cmd = san.sanitized_command or safe_cmd
                                 return FixResult(
-                                    fix_command=fix.fix_command,
+                                    fix_command=safe_cmd,
                                     explanation=fix.explanation or "Generated locally by NeuroShell Fixer LoRA",
-                                    confidence=0.88 if fix.fix_command else 0.35,
+                                    confidence=0.88 if safe_cmd else 0.35,
                                     root_cause=fix.root_cause,
                                     provenance=ProvenanceTag(
                                         source=ProvenanceSource.LOCAL,
-                                        confidence=0.88 if fix.fix_command else 0.35,
+                                        confidence=0.88 if safe_cmd else 0.35,
                                         detail="local_slm:fixer_lora",
                                         latency_ms=fix.latency_ms,
                                     ),
@@ -715,10 +727,14 @@ class ErrorFixer:
                 ),
             )
 
+        from intelligence.pii_scrubber import scrub
+        from intelligence.sanitizer import LLMSanitizer
         from llm.prompts import fix_prompt
 
-        ctx = self.context.get_context_summary()
-        system, user = fix_prompt(error_output[:500], failed_command, ctx)
+        ctx = scrub(self.context.get_context_summary() or "")
+        safe_error = scrub((error_output or "")[:500])
+        safe_cmd = scrub(failed_command or "")
+        system, user = fix_prompt(safe_error, safe_cmd, ctx)
 
         start = time.monotonic()
         result = self.llm.generate_json(user, system)
@@ -756,11 +772,32 @@ class ErrorFixer:
         except (ValueError, TypeError):
             conf = 0.5
 
+        sanitizer = LLMSanitizer()
+        raw_fix = str(result.get("fix_command") or "").strip()
+        explanation = str(result.get("explanation") or "")
+        safe_fix = ""
+        if raw_fix:
+            sanitized = sanitizer.sanitize(raw_fix, source="llm_error_fixer")
+            if sanitized.is_safe:
+                safe_fix = sanitized.command
+            else:
+                conf = 0.0
+                warn_msg = "; ".join(sanitized.warnings) or "Unsafe command blocked"
+                explanation = (explanation + f" [Blocked by sanitizer: {warn_msg}]").strip()
+
         raw_alts = result.get("alternative_fixes", [])
-        safe_alts = [str(a) for a in raw_alts if isinstance(a, str)] if isinstance(raw_alts, list) else []
+        safe_alts: list[str] = []
+        if isinstance(raw_alts, list):
+            for alt in raw_alts:
+                if not isinstance(alt, str) or not alt.strip():
+                    continue
+                alt_res = sanitizer.sanitize(alt, source="llm_error_fixer")
+                if alt_res.is_safe and alt_res.command:
+                    safe_alts.append(alt_res.command)
+
         return FixResult(
-            fix_command=str(result.get("fix_command") or ""),
-            explanation=str(result.get("explanation") or ""),
+            fix_command=safe_fix,
+            explanation=explanation,
             confidence=conf,
             alternative_fixes=safe_alts,
             root_cause=str(result.get("root_cause") or ""),

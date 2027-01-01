@@ -41,7 +41,7 @@ RUNTIME_PACKAGES = (
     "rich>=13.0",
     "psutil>=5.9",
     "toml>=0.10",
-    "cryptography>=42.0",
+    "cryptography>=50.0.2,<51",
     "colorama>=0.4",
 )
 
@@ -70,6 +70,7 @@ ROOT_FILES = (
     "LICENSE",
     "LICENSE.txt",
     "THIRD_PARTY_NOTICES.md",
+    "PRIVACY.md",
     "README.md",
 )
 
@@ -393,7 +394,7 @@ def write_checksums(out_dir: Path) -> None:
     for p in sorted(out_dir.iterdir()):
         if p.is_file() and p.name != "SHA256SUMS.txt":
             lines.append(f"{sha256_file(p)}  {p.name}")
-    sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     print(f"[ok] Wrote {sums_path.name} ({len(lines)} assets)")
 
 

@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: ASWorksStudios.NeuroShellTerminal
+PackageVersion: 5.20.0
+PackageLocale: en-US
+Publisher: ASWorks Studios
+PublisherUrl: https://github.com/ASWorks-Studios
+PublisherSupportUrl: https://github.com/ASWorks-Studios/neuroshell/issues
+Author: Abneesh Singh
+PackageName: NeuroShell Terminal
+PackageUrl: https://github.com/ASWorks-Studios/neuroshell
+License: Apache-2.0
+LicenseUrl: https://github.com/ASWorks-Studios/neuroshell/blob/v5.20.0/LICENSE
+PrivacyUrl: https://github.com/ASWorks-Studios/neuroshell/blob/v5.20.0/PRIVACY.md
+ShortDescription: Local-first AI-assisted developer terminal with offline Dual-Engine v2 models.
+Description: >-
+  NeuroShell Terminal is a fast, open-source multi-pane developer terminal built with
+  Tauri v2, xterm.js, and Rust. It translates plain English into safe shell commands,
+  explains commands, and diagnoses errors 100% locally with zero telemetry. Distributed
+  unsigned with SHA-256 checksums published in SHA256SUMS.txt.
+Moniker: neuroshell-terminal
+Tags:
+  - terminal
+  - shell
+  - ai
+  - offline
+  - powershell
+  - wsl
+  - developer-tools
+Documentations:
+  - DocumentLabel: Unsigned Install & Verification Guide
+    DocumentUrl: https://github.com/ASWorks-Studios/neuroshell/blob/v5.20.0/docs/UNSIGNED_INSTALL_GUIDE.md
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

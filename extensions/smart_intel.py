@@ -211,12 +211,30 @@ def detect_project(cwd: str = ".") -> ProjectInfo | None:
         # Check package.json for npm markers
         if "npm_marker" in sig and (cwd_path / "package.json").exists():
             try:
-                pkg = __import__("json").loads((cwd_path / "package.json").read_text())
+                pkg = __import__("json").loads((cwd_path / "package.json").read_text(encoding="utf-8"))
                 deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
                 if sig["npm_marker"] in deps:
                     score += 3
             except Exception:
                 pass
+
+        # Require pip_marker evidence (e.g. FastAPI) so plain main.py isn't misclassified
+        if "pip_marker" in sig:
+            marker = sig["pip_marker"].lower()
+            marker_found = False
+            for dep_file in ("requirements.txt", "pyproject.toml", "setup.py", "main.py"):
+                fp = cwd_path / dep_file
+                if fp.is_file():
+                    try:
+                        if marker in fp.read_text(encoding="utf-8", errors="ignore").lower():
+                            marker_found = True
+                            break
+                    except OSError:
+                        pass
+            if marker_found:
+                score += 3
+            else:
+                score = 0
 
         if score > best_score:
             best_score = score

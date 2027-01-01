@@ -263,12 +263,13 @@ class AdaptiveTableFormatter:
         return allocated
 
     def _align_and_truncate(self, text: str, width: int, align: str = "left") -> str:
-        """Truncate with ellipsis if text exceeds width, then align."""
+        """Truncate with ellipsis if text exceeds width, then align (ANSI-safe)."""
         vlen = visual_len(text)
         if vlen > width:
+            plain = strip_ansi(text)
             if width <= 3:
-                return text[:width]
-            return text[: width - 3] + "..."
+                return plain[:width]
+            return plain[: width - 3] + "..."
 
         pad_needed = width - vlen
         if align == "right":
@@ -576,8 +577,8 @@ if __name__ == "__main__":
     # Built-in demonstration if run with zero arguments
     sample_tsv = (
         "ASWorks-Studios/neuroshell\tProduction NeuroShell AI Terminal\tpublic\t2026-10-11T18:20:44Z\n"
-        "abneeshsingh21/konvert\tDeterministic English-to-Code Compiler — Write English, Ship Code\tpublic\t2026-10-06T00:15:14Z\n"
-        "abneeshsingh21/syting\tNext-generation dating application backend\tprivate\t2026-10-01T15:42:36Z\n"
+        "example-org/cli-toolkit\tCross-platform developer CLI utilities\tpublic\t2026-10-06T00:15:14Z\n"
+        "example-org/service-api\tInternal service backend\tprivate\t2026-10-01T15:42:36Z\n"
     )
     print(arranger.arrange(sample_tsv, title="GitHub Repositories"))
 

@@ -1,0 +1,40 @@
+name: neuroshell-terminal
+base: core24
+version: "5.20.0"
+summary: Local-first AI-assisted developer terminal with offline models
+description: |
+  NeuroShell Terminal is an open-source multi-pane developer terminal built with
+  Tauri v2, xterm.js, and Rust. It translates plain English into safe shell
+  commands, explains commands, and diagnoses errors locally with zero telemetry.
+  Classic confinement is used so you can invoke host compilers, git, docker,
+  and native shells directly.
+grade: stable
+confinement: classic
+license: Apache-2.0
+website: https://github.com/ASWorks-Studios/neuroshell
+source-code: https://github.com/ASWorks-Studios/neuroshell
+issues: https://github.com/ASWorks-Studios/neuroshell/issues
+
+apps:
+  neuroshell-terminal:
+    command: bin/neuroshell-terminal
+    desktop: share/applications/dev.neuroshell.terminal.desktop
+    environment:
+      NEUROSHELL_HOME: $SNAP/share/neuroshell
+
+parts:
+  neuroshell-terminal:
+    plugin: dump
+    source: https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.20.0/NeuroShell-Terminal-5.20.0-amd64.deb
+    source-type: deb
+    stage-packages:
+      - libwebkit2gtk-4.1-0
+      - libgtk-3-0
+      - python3
+      - python3-numpy
+      - wl-clipboard
+      - xclip
+    organize:
+      usr/bin/neuroshell-terminal: bin/neuroshell-terminal
+      usr/share/applications/dev.neuroshell.terminal.desktop: share/applications/dev.neuroshell.terminal.desktop
+      usr/lib/neuroshell: share/neuroshell

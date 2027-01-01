@@ -96,7 +96,7 @@ def test_directory_is_not_a_source_file(tmp_path):
     assert not result.success and 'file' in result.error.lower()
 
 
-def test_relative_workspace_uses_its_own_python(tmp_path, monkeypatch):
+def test_relative_workspace_skips_untrusted_venv_by_default_and_uses_when_opted_in(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     workspace = tmp_path / 'project'
     runtime = workspace / '.venv' / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
@@ -105,7 +105,15 @@ def test_relative_workspace_uses_its_own_python(tmp_path, monkeypatch):
     (workspace / 'main.py').touch()
     run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
     monkeypatch.setattr('operations.code_runner.subprocess.run', run)
+    monkeypatch.delenv('NEUROSHELL_TRUST_LOCAL_VENV', raising=False)
+
+    # Default fail-closed: does NOT auto-execute an untrusted workspace .venv
     assert UniversalCodeRunner('project').run('main.py').success
+    assert Path(run.call_args.args[0][0]) != runtime
+    assert Path(run.call_args.kwargs['cwd']) == workspace
+
+    # Explicit opt-in uses workspace .venv
+    assert UniversalCodeRunner('project', allow_local_venv=True).run('main.py').success
     assert Path(run.call_args.args[0][0]) == runtime
     assert Path(run.call_args.kwargs['cwd']) == workspace
 
@@ -205,12 +213,16 @@ def test_zig_program_flags_are_not_compiler_flags(tmp_path, monkeypatch):
 def test_python_environment_matches_host_platform(tmp_path, monkeypatch, windows):
     import operations.code_runner as module
     monkeypatch.setattr(module, '_IS_WINDOWS', windows)
+    monkeypatch.delenv('NEUROSHELL_TRUST_LOCAL_VENV', raising=False)
     for name in ('Scripts/python.exe', 'bin/python'):
         executable = tmp_path / '.venv' / name
         executable.parent.mkdir(parents=True, exist_ok=True)
         executable.touch()
     expected = tmp_path / '.venv' / ('Scripts/python.exe' if windows else 'bin/python')
-    assert UniversalCodeRunner(tmp_path)._find_python() == str(expected)
+    # Untrusted local .venv is ignored by default
+    assert UniversalCodeRunner(tmp_path)._find_python() != str(expected)
+    # Explicit opt-in selects host-matching venv executable
+    assert UniversalCodeRunner(tmp_path, allow_local_venv=True)._find_python() == str(expected)
 
 
 def test_compiler_uses_resolved_executable_not_workspace_name(tmp_path, monkeypatch):

@@ -1,7 +1,20 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  Activity,
+  Columns2,
+  Cpu,
+  LayoutGrid,
+  Maximize2,
+  Network,
+  Palette,
+  Rows2,
+  TerminalSquare,
+  ToggleLeft,
+  XCircle,
+} from "lucide-react";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { LiveMonitorDrawer } from "./components/LiveMonitorDrawer";
 import { ModelSetupToast } from "./components/ModelSetupToast";
@@ -9,6 +22,7 @@ import { OutputInspectorModal } from "./components/OutputInspectorModal";
 import { SplitContainer } from "./components/SplitContainer";
 import { StatusFooter } from "./components/StatusFooter";
 import { TitleBar } from "./components/TitleBar";
+import { pushTelemetry, setIpcStatus, setModelStatus } from "./stores/telemetryStore";
 import type {
   AppSettings,
   IpcStatusResponse,
@@ -24,10 +38,11 @@ import {
   computeLayout,
   equalizeTree,
   findAdjacentPane,
-  removeLeafFromTree,
+  removeLeafBalanced,
   splitLeafBalanced,
   updateSplitRatio,
 } from "./utils/layoutEngine";
+import { IS_MAC, fmtShortcut, isPrimaryMod } from "./utils/platform";
 
 function uid(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
@@ -39,21 +54,13 @@ function quoteDroppedPath(rawPath: string, dialect: string, shellId?: string): s
   let pathVal = rawPath;
   if (s === "wsl" || s.startsWith("wsl:")) {
     const m = /^([a-zA-Z]):[\\/](.*)$/.exec(rawPath);
-    if (m) {
-      pathVal = `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, "/")}`;
-    } else {
-      pathVal = rawPath.replace(/\\/g, "/");
-    }
+    pathVal = m ? `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, "/")}` : rawPath.replace(/\\/g, "/");
   } else if (s === "gitbash") {
     const m = /^([a-zA-Z]):[\\/](.*)$/.exec(rawPath);
-    if (m) {
-      pathVal = `/${m[1].toLowerCase()}/${m[2].replace(/\\/g, "/")}`;
-    } else {
-      pathVal = rawPath.replace(/\\/g, "/");
-    }
+    pathVal = m ? `/${m[1].toLowerCase()}/${m[2].replace(/\\/g, "/")}` : rawPath.replace(/\\/g, "/");
   }
   if (d === "cmd") {
-    return /[\s&^()%!|<>]/.test(pathVal) ? `"${pathVal.replace(/"/g, "")}"` : pathVal;
+    return /[\s&^()%!|<>,;]/.test(pathVal) ? `"${pathVal.replace(/"/g, "")}"` : pathVal;
   }
   if (d === "bash" || d === "zsh" || d === "sh" || d === "fish") {
     return /^[A-Za-z0-9_./:-]+$/.test(pathVal) ? pathVal : `'${pathVal.replace(/'/g, "'\\''")}'`;
@@ -72,10 +79,13 @@ const SESSION_KEY = "neuroshell_term_session_v1";
 const DEFAULT_SETTINGS: AppSettings = {
   theme: "obsidian",
   fontSize: 14,
+  fontFamily: "'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace",
+  lineHeight: 1.28,
+  cursorStyle: "bar",
   defaultShellId: "powershell",
   aiEnabled: true,
   drawerSide: "right",
-  drawerSize: 400,
+  drawerSize: 380,
 };
 
 export const App: React.FC = () => {
@@ -91,10 +101,6 @@ export const App: React.FC = () => {
       return DEFAULT_SETTINGS;
     }
   });
-  const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
-  const [cpuHistory, setCpuHistory] = useState<number[]>([]);
-  const [ramHistory, setRamHistory] = useState<number[]>([]);
-  const [rxHistory, setRxHistory] = useState<number[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [monitorTab, setMonitorTab] = useState<MonitorTabId>("ram");
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -103,16 +109,15 @@ export const App: React.FC = () => {
   const [maxInsetPx, setMaxInsetPx] = useState(8);
   const [focusNonce, setFocusNonce] = useState(0);
   const bumpFocus = useCallback(() => setFocusNonce((n) => n + 1), []);
-  const [ipcStatus, setIpcStatus] = useState<IpcStatusResponse>({
-    connected: false,
-    status: "warming",
-    provider: "local",
-    model: "Model Loading...",
-    edition: "standard",
-  });
-  const [modelStatus, setModelStatus] = useState<ModelBootstrapState | null>(null);
   const [modelToastMinimized, setModelToastMinimized] = useState(false);
   const [readyFadeVisible, setReadyFadeVisible] = useState(false);
+
+  const tabsRef = useRef<TerminalTab[]>(tabs);
+  tabsRef.current = tabs;
+  const panesRef = useRef<Record<string, PaneMeta>>(panes);
+  panesRef.current = panes;
+  const activeTabIdRef = useRef<string>(activeTabId);
+  activeTabIdRef.current = activeTabId;
 
   // Sync theme attribute & persisted settings
   useEffect(() => {
@@ -134,6 +139,8 @@ export const App: React.FC = () => {
         cwd,
         gitBranch: "",
         lastExitCode: null,
+        lastDurationMs: null,
+        hasUnreadActivity: false,
         lastCommand: "",
         exited: false,
       };
@@ -141,7 +148,7 @@ export const App: React.FC = () => {
     []
   );
 
-  // Boot initial profiles, workspace cwd, first tab, telemetry stream & IPC status polling
+  // Boot initial profiles, workspace cwd, telemetry store subscription & IPC status polling
   useEffect(() => {
     let mounted = true;
     void (async () => {
@@ -206,16 +213,12 @@ export const App: React.FC = () => {
         ]);
         setActiveTabId(tabId);
       }
-      if (initialSnap) setTelemetry(initialSnap);
+      if (initialSnap) pushTelemetry(initialSnap, false);
       if (status) setIpcStatus(status);
     })();
 
     const unlistenPromise = listen<TelemetrySnapshot>("telemetry:snapshot", (ev) => {
-      const snap = ev.payload;
-      setTelemetry(snap);
-      setCpuHistory((prev) => [...prev.slice(-59), snap.cpu_total_pct]);
-      setRamHistory((prev) => [...prev.slice(-59), snap.ram_pct]);
-      setRxHistory((prev) => [...prev.slice(-59), snap.net_rx_bytes_sec]);
+      pushTelemetry(ev.payload, true);
     });
 
     let readyHideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -252,15 +255,19 @@ export const App: React.FC = () => {
     }, 3500);
 
     const win = getCurrentWindow();
-    void invoke<number>("get_maximized_frame_inset")
-      .then((px) => {
-        if (mounted && Number.isFinite(px) && px >= 0) setMaxInsetPx(px);
-      })
-      .catch(() => {});
+    const refreshInset = () => {
+      void invoke<number>("get_maximized_frame_inset")
+        .then((px) => {
+          if (mounted && Number.isFinite(px) && px >= 0) setMaxInsetPx(px);
+        })
+        .catch(() => {});
+    };
+    refreshInset();
     void win.isMaximized().then((m) => {
       if (mounted) setIsMaximized(m);
     }).catch(() => {});
     const unlistenResizePromise = win.onResized(() => {
+      refreshInset();
       void win.isMaximized().then((m) => {
         if (mounted) setIsMaximized(m);
       }).catch(() => {});
@@ -268,7 +275,8 @@ export const App: React.FC = () => {
 
     const unlistenDropPromise = win.onDragDropEvent((ev) => {
       if (ev.payload.type === "drop" && ev.payload.paths.length > 0) {
-        const p = activePaneRef.current;
+        const curTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current) || tabsRef.current[0];
+        const p = curTab ? panesRef.current[curTab.activePaneId] : undefined;
         if (p?.sessionId) {
           const formatted = ev.payload.paths.map((fp) => quoteDroppedPath(fp, p.dialect, p.shellId)).join(" ") + " ";
           void invoke("write_pty", { sessionId: p.sessionId, data: formatted });
@@ -290,30 +298,44 @@ export const App: React.FC = () => {
 
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) || tabs[0], [tabs, activeTabId]);
   const activePane = activeTab ? panes[activeTab.activePaneId] : undefined;
-  const activePaneRef = React.useRef<PaneMeta | undefined>(activePane);
-  activePaneRef.current = activePane;
 
-  // Throttle Rust telemetry process enumeration when Live Monitor Drawer is collapsed
   useEffect(() => {
     void invoke("telemetry_set_detailed", { enabled: drawerOpen }).catch(() => {});
   }, [drawerOpen]);
 
-  // Persist open tab workspaces across app restarts
+  // Clear unread badge on active pane when switching tabs
+  useEffect(() => {
+    if (!activeTab) return;
+    const p = panesRef.current[activeTab.activePaneId];
+    if (p?.hasUnreadActivity) {
+      setPanes((prev) =>
+        prev[activeTab.activePaneId]
+          ? { ...prev, [activeTab.activePaneId]: { ...prev[activeTab.activePaneId], hasUnreadActivity: false } }
+          : prev
+      );
+    }
+  }, [activeTab?.id, activeTab?.activePaneId]);
+
+  // Debounce session persistence (500ms)
   useEffect(() => {
     if (tabs.length === 0) return;
-    try {
-      const payload: SavedTabEntry[] = tabs
-        .map((t) => {
-          const p = panes[t.activePaneId];
-          if (!p) return null;
-          return { shellId: p.shellId, cwd: p.cwd, customTitle: t.customTitle };
-        })
-        .filter(Boolean) as SavedTabEntry[];
-      if (payload.length > 0) {
-        localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
-      }
-    } catch {}
+    const timer = window.setTimeout(() => {
+      try {
+        const payload: SavedTabEntry[] = tabs
+          .map((t) => {
+            const p = panes[t.activePaneId];
+            if (!p) return null;
+            return { shellId: p.shellId, cwd: p.cwd, customTitle: t.customTitle };
+          })
+          .filter(Boolean) as SavedTabEntry[];
+        if (payload.length > 0) {
+          localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
+        }
+      } catch {}
+    }, 500);
+    return () => window.clearTimeout(timer);
   }, [tabs, panes]);
+
   const activePaneCount = useMemo(
     () => (activeTab ? collectPaneIds(activeTab.root).length : 1),
     [activeTab]
@@ -322,7 +344,8 @@ export const App: React.FC = () => {
   const handleNewTab = useCallback(
     (shellId?: string) => {
       const chosen = shellId || settings.defaultShellId || profiles[0]?.id || "powershell";
-      const cwd = activePane?.cwd || "";
+      const curTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current) || tabsRef.current[0];
+      const cwd = (curTab && panesRef.current[curTab.activePaneId]?.cwd) || "";
       const meta = makePaneMeta(chosen, cwd, profiles);
       const tabId = uid("tab");
       setPanes((prev) => ({ ...prev, [meta.paneId]: meta }));
@@ -338,57 +361,54 @@ export const App: React.FC = () => {
       ]);
       setActiveTabId(tabId);
     },
-    [settings.defaultShellId, profiles, activePane?.cwd, makePaneMeta]
+    [settings.defaultShellId, profiles, makePaneMeta]
   );
 
-  const handleCloseTab = useCallback(
-    (tabId: string) => {
-      if (tabs.length <= 1) {
-        void getCurrentWindow().close();
-        return;
-      }
-      const idx = tabs.findIndex((t) => t.id === tabId);
-      const closing = idx >= 0 ? tabs[idx] : undefined;
-      const remaining = tabs.filter((t) => t.id !== tabId);
-      setTabs(remaining);
-      if (closing) {
-        const ids = collectPaneIds(closing.root);
-        setPanes((pMap) => {
-          const copy = { ...pMap };
-          for (const id of ids) delete copy[id];
-          return copy;
-        });
-      }
-      if (activeTabId === tabId && remaining.length > 0) {
-        const nextTab = remaining[Math.min(Math.max(0, idx), remaining.length - 1)];
-        setActiveTabId(nextTab.id);
-      }
-    },
-    [tabs, activeTabId]
-  );
+  const handleCloseTab = useCallback((tabId: string) => {
+    const curTabs = tabsRef.current;
+    if (curTabs.length <= 1) {
+      void getCurrentWindow().close();
+      return;
+    }
+    const idx = curTabs.findIndex((t) => t.id === tabId);
+    const closing = idx >= 0 ? curTabs[idx] : undefined;
+    const remaining = curTabs.filter((t) => t.id !== tabId);
+    setTabs(remaining);
+    if (closing) {
+      const ids = collectPaneIds(closing.root);
+      setPanes((pMap) => {
+        const copy = { ...pMap };
+        for (const id of ids) delete copy[id];
+        return copy;
+      });
+    }
+    if (activeTabIdRef.current === tabId && remaining.length > 0) {
+      const nextTab = remaining[Math.min(Math.max(0, idx), remaining.length - 1)];
+      setActiveTabId(nextTab.id);
+    }
+  }, []);
 
   const handleDuplicateTab = useCallback(
     (tabId: string) => {
-      const srcTab = tabs.find((t) => t.id === tabId);
-      const srcPane = srcTab ? panes[srcTab.activePaneId] : undefined;
+      const srcTab = tabsRef.current.find((t) => t.id === tabId);
+      const srcPane = srcTab ? panesRef.current[srcTab.activePaneId] : undefined;
       handleNewTab(srcPane?.shellId || settings.defaultShellId);
     },
-    [tabs, panes, handleNewTab, settings.defaultShellId]
+    [handleNewTab, settings.defaultShellId]
   );
 
   const handleCloseOtherTabs = useCallback((keepTabId: string) => {
-    setTabs((prev) => {
-      const keep = prev.find((t) => t.id === keepTabId);
-      if (!keep) return prev;
-      const removeIds = prev.filter((t) => t.id !== keepTabId).flatMap((t) => collectPaneIds(t.root));
-      setPanes((pMap) => {
-        const copy = { ...pMap };
-        for (const id of removeIds) delete copy[id];
-        return copy;
-      });
-      setActiveTabId(keep.id);
-      return [keep];
+    const curTabs = tabsRef.current;
+    const keep = curTabs.find((t) => t.id === keepTabId);
+    if (!keep) return;
+    const removeIds = curTabs.filter((t) => t.id !== keepTabId).flatMap((t) => collectPaneIds(t.root));
+    setTabs([keep]);
+    setPanes((pMap) => {
+      const copy = { ...pMap };
+      for (const id of removeIds) delete copy[id];
+      return copy;
     });
+    setActiveTabId(keep.id);
   }, []);
 
   const handleRenameTab = useCallback((tabId: string, name: string) => {
@@ -397,15 +417,28 @@ export const App: React.FC = () => {
     );
   }, []);
 
+  const handleReorderTabs = useCallback((fromIdx: number, toIdx: number) => {
+    setTabs((prev) => {
+      if (fromIdx < 0 || toIdx < 0 || fromIdx >= prev.length || toIdx >= prev.length || fromIdx === toIdx) {
+        return prev;
+      }
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  }, []);
+
   const handleSplitPane = useCallback(
     (targetPaneId: string, direction: "vertical" | "horizontal") => {
-      if (!activeTab) return;
-      const srcPane = panes[targetPaneId] || panes[activeTab.activePaneId];
+      const curTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current) || tabsRef.current[0];
+      if (!curTab) return;
+      const srcPane = panesRef.current[targetPaneId] || panesRef.current[curTab.activePaneId];
       const meta = makePaneMeta(srcPane?.shellId || settings.defaultShellId, srcPane?.cwd || "", profiles);
       setPanes((prev) => ({ ...prev, [meta.paneId]: meta }));
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === activeTab.id
+          t.id === curTab.id
             ? {
                 ...t,
                 root: splitLeafBalanced(t.root, targetPaneId, meta.paneId, direction, uid("split")),
@@ -416,33 +449,35 @@ export const App: React.FC = () => {
         )
       );
     },
-    [activeTab, panes, makePaneMeta, settings.defaultShellId, profiles]
+    [makePaneMeta, settings.defaultShellId, profiles]
   );
 
   const handleSplit = useCallback(
     (direction: "vertical" | "horizontal") => {
-      if (!activeTab) return;
-      handleSplitPane(activeTab.activePaneId, direction);
+      const curTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current) || tabsRef.current[0];
+      if (!curTab) return;
+      handleSplitPane(curTab.activePaneId, direction);
     },
-    [activeTab, handleSplitPane]
+    [handleSplitPane]
   );
 
   const handleClosePane = useCallback(
     (targetPaneId: string) => {
-      if (!activeTab) return;
-      const ids = collectPaneIds(activeTab.root);
+      const curTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current) || tabsRef.current[0];
+      if (!curTab) return;
+      const ids = collectPaneIds(curTab.root);
       if (ids.length <= 1) {
-        handleCloseTab(activeTab.id);
+        handleCloseTab(curTab.id);
         return;
       }
-      const nextRoot = removeLeafFromTree(activeTab.root, targetPaneId);
+      const nextRoot = removeLeafBalanced(curTab.root, targetPaneId);
       if (!nextRoot) return;
       const nextIds = collectPaneIds(nextRoot);
       const removedIdx = ids.indexOf(targetPaneId);
       const fallbackActive =
-        activeTab.activePaneId === targetPaneId
+        curTab.activePaneId === targetPaneId
           ? nextIds[Math.min(Math.max(0, removedIdx - 1), nextIds.length - 1)]
-          : activeTab.activePaneId;
+          : curTab.activePaneId;
 
       setPanes((prev) => {
         const copy = { ...prev };
@@ -451,7 +486,7 @@ export const App: React.FC = () => {
       });
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === activeTab.id
+          t.id === curTab.id
             ? {
                 ...t,
                 root: nextRoot,
@@ -462,64 +497,95 @@ export const App: React.FC = () => {
         )
       );
     },
-    [activeTab, handleCloseTab]
+    [handleCloseTab]
   );
 
-  const handleToggleZoom = useCallback(
-    (paneId: string) => {
-      if (!activeTab) return;
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === activeTab.id
-            ? { ...t, zoomedPaneId: t.zoomedPaneId === paneId ? null : paneId, activePaneId: paneId }
-            : t
-        )
-      );
-    },
-    [activeTab]
-  );
-
-  const handleEqualizePanes = useCallback(() => {
-    if (!activeTab) return;
+  const handleToggleZoom = useCallback((paneId: string) => {
+    const curTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current) || tabsRef.current[0];
+    if (!curTab) return;
     setTabs((prev) =>
       prev.map((t) =>
-        t.id === activeTab.id ? { ...t, root: equalizeTree(t.root), zoomedPaneId: null } : t
+        t.id === curTab.id
+          ? { ...t, zoomedPaneId: t.zoomedPaneId === paneId ? null : paneId, activePaneId: paneId }
+          : t
       )
     );
-  }, [activeTab]);
+  }, []);
 
-  const handleNavigatePane = useCallback(
-    (dir: "left" | "right" | "up" | "down") => {
-      if (!activeTab || activeTab.zoomedPaneId) return;
-      const layout = computeLayout(activeTab.root, null);
-      const next = findAdjacentPane(layout.panes, activeTab.activePaneId, dir);
-      if (next) {
-        setTabs((prev) =>
-          prev.map((t) => (t.id === activeTab.id ? { ...t, activePaneId: next } : t))
-        );
-      }
-    },
-    [activeTab]
-  );
+  const handleEqualizePanes = useCallback(() => {
+    const curTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current) || tabsRef.current[0];
+    if (!curTab) return;
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === curTab.id ? { ...t, root: equalizeTree(t.root), zoomedPaneId: null } : t
+      )
+    );
+  }, []);
+
+  const handleNavigatePane = useCallback((dir: "left" | "right" | "up" | "down") => {
+    const curTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current) || tabsRef.current[0];
+    if (!curTab || curTab.zoomedPaneId) return;
+    const layout = computeLayout(curTab.root, null);
+    const next = findAdjacentPane(layout.panes, curTab.activePaneId, dir);
+    if (next) {
+      setTabs((prev) =>
+        prev.map((t) => (t.id === curTab.id ? { ...t, activePaneId: next } : t))
+      );
+    }
+  }, []);
 
   const handleUpdatePane = useCallback((paneId: string, patch: Partial<PaneMeta>) => {
     setPanes((prev) => (prev[paneId] ? { ...prev, [paneId]: { ...prev[paneId], ...patch } } : prev));
   }, []);
 
-  const handleFocusPane = useCallback(
-    (paneId: string) => {
-      const owner = tabs.find((t) => collectPaneIds(t.root).includes(paneId));
-      if (!owner) return;
-      if (owner.id !== activeTabId) {
-        setActiveTabId(owner.id);
-      }
-      if (owner.activePaneId !== paneId) {
-        setTabs((prev) =>
-          prev.map((t) => (t.id === owner.id ? { ...t, activePaneId: paneId } : t))
-        );
-      }
+  const handleFocusPane = useCallback((paneId: string) => {
+    const owner = tabsRef.current.find((t) => collectPaneIds(t.root).includes(paneId));
+    if (!owner) return;
+    if (owner.id !== activeTabIdRef.current) {
+      setActiveTabId(owner.id);
+    }
+    if (owner.activePaneId !== paneId) {
+      setTabs((prev) =>
+        prev.map((t) => (t.id === owner.id ? { ...t, activePaneId: paneId } : t))
+      );
+    }
+  }, []);
+
+  const handleUpdateRatio = useCallback((tabId: string, splitId: string, ratio: number) => {
+    setTabs((prev) =>
+      prev.map((t) => (t.id === tabId ? { ...t, root: updateSplitRatio(t.root, splitId, ratio) } : t))
+    );
+  }, []);
+
+  const handleSelectTab = useCallback(
+    (tabId: string) => {
+      setActiveTabId(tabId);
+      bumpFocus();
     },
-    [tabs, activeTabId]
+    [bumpFocus]
+  );
+
+  const handleToggleAi = useCallback(() => {
+    setSettings((s) => ({ ...s, aiEnabled: !s.aiEnabled }));
+    bumpFocus();
+  }, [bumpFocus]);
+
+  const handleToggleDrawer = useCallback(() => {
+    setDrawerOpen((v) => !v);
+    bumpFocus();
+  }, [bumpFocus]);
+
+  const handleCloseDrawer = useCallback(() => {
+    setDrawerOpen(false);
+    bumpFocus();
+  }, [bumpFocus]);
+
+  const handleUpdateSettings = useCallback(
+    (patch: Partial<AppSettings>) => {
+      setSettings((s) => ({ ...s, ...patch }));
+      bumpFocus();
+    },
+    [bumpFocus]
   );
 
   const openMonitorTab = useCallback((tab: MonitorTabId) => {
@@ -527,7 +593,14 @@ export const App: React.FC = () => {
     setDrawerOpen(true);
   }, []);
 
-  // Return keyboard focus smoothly to the active terminal pane whenever modal chrome closes
+  const handleOpenInspector = useCallback((command: string, output: string) => {
+    setInspector({ command, output });
+  }, []);
+
+  const handleSetTheme = useCallback((theme: AppSettings["theme"]) => {
+    setSettings((s) => ({ ...s, theme }));
+  }, []);
+
   useEffect(() => {
     if (!paletteOpen && !inspector) {
       bumpFocus();
@@ -545,9 +618,10 @@ export const App: React.FC = () => {
       );
       const lower = e.key.toLowerCase();
       const inAlt = document.body.dataset.altScreen === "1";
+      const mod = isPrimaryMod(e);
       if (
-        (e.ctrlKey && e.shiftKey && !e.altKey && lower === "p") ||
-        (e.ctrlKey && !e.shiftKey && lower === "k" && !inAlt) ||
+        (mod && e.shiftKey && !e.altKey && lower === "p") ||
+        (mod && !e.shiftKey && !e.altKey && lower === "k" && !inAlt) ||
         e.key === "F1"
       ) {
         e.preventDefault();
@@ -557,70 +631,76 @@ export const App: React.FC = () => {
       if (inUiInput || paletteOpen || inspector) {
         return;
       }
-      if (
-        (e.ctrlKey && e.shiftKey && !e.altKey && lower === "t") ||
-        (e.ctrlKey && !e.shiftKey && !e.altKey && lower === "t" && !inAlt)
+      if (IS_MAC && mod && !e.shiftKey && !e.altKey && lower === "q") {
+        e.preventDefault();
+        void getCurrentWindow().close();
+      } else if (
+        (mod && e.shiftKey && !e.altKey && lower === "t") ||
+        (mod && !e.shiftKey && !e.altKey && lower === "t" && !inAlt)
       ) {
         e.preventDefault();
         handleNewTab();
-      } else if (e.ctrlKey && e.key === "Tab" && tabs.length > 1) {
+      } else if (e.ctrlKey && e.key === "Tab" && tabsRef.current.length > 1) {
         e.preventDefault();
-        const curIdx = tabs.findIndex((t) => t.id === activeTabId);
+        const curTabs = tabsRef.current;
+        const curIdx = curTabs.findIndex((t) => t.id === activeTabIdRef.current);
         const delta = e.shiftKey ? -1 : 1;
-        const nextIdx = (curIdx + delta + tabs.length) % tabs.length;
-        setActiveTabId(tabs[nextIdx].id);
-      } else if (e.ctrlKey && !e.shiftKey && !e.altKey && /^[1-9]$/.test(e.key)) {
+        const nextIdx = (curIdx + delta + curTabs.length) % curTabs.length;
+        setActiveTabId(curTabs[nextIdx].id);
+      } else if (mod && !e.shiftKey && !e.altKey && /^[1-9]$/.test(e.key)) {
         const idx = Number.parseInt(e.key, 10) - 1;
-        if (idx < tabs.length) {
+        if (idx < tabsRef.current.length) {
           e.preventDefault();
-          setActiveTabId(tabs[idx].id);
+          setActiveTabId(tabsRef.current[idx].id);
         }
-      } else if (e.ctrlKey && e.shiftKey && !e.altKey && lower === "d") {
+      } else if (mod && e.shiftKey && !e.altKey && lower === "d") {
         e.preventDefault();
         handleSplit("vertical");
-      } else if (e.ctrlKey && e.shiftKey && !e.altKey && lower === "e") {
+      } else if (mod && e.shiftKey && !e.altKey && lower === "e") {
         e.preventDefault();
         handleSplit("horizontal");
-      } else if (e.ctrlKey && e.shiftKey && !e.altKey && lower === "w") {
+      } else if (mod && e.shiftKey && !e.altKey && lower === "w") {
         e.preventDefault();
-        if (activeTab) handleClosePane(activeTab.activePaneId);
-      } else if (e.ctrlKey && e.shiftKey && !e.altKey && lower === "z") {
+        const curTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (curTab) handleClosePane(curTab.activePaneId);
+      } else if (mod && e.shiftKey && !e.altKey && lower === "z") {
         e.preventDefault();
-        if (activeTab) handleToggleZoom(activeTab.activePaneId);
-      } else if (e.ctrlKey && e.shiftKey && !e.altKey && (e.key === "=" || e.key === "+")) {
+        const curTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (curTab) handleToggleZoom(curTab.activePaneId);
+      } else if (mod && e.shiftKey && !e.altKey && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
         handleEqualizePanes();
-      } else if (e.altKey && e.shiftKey && !e.ctrlKey && (e.key === "=" || e.key === "+")) {
+      } else if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
         handleSplit("vertical");
-      } else if (e.altKey && e.shiftKey && !e.ctrlKey && (e.key === "-" || e.key === "_")) {
+      } else if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key === "-" || e.key === "_")) {
         e.preventDefault();
         handleSplit("horizontal");
-      } else if (e.ctrlKey && e.shiftKey && !e.altKey && lower === "m") {
+      } else if (mod && e.shiftKey && !e.altKey && lower === "m") {
         e.preventDefault();
         setDrawerOpen((v) => !v);
-      } else if (e.ctrlKey && e.shiftKey && !e.altKey && lower === "a") {
+      } else if (mod && e.shiftKey && !e.altKey && lower === "a") {
         e.preventDefault();
         setSettings((s) => ({ ...s, aiEnabled: !s.aiEnabled }));
-      } else if (e.ctrlKey && !e.shiftKey && (e.key === "=" || e.key === "+")) {
+      } else if (mod && !e.shiftKey && !e.altKey && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
         setSettings((s) => ({ ...s, fontSize: Math.min(24, s.fontSize + 1) }));
-      } else if (e.ctrlKey && !e.shiftKey && e.key === "-") {
+      } else if (mod && !e.shiftKey && !e.altKey && e.key === "-") {
         e.preventDefault();
         setSettings((s) => ({ ...s, fontSize: Math.max(10, s.fontSize - 1) }));
-      } else if (e.ctrlKey && !e.shiftKey && e.key === "0") {
+      } else if (mod && !e.shiftKey && !e.altKey && e.key === "0") {
         e.preventDefault();
         setSettings((s) => ({ ...s, fontSize: 14 }));
-      } else if (e.altKey && !e.ctrlKey && e.key === "ArrowLeft") {
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowLeft") {
         e.preventDefault();
         handleNavigatePane("left");
-      } else if (e.altKey && !e.ctrlKey && e.key === "ArrowRight") {
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowRight") {
         e.preventDefault();
         handleNavigatePane("right");
-      } else if (e.altKey && !e.ctrlKey && e.key === "ArrowUp") {
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowUp") {
         e.preventDefault();
         handleNavigatePane("up");
-      } else if (e.altKey && !e.ctrlKey && e.key === "ArrowDown") {
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === "ArrowDown") {
         e.preventDefault();
         handleNavigatePane("down");
       }
@@ -628,9 +708,6 @@ export const App: React.FC = () => {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [
-    tabs,
-    activeTab,
-    activeTabId,
     paletteOpen,
     inspector,
     handleNewTab,
@@ -641,44 +718,131 @@ export const App: React.FC = () => {
     handleNavigatePane,
   ]);
 
-  const paletteActions: PaletteAction[] = useMemo(() => {
-    const list: PaletteAction[] = [
+  const paletteActions: PaletteAction[] = useMemo(
+    () => [
       ...profiles.map((p) => ({
         id: `new_${p.id}`,
+        category: "Shells",
         label: `New Tab: ${p.name}`,
+        icon: <TerminalSquare size={13} />,
         run: () => handleNewTab(p.id),
       })),
-      { id: "split_v", label: "Split Pane Right", shortcut: "Ctrl+Shift+D", run: () => handleSplit("vertical") },
-      { id: "split_h", label: "Split Pane Down", shortcut: "Ctrl+Shift+E", run: () => handleSplit("horizontal") },
-      { id: "zoom_pane", label: "Toggle Maximize Active Pane", shortcut: "Ctrl+Shift+Z", run: () => activeTab && handleToggleZoom(activeTab.activePaneId) },
-      { id: "eq_panes", label: "Balance Split Panes Evenly", shortcut: "Ctrl+Shift+=", run: handleEqualizePanes },
-      { id: "close_pane", label: "Close Active Pane", shortcut: "Ctrl+Shift+W", run: () => activeTab && handleClosePane(activeTab.activePaneId) },
-      { id: "mon_ram", label: "Live Monitor: RAM & Top Processes", shortcut: "Ctrl+Shift+M", run: () => openMonitorTab("ram") },
-      { id: "mon_cpu", label: "Live Monitor: CPU Per-Core", run: () => openMonitorTab("cpu") },
-      { id: "mon_ports", label: "Live Monitor: Open Ports & Network", run: () => openMonitorTab("ports") },
+      {
+        id: "split_v",
+        category: "Panes",
+        label: "Split Pane Right",
+        shortcut: fmtShortcut("Ctrl+Shift+D"),
+        icon: <Columns2 size={13} />,
+        run: () => handleSplit("vertical"),
+      },
+      {
+        id: "split_h",
+        category: "Panes",
+        label: "Split Pane Down",
+        shortcut: fmtShortcut("Ctrl+Shift+E"),
+        icon: <Rows2 size={13} />,
+        run: () => handleSplit("horizontal"),
+      },
+      {
+        id: "zoom_pane",
+        category: "Panes",
+        label: "Toggle Maximize Active Pane",
+        shortcut: fmtShortcut("Ctrl+Shift+Z"),
+        icon: <Maximize2 size={13} />,
+        run: () => {
+          const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+          if (cur) handleToggleZoom(cur.activePaneId);
+        },
+      },
+      {
+        id: "eq_panes",
+        category: "Panes",
+        label: "Balance Split Panes Evenly",
+        shortcut: fmtShortcut("Ctrl+Shift+="),
+        icon: <LayoutGrid size={13} />,
+        run: handleEqualizePanes,
+      },
+      {
+        id: "close_pane",
+        category: "Panes",
+        label: "Close Active Pane",
+        shortcut: fmtShortcut("Ctrl+Shift+W"),
+        icon: <XCircle size={13} />,
+        run: () => {
+          const cur = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+          if (cur) handleClosePane(cur.activePaneId);
+        },
+      },
+      {
+        id: "mon_ram",
+        category: "Monitoring",
+        label: "Telemetry: RAM & Top Processes",
+        shortcut: fmtShortcut("Ctrl+Shift+M"),
+        icon: <Activity size={13} />,
+        run: () => openMonitorTab("ram"),
+      },
+      {
+        id: "mon_cpu",
+        category: "Monitoring",
+        label: "Telemetry: CPU Per-Core",
+        icon: <Cpu size={13} />,
+        run: () => openMonitorTab("cpu"),
+      },
+      {
+        id: "mon_ports",
+        category: "Monitoring",
+        label: "Telemetry: Open Ports & Network",
+        icon: <Network size={13} />,
+        run: () => openMonitorTab("ports"),
+      },
       {
         id: "toggle_ai",
-        label: settings.aiEnabled ? "Switch to Pure Raw Terminal Mode" : "Enable Smart AI + Natural Language Mode",
-        shortcut: "Ctrl+Shift+A",
+        category: "AI",
+        label: settings.aiEnabled ? "Switch to Raw Shell Mode" : "Enable Smart AI Mode",
+        shortcut: fmtShortcut("Ctrl+Shift+A"),
+        icon: <ToggleLeft size={13} />,
         run: () => setSettings((s) => ({ ...s, aiEnabled: !s.aiEnabled })),
       },
-      { id: "theme_obs", label: "Theme: Obsidian Black", run: () => setSettings((s) => ({ ...s, theme: "obsidian" })) },
-      { id: "theme_pitch", label: "Theme: Pure Pitch Black", run: () => setSettings((s) => ({ ...s, theme: "pitch" })) },
-      { id: "theme_slate", label: "Theme: Midnight Slate", run: () => setSettings((s) => ({ ...s, theme: "slate" })) },
-      { id: "theme_phos", label: "Theme: Classic Phosphor", run: () => setSettings((s) => ({ ...s, theme: "phosphor" })) },
-    ];
-    return list;
-  }, [
-    profiles,
-    activeTab,
-    handleNewTab,
-    handleSplit,
-    handleToggleZoom,
-    handleEqualizePanes,
-    handleClosePane,
-    openMonitorTab,
-    settings.aiEnabled,
-  ]);
+      {
+        id: "theme_obs",
+        category: "Appearance",
+        label: "Theme: Obsidian",
+        icon: <Palette size={13} />,
+        run: () => setSettings((s) => ({ ...s, theme: "obsidian" })),
+      },
+      {
+        id: "theme_pitch",
+        category: "Appearance",
+        label: "Theme: Pitch (OLED)",
+        icon: <Palette size={13} />,
+        run: () => setSettings((s) => ({ ...s, theme: "pitch" })),
+      },
+      {
+        id: "theme_slate",
+        category: "Appearance",
+        label: "Theme: Slate",
+        icon: <Palette size={13} />,
+        run: () => setSettings((s) => ({ ...s, theme: "slate" })),
+      },
+      {
+        id: "theme_phos",
+        category: "Appearance",
+        label: "Theme: Phosphor",
+        icon: <Palette size={13} />,
+        run: () => setSettings((s) => ({ ...s, theme: "phosphor" })),
+      },
+    ],
+    [
+      profiles,
+      handleNewTab,
+      handleSplit,
+      handleToggleZoom,
+      handleEqualizePanes,
+      handleClosePane,
+      openMonitorTab,
+      settings.aiEnabled,
+    ]
+  );
 
   return (
     <div
@@ -697,35 +861,19 @@ export const App: React.FC = () => {
         profiles={profiles}
         settings={settings}
         drawerOpen={drawerOpen}
-        onSelectTab={(tabId) => {
-          setActiveTabId(tabId);
-          bumpFocus();
-        }}
+        isMaximized={isMaximized}
+        onSelectTab={handleSelectTab}
         onNewTab={handleNewTab}
         onCloseTab={handleCloseTab}
         onDuplicateTab={handleDuplicateTab}
         onCloseOtherTabs={handleCloseOtherTabs}
         onRenameTab={handleRenameTab}
-        onSplit={(dir) => {
-          handleSplit(dir);
-          bumpFocus();
-        }}
-        onEqualize={() => {
-          handleEqualizePanes();
-          bumpFocus();
-        }}
-        onToggleAi={() => {
-          setSettings((s) => ({ ...s, aiEnabled: !s.aiEnabled }));
-          bumpFocus();
-        }}
-        onToggleDrawer={() => {
-          setDrawerOpen((v) => !v);
-          bumpFocus();
-        }}
-        onUpdateSettings={(patch) => {
-          setSettings((s) => ({ ...s, ...patch }));
-          bumpFocus();
-        }}
+        onReorderTabs={handleReorderTabs}
+        onSplit={handleSplit}
+        onEqualize={handleEqualizePanes}
+        onToggleAi={handleToggleAi}
+        onToggleDrawer={handleToggleDrawer}
+        onUpdateSettings={handleUpdateSettings}
       />
 
       <div className={`workspace-body ${settings.drawerSide === "bottom" ? "bottom-drawer" : ""}`}>
@@ -751,20 +899,14 @@ export const App: React.FC = () => {
                   settings={settings}
                   onFocusPane={handleFocusPane}
                   onUpdatePane={handleUpdatePane}
-                  onUpdateRatio={(splitId, ratio) =>
-                    setTabs((prev) =>
-                      prev.map((t) =>
-                        t.id === tab.id ? { ...t, root: updateSplitRatio(t.root, splitId, ratio) } : t
-                      )
-                    )
-                  }
+                  onUpdateRatio={(splitId, ratio) => handleUpdateRatio(tab.id, splitId, ratio)}
                   onSplitPane={handleSplitPane}
                   onClosePane={handleClosePane}
                   onToggleZoom={handleToggleZoom}
                   onEqualizePanes={handleEqualizePanes}
                   onOpenMonitor={openMonitorTab}
-                  onOpenInspector={(command, output) => setInspector({ command, output })}
-                  onSetTheme={(theme) => setSettings((s) => ({ ...s, theme }))}
+                  onOpenInspector={handleOpenInspector}
+                  onSetTheme={handleSetTheme}
                 />
               </div>
             );
@@ -773,10 +915,6 @@ export const App: React.FC = () => {
 
         {drawerOpen && (
           <LiveMonitorDrawer
-            telemetry={telemetry}
-            cpuHistory={cpuHistory}
-            ramHistory={ramHistory}
-            rxHistory={rxHistory}
             activeTab={monitorTab}
             drawerSide={settings.drawerSide}
             drawerSize={settings.drawerSize}
@@ -785,11 +923,11 @@ export const App: React.FC = () => {
               setSettings((s) => ({
                 ...s,
                 drawerSide: s.drawerSide === "right" ? "bottom" : "right",
-                drawerSize: s.drawerSide === "right" ? 280 : 400,
+                drawerSize: s.drawerSide === "right" ? 280 : 380,
               }))
             }
             onResizeDrawer={(nextSize) => setSettings((s) => ({ ...s, drawerSize: nextSize }))}
-            onClose={() => setDrawerOpen(false)}
+            onClose={handleCloseDrawer}
           />
         )}
       </div>
@@ -797,10 +935,6 @@ export const App: React.FC = () => {
       <StatusFooter
         pane={activePane}
         paneCount={activePaneCount}
-        telemetry={telemetry}
-        cpuHistory={cpuHistory}
-        ipcStatus={ipcStatus}
-        modelStatus={modelStatus}
         aiEnabled={settings.aiEnabled}
         onEqualizePanes={handleEqualizePanes}
         onOpenMonitor={openMonitorTab}
@@ -809,7 +943,6 @@ export const App: React.FC = () => {
       />
 
       <ModelSetupToast
-        status={modelStatus}
         minimized={modelToastMinimized}
         readyFadeVisible={readyFadeVisible}
         onMinimize={() => setModelToastMinimized(true)}
@@ -820,7 +953,13 @@ export const App: React.FC = () => {
       />
 
       {paletteOpen && (
-        <CommandPalette actions={paletteActions} onClose={() => { setPaletteOpen(false); bumpFocus(); }} />
+        <CommandPalette
+          actions={paletteActions}
+          onClose={() => {
+            setPaletteOpen(false);
+            bumpFocus();
+          }}
+        />
       )}
 
       {inspector && (

@@ -30,6 +30,10 @@ class Predictor:
 
     def train(self):
         """Build Markov chain from command history in chronological order."""
+        self._transitions = defaultdict(lambda: defaultdict(int))
+        self._total = defaultdict(int)
+        self._trained = False
+
         recent = self.history.get_recent(1000)
         if len(recent) < 2:
             return
@@ -55,16 +59,17 @@ class Predictor:
         Predict next commands with probabilities.
         Returns: [(command, probability), ...]
         """
-        if not self._trained or current_command not in self._transitions:
+        sanitized = _sanitize_for_prediction(current_command)
+        if not self._trained or sanitized not in self._transitions:
             return []
 
-        total = self._total[current_command]
+        total = self._total[sanitized]
         if total == 0:
             return []
         predictions = []
 
         for cmd, count in sorted(
-            self._transitions[current_command].items(),
+            self._transitions[sanitized].items(),
             key=lambda x: x[1],
             reverse=True,
         )[:top_k]:

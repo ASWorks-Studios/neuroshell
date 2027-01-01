@@ -1,6 +1,16 @@
 """Retired capability: compatibility errors only; no service or I/O."""
 from core.retired_features import main, reject
-from ui.table_data import ScrapedTable as ScrapedTable
+from ui.table_data import ScrapedTable
+
+__all__ = [
+    "CleanTextExtractor",
+    "LinkExtractor",
+    "ScrapedTable",
+    "TableExtractor",
+    "WebScraper",
+    "main",
+    "reject",
+]
 
 
 class WebScraper:

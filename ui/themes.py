@@ -7,11 +7,14 @@ Custom themes via config, auto dark/light, icon sets, 10 built-in themes.
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from config import NEUROSHELL_DIR
 
 THEMES_DIR = NEUROSHELL_DIR / "themes"
+_THEME_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 @dataclass
@@ -198,17 +201,43 @@ class ThemeManager:
 
         return self._active.name
 
+    @staticmethod
+    def _validate_theme_name(name: str) -> str:
+        """Validate custom theme names against path traversal and invalid characters."""
+        if (
+            not isinstance(name, str)
+            or not _THEME_NAME_RE.fullmatch(name)
+            or ".." in name
+            or "/" in name
+            or "\\" in name
+        ):
+            raise ValueError(
+                f"Invalid theme name {name!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$ without '..'"
+            )
+        return name
+
+    @classmethod
+    def _theme_file_path(cls, name: str) -> Path:
+        """Resolve a validated theme JSON path strictly inside THEMES_DIR."""
+        safe_name = cls._validate_theme_name(name)
+        base = THEMES_DIR.resolve()
+        candidate = (base / f"{safe_name}.json").resolve()
+        if not candidate.is_relative_to(base) or candidate.parent != base:
+            raise ValueError(f"Theme path escapes themes directory: {name!r}")
+        return candidate
+
     def create_custom(self, name: str, colors: dict, description: str = "", is_dark: bool = True) -> Theme:
-        theme = Theme(name=name, description=description, is_dark=is_dark, colors=colors)
-        self._custom_themes[name] = theme
+        safe_name = self._validate_theme_name(name)
+        theme = Theme(name=safe_name, description=description, is_dark=is_dark, colors=colors)
+        self._custom_themes[safe_name] = theme
         self._save_custom(theme)
         return theme
 
     def delete_custom(self, name: str) -> bool:
+        path = self._theme_file_path(name)
         if name in self._custom_themes:
             del self._custom_themes[name]
-            path = THEMES_DIR / f"{name}.json"
-            if path.exists():
+            if path.exists() and not path.is_symlink():
                 path.unlink()
             return True
         return False
@@ -243,19 +272,29 @@ class ThemeManager:
         """Import theme from JSON string."""
         try:
             data = json.loads(json_str)
+            if not isinstance(data, dict):
+                return None
             return self.create_custom(
                 data["name"], data.get("colors", {}),
                 data.get("description", ""), data.get("is_dark", True),
             )
-        except (json.JSONDecodeError, KeyError):
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
             return None
 
     def _load_custom(self):
+        base = THEMES_DIR.resolve()
         for file in THEMES_DIR.glob("*.json"):
             try:
-                data = json.loads(file.read_text(encoding="utf-8"))
+                if file.is_symlink():
+                    continue
+                resolved = file.resolve()
+                if not resolved.is_relative_to(base) or resolved.parent != base:
+                    continue
+                data = json.loads(resolved.read_text(encoding="utf-8"))
+                raw_name = data.get("name", file.stem)
+                safe_name = self._validate_theme_name(raw_name)
                 theme = Theme(
-                    name=data.get("name", file.stem),
+                    name=safe_name,
                     description=data.get("description", ""),
                     is_dark=data.get("is_dark", True),
                     colors=data.get("colors", {}),
@@ -265,7 +304,7 @@ class ThemeManager:
                 pass
 
     def _save_custom(self, theme: Theme):
-        file = THEMES_DIR / f"{theme.name}.json"
+        file = self._theme_file_path(theme.name)
         data = {"name": theme.name, "description": theme.description,
                 "is_dark": theme.is_dark, "colors": theme.colors}
         file.write_text(json.dumps(data, indent=2), encoding="utf-8")

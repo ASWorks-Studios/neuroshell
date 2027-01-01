@@ -58,7 +58,7 @@ def assess_command(plan: CommandPlan, safety: Any, policy: Any = None) -> Comman
             raise ValueError('Invalid policy decision')
         if policy_result is not None and not policy_result.allowed:
             return CommandDecision(False, "BLOCKED", policy_result.reason, False)
-        result = safety.check(plan.command)
+        result = safety.check(plan.command, cwd=plan.cwd)
         if type(result.needs_confirmation) is not bool:
             raise ValueError('Invalid safety confirmation decision')
         risk = str(getattr(result.risk_level, "value", result.risk_level)).upper()

@@ -618,24 +618,40 @@ def build_dataset(seed: int = 20261127) -> dict:
     dpo_rows = dpo_rows[:1250]
 
     # 8. Error Fixer LoRA rows (runtime stderr + argument-fidelity mismatch repairs)
-    fixer_rows: list[dict] = []
-    for _ in range(90):
-        for sh, failed, stderr, fix_cmd, rc, expl in FIXER_SEEDS:
-            user = f"Shell: {sh}\nFailed Command: {failed}\nStderr:\n{stderr}"
-            assistant = json.dumps({"fix_command": fix_cmd, "root_cause": rc, "explanation": expl}, ensure_ascii=False)
-            fixer_rows.append({"system": FIXER_SYS, "user": user, "assistant": assistant})
-        # Constraint mismatch fixer pairs (exact prompt format from local_slm.py)
-        for n_want, n_bad in ((5, 10), (7, 10), (15, 10), (3, 10)):
-            fixer_rows.append({
-                "system": FIXER_SYS,
-                "user": f"Shell: powershell\nOriginal Request: show git commit history for the last {n_want} commits\nFailed Command: git log --oneline -n {n_bad}\nStderr:\nConstraint mismatch: user requested {n_want}, but generated command omitted or altered it",
-                "assistant": json.dumps({"fix_command": f"git log --oneline -n {n_want}", "root_cause": "count_mismatch", "explanation": f"Updated commit limit to {n_want}."}, ensure_ascii=False),
-            })
-            fixer_rows.append({
-                "system": FIXER_SYS,
-                "user": f"Shell: powershell\nOriginal Request: show top {n_want} memory consuming processes\nFailed Command: Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First {n_bad}\nStderr:\nConstraint mismatch: user requested {n_want}, but generated command omitted or altered it",
-                "assistant": json.dumps({"fix_command": f"Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First {n_want} Name, Id, WorkingSet64 | Format-Table -AutoSize", "root_cause": "count_mismatch", "explanation": f"Updated Top-N count to {n_want}."}, ensure_ascii=False),
-            })
+    # Build unique base fixer seeds FIRST, split into strictly disjoint train/val sets,
+    # and oversample ONLY the training split so zero validation prompts leak into training.
+    base_fixer_rows: list[dict] = []
+    seen_fixer_prompts: set[str] = set()
+
+    def _add_base_fixer(user: str, assistant: str) -> None:
+        key = user.strip().lower()
+        if key in seen_fixer_prompts:
+            return
+        seen_fixer_prompts.add(key)
+        base_fixer_rows.append({"system": FIXER_SYS, "user": user, "assistant": assistant})
+
+    for sh, failed, stderr, fix_cmd, rc, expl in FIXER_SEEDS:
+        user = f"Shell: {sh}\nFailed Command: {failed}\nStderr:\n{stderr}"
+        assistant = json.dumps({"fix_command": fix_cmd, "root_cause": rc, "explanation": expl}, ensure_ascii=False)
+        _add_base_fixer(user, assistant)
+
+    # Constraint mismatch fixer pairs (exact prompt format from local_slm.py)
+    for n_want, n_bad in ((5, 10), (7, 10), (15, 10), (3, 10)):
+        _add_base_fixer(
+            f"Shell: powershell\nOriginal Request: show git commit history for the last {n_want} commits\nFailed Command: git log --oneline -n {n_bad}\nStderr:\nConstraint mismatch: user requested {n_want}, but generated command omitted or altered it",
+            json.dumps({"fix_command": f"git log --oneline -n {n_want}", "root_cause": "count_mismatch", "explanation": f"Updated commit limit to {n_want}."}, ensure_ascii=False),
+        )
+        _add_base_fixer(
+            f"Shell: powershell\nOriginal Request: show top {n_want} memory consuming processes\nFailed Command: Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First {n_bad}\nStderr:\nConstraint mismatch: user requested {n_want}, but generated command omitted or altered it",
+            json.dumps({"fix_command": f"Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First {n_want} Name, Id, WorkingSet64 | Format-Table -AutoSize", "root_cause": "count_mismatch", "explanation": f"Updated Top-N count to {n_want}."}, ensure_ascii=False),
+        )
+
+    rng.shuffle(base_fixer_rows)
+    n_val_fixer = max(1, min(len(base_fixer_rows) - 1, max(4, len(base_fixer_rows) // 5)))
+    val_fixer = list(base_fixer_rows[:n_val_fixer])
+    train_fixer_base = list(base_fixer_rows[n_val_fixer:])
+    train_fixer = [dict(r) for _ in range(90) for r in train_fixer_base]
+    rng.shuffle(train_fixer)
 
     # 9. Held-out unseen evaluation split (single-step + workspace + planner + abstentions)
     eval_translator = [
@@ -659,14 +675,84 @@ def build_dataset(seed: int = 20261127) -> dict:
         {"system": TRANSLATOR_SYS, "user": _prompt_translator("Windows", "powershell", "please write a poem about space", []), "expected_fragment": "", "must_abstain": True, "is_planner": False},
     ]
 
-    rng.shuffle(translator_rows)
-    rng.shuffle(fixer_rows)
-    rng.shuffle(explain_rows)
+    # Exclude any prompt matching held-out eval_translator queries (ignoring random RAG
+    # few-shot examples) from both translator_rows and dpo_rows to prevent data leakage.
+    def _prompt_signature(user_text: str) -> tuple[str, str, str]:
+        shell_val = ""
+        ws_val = ""
+        req_val = ""
+        for line in user_text.splitlines():
+            s = line.strip()
+            if "Shell:" in s and not shell_val:
+                shell_val = s.split("Shell:", 1)[1].strip().lower()
+            elif s.startswith("Workspace:"):
+                ws_val = s.split("Workspace:", 1)[1].strip().lower()
+            elif s.startswith("Request:"):
+                req_val = s.split("Request:", 1)[1].strip().lower()
+        return (shell_val, ws_val, req_val)
 
-    val_fixer = fixer_rows[:80]
-    train_fixer = fixer_rows[80:]
-    val_explain = explain_rows[:40]
-    train_explain = explain_rows[40:]
+    eval_sigs = {_prompt_signature(r["user"]) for r in eval_translator}
+    eval_non_ws_requests = {req for (_sh, ws, req) in eval_sigs if not ws and req}
+    eval_ws_pairs = {(ws, req) for (_sh, ws, req) in eval_sigs if ws and req}
+
+    def _leaks_eval(user_text: str) -> bool:
+        sig = _prompt_signature(user_text)
+        _sh, ws, req = sig
+        if sig in eval_sigs:
+            return True
+        if req in eval_non_ws_requests:
+            return True
+        if ws and (ws, req) in eval_ws_pairs:
+            return True
+        return False
+
+    translator_rows = [r for r in translator_rows if not _leaks_eval(r["user"])]
+    dpo_rows = [r for r in dpo_rows if not _leaks_eval(r["user"])]
+
+    # Deduplicate explainer prompts BEFORE splitting into disjoint train/val sets
+    unique_explain: list[dict] = []
+    seen_explain_prompts: set[str] = set()
+    for r in explain_rows:
+        key = r["user"].strip().lower()
+        if key not in seen_explain_prompts:
+            seen_explain_prompts.add(key)
+            unique_explain.append(r)
+
+    rng.shuffle(translator_rows)
+    rng.shuffle(unique_explain)
+
+    n_val_explain = max(1, min(40, max(1, len(unique_explain) // 5)))
+    val_explain = unique_explain[:n_val_explain]
+    train_explain = unique_explain[n_val_explain:]
+
+    # Runtime anti-leakage assertions across every train/eval split
+    train_fixer_keys = {r["user"].strip().lower() for r in train_fixer}
+    val_fixer_keys = {r["user"].strip().lower() for r in val_fixer}
+    assert train_fixer_keys.isdisjoint(val_fixer_keys), (
+        f"Data leakage detected between fixer_train and fixer_eval: "
+        f"{len(train_fixer_keys & val_fixer_keys)} overlapping prompts"
+    )
+
+    train_explain_keys = {r["user"].strip().lower() for r in train_explain}
+    val_explain_keys = {r["user"].strip().lower() for r in val_explain}
+    assert train_explain_keys.isdisjoint(val_explain_keys), (
+        f"Data leakage detected between explain_train and explain_eval: "
+        f"{len(train_explain_keys & val_explain_keys)} overlapping prompts"
+    )
+
+    train_trans_sigs = {_prompt_signature(r["user"]) for r in translator_rows}
+    dpo_sigs = {_prompt_signature(r["user"]) for r in dpo_rows}
+    assert train_trans_sigs.isdisjoint(eval_sigs), (
+        f"Data leakage detected between translator_train and translator_eval: "
+        f"{len(train_trans_sigs & eval_sigs)} overlapping signatures"
+    )
+    assert dpo_sigs.isdisjoint(eval_sigs), (
+        f"Data leakage detected between dpo_pairs and translator_eval: "
+        f"{len(dpo_sigs & eval_sigs)} overlapping signatures"
+    )
+    assert {r["user"] for r in translator_rows}.isdisjoint({r["user"] for r in eval_translator}), (
+        "Exact user prompt overlap between translator_train and translator_eval"
+    )
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     for name, rows in [

@@ -131,6 +131,13 @@ class SafetyChecker:
         "drop table", "truncate table", "iptables", "docker system prune", "format ",
     ]
 
+    _RISK_SEVERITY = {
+        RiskLevel.SAFE: 0,
+        RiskLevel.CAUTION: 1,
+        RiskLevel.DANGER: 2,
+        RiskLevel.BLOCKED: 3,
+    }
+
     # ── Layer 1: BLOCKED Patterns (never allow without override) ──
 
     BLOCKED_PATTERNS = [
@@ -139,10 +146,12 @@ class SafetyChecker:
         (r"rm\s+-rf\s+\$HOME\b", "Recursive delete of user home directory"),
         (r"rm\s+-rf\s+/(?:etc|usr|var|bin|sbin|lib|lib64|opt|boot|root|System|Library|Volumes)(?:/|\s*$)", "Recursive delete of critical OS directory"),
         (r"rm\s+-rf\s+/\s", "Recursive delete from root path"),
+        (r"rm\s+-rf\s+.*\s+(?:/+|/\*|~|\$HOME|\$\{HOME\})(?:\s|$)", "Recursive delete including critical root/home target"),
         (r"rm\s+-rf\s+\*\s*$", "Recursive delete of all files"),
         (r"format\s+[a-zA-Z]:", "Disk format command"),
-        (r"del\s+/[sS]\s+/[qQ]\s+[cC]:\\", "Recursive quiet delete of C drive"),
-        (r"(?:rd|rmdir)\s+/[sS]\s+/[qQ]\s+[cC]:\\", "Recursive quiet delete of C drive"),
+        (r"\b(?:del|erase)\b(?=.*\s/[sS]\b).*\s+[\"']?[a-zA-Z]:[\\/]+(?:windows\b.*|\*?)?[\"']?(?:\s|$)", "Recursive delete of Windows drive root or system directory"),
+        (r"\b(?:rd|rmdir)\b(?=.*\s/[sS]\b).*\s+[\"']?[a-zA-Z]:[\\/]+(?:windows\b.*|\*?)?[\"']?(?:\s|$)", "Recursive delete of Windows drive root or system directory"),
+        (r"\b(?:remove-item|ri)\b(?=.*-(?:r|rec|recur|recurs|recurse)\b).*\s+[\"']?(?:[a-zA-Z]:[\\/]+(?:windows\b.*|\*?)?|/(?:etc|usr|var|bin|sbin|lib|lib64|opt|boot|root|System|Library|Volumes)?(?:[\\/].*)?)[\"']?(?:\s|$)", "Recursive PowerShell deletion of drive root or system directory"),
         (r"mkfs\.", "Filesystem format"),
         (r"\bdd\b.*\bof=/dev/", "Raw disk write"),
         (r">\s*/dev/sda", "Write to raw disk"),
@@ -152,12 +161,14 @@ class SafetyChecker:
         # ChatML / Prompt Injection Special Tokens
         (r"<\|(?:im_start|im_end|begin_of_text|end_of_text)\|>", "ChatML model prompt injection detected"),
         (r"\[INST\]|\[/INST\]|<<SYS>>", "LLM control template injection detected"),
-        # Pipe-to-interpreter: cover all common shells and language runtimes (including full paths & env).
-        (r"curl\s+.+\|\s*(?:env\s+)?(?:/[\w./-]*/)?(?:ba|z|k|fi|c|pw)?sh\b", "Piped remote script execution"),
-        (r"wget\s+.+\|\s*(?:env\s+)?(?:/[\w./-]*/)?(?:ba|z|k|fi|c|pw)?sh\b", "Piped remote script execution"),
-        (r"curl\s+.+\|\s*(?:env\s+)?(?:/[\w./-]*/)?(?:python|python3|node|perl|ruby|php|lua)\b", "Piped remote code to interpreter"),
-        (r"wget\s+.+\|\s*(?:env\s+)?(?:/[\w./-]*/)?(?:python|python3|node|perl|ruby|php|lua)\b", "Piped remote code to interpreter"),
+        # Pipe-to-interpreter: cover all common shells, privilege wrappers (sudo/doas/su), and runtimes.
+        (r"curl\s+.+\|\s*(?:(?:sudo|doas|su|command|nohup|env)\s+(?:-[a-zA-Z]+\s+)*)*(?:/[\w./-]*/)?(?:ba|z|k|fi|c|pw)?sh\b", "Piped remote script execution"),
+        (r"wget\s+.+\|\s*(?:(?:sudo|doas|su|command|nohup|env)\s+(?:-[a-zA-Z]+\s+)*)*(?:/[\w./-]*/)?(?:ba|z|k|fi|c|pw)?sh\b", "Piped remote script execution"),
+        (r"curl\s+.+\|\s*(?:(?:sudo|doas|su|command|nohup|env)\s+(?:-[a-zA-Z]+\s+)*)*(?:/[\w./-]*/)?(?:python|python3|node|perl|ruby|php|lua|powershell|pwsh)\b", "Piped remote code to interpreter"),
+        (r"wget\s+.+\|\s*(?:(?:sudo|doas|su|command|nohup|env)\s+(?:-[a-zA-Z]+\s+)*)*(?:/[\w./-]*/)?(?:python|python3|node|perl|ruby|php|lua|powershell|pwsh)\b", "Piped remote code to interpreter"),
         (r"(?:invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b).+\|\s*(?:invoke-expression|\biex\b)\b", "Piped remote PowerShell script execution"),
+        (r"(?:invoke-expression|\biex\b)\s*(?:\(|&\s*\()?\s*(?:invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b|.*downloadstring)", "Remote PowerShell script evaluation"),
+        (r"downloadstring\s*\([^)]*\)\s*\|\s*(?:invoke-expression|\biex\b)\b", "Piped remote PowerShell download execution"),
         (r"\beval\s+[\"']?\$\(\s*(?:curl|wget|fetch)\b", "Remote code evaluation"),
         (r"/dev/null\s*>\s*/etc/", "Overwrite system config"),
         (r"iptables\s+-F", "Flush all firewall rules"),
@@ -170,6 +181,10 @@ class SafetyChecker:
         (r"\bdocker\s+(?:container|image|system|volume|network)\s+prune\b", "Docker resource deletion"),
         (r"\bgh\s+repo\s+delete\b", "Repository deletion"),
         (r"\bStop-Process\b", "Process termination (PowerShell)"),
+        (r"\btaskkill\b(?=.*(?:/F\b|/IM\b|/PID\b))", "Force process termination (Windows)"),
+        (r"\b(?:pkill|killall)\b(?=.*(?:-9\b|-KILL\b|-SIGKILL\b))", "Force process termination"),
+        (r"\b(?:format-volume|clear-disk|initialize-disk|remove-partition|clear-recyclebin|diskpart)\b", "Disk/partition/recycle-bin destructive operation"),
+        (r"\b(?:remove-item|ri)\b(?=.*-(?:r|rec|recur|recurs|recurse)\b)(?=.*-(?:f|fo|for|forc|force)\b)", "Recursive force delete (PowerShell)"),
         (r"\bfuser\s+.*-k\b", "Process termination by port"),
         (r"\bfind\b.*(?:\s-delete\b|\s-exec(?:dir)?\s+(?!(?:ls|wc|du|stat)\b))", "Recursive find deletion or command execution"),
         (r"rm\s+-rf\s+", "Recursive force delete"),
@@ -178,14 +193,14 @@ class SafetyChecker:
         (r"(?:^|[;&|\s])(?:rd|rmdir)\s+/[sS]\b", "Recursive directory delete (Windows)"),
         (r"(?:^|[;&|\s])(?:(?:export\s+|set\s+|\$env:)(?:LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|BASH_ENV|ENV|PATH|PYTHONPATH|PYTHONSTARTUP|NODE_OPTIONS|COMSPEC|PATHEXT|GIT_SSH_COMMAND|NEUROSHELL_SAFETY|NEUROSHELL_POLICY_PROFILE|NEUROSHELL_USER_ROLE)\s*=|setx\s+(?:LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|PATH|PYTHONPATH|PYTHONSTARTUP|NODE_OPTIONS|COMSPEC|PATHEXT|GIT_SSH_COMMAND|NEUROSHELL_SAFETY|NEUROSHELL_POLICY_PROFILE|NEUROSHELL_USER_ROLE)\b)", "Sensitive environment variable modification"),
         (r"git\s+reset\s+--hard", "Hard git reset — data loss risk"),
-        (r"git\s+push\s+--force", "Force push — remote history rewrite"),
-        (r"git\s+push\s+-f\s+", "Force push — remote history rewrite"),
-        (r"git\s+clean\s+-fd", "Git clean – removes untracked files"),
+        (r"git\s+push\s+(?:--force|-f\b)", "Force push — remote history rewrite"),
+        (r"git\s+push\s+\S+\s+\+\S+", "Force refspec push — remote history rewrite"),
+        (r"git\s+clean\b(?=.*\s-(?:[a-zA-Z]*f[a-zA-Z]*|-force)\b)", "Git clean – removes untracked files"),
         (r"drop\s+database\b", "Database drop — permanent data loss"),
         (r"drop\s+table\b", "Table drop — permanent data loss"),
         (r"truncate\s+table\b", "Table truncation — data loss"),
-        (r"DELETE\s+FROM\s+\w+\s*$", "Unbounded DELETE — no WHERE clause"),
-        (r"UPDATE\s+\w+\s+SET\s+.+$", "Unbounded UPDATE — no WHERE clause"),
+        (r"DELETE\s+FROM\s+\w+\s*;?\s*$", "Unbounded DELETE — no WHERE clause"),
+        (r"UPDATE\s+\w+\s+SET\s+(?!.*\bWHERE\b).+$", "Unbounded UPDATE — no WHERE clause"),
         (r"docker\s+system\s+prune\s+-a", "Remove ALL Docker data"),
         (r"docker\s+rm\s+-f", "Force remove running containers"),
         (r"kubectl\s+delete\s+--all", "Delete all Kubernetes resources"),
@@ -255,20 +270,43 @@ class SafetyChecker:
     # Main API
     # ═══════════════════════════════════════════════════════
 
+    @staticmethod
+    def _unquote_inline_token(match: re.Match) -> str:
+        tok = match.group(1)
+        if ("'" not in tok and '"' not in tok):
+            return tok
+        # Strip inline/partial-token quotes only when quotes are balanced within
+        # the single whitespace-free token (e.g. r"m", r'm', "rm", d""el, "C:\Windows").
+        if tok.count('"') % 2 == 0 and tok.count("'") % 2 == 0:
+            return tok.replace('"', "").replace("'", "")
+        return tok
+
+    @staticmethod
+    def _strip_posix_escapes(match: re.Match) -> str:
+        tok = match.group(0)
+        # Preserve Windows drive paths (C:\Windows) and UNC paths (\\server\share)
+        if re.match(r'^["\']?[A-Za-z]:\\', tok) or tok.startswith("\\\\"):
+            return tok
+        return re.sub(r"\\([a-zA-Z0-9])", r"\1", tok)
+
     def _normalize_for_safety(self, command: str) -> str:
         """Strip obfuscation quotes, backslashes, and normalize flags for AST safety checking."""
         if not command:
             return ""
         norm = command.strip()
-        # Strip internal empty quotes: d""el -> del, r'm' -> rm
+        # Strip internal empty quotes: d""el -> del, r''m -> rm
         norm = re.sub(r"['\"]{2,}", "", norm)
-        # Strip token-boundary quotes around single-token commands/flags: "rm" -rf / -> rm -rf /
-        norm = re.sub(r"(?:(?<=^)|(?<=[\s;&|]))['\"]([^'\"\s]+)['\"](?=$|[\s;&|])", r"\1", norm)
-        norm = re.sub(r"(?<=\w)['\"](?=\w)", "", norm)
-        # Normalize CMD caret escapes & PowerShell backtick escapes inside words
-        norm = re.sub(r"(?<=\w)\^(?=\w)", "", norm)
-        # Normalize escaped characters: \r\m -> rm
-        norm = re.sub(r"\\([a-zA-Z0-9])", r"\1", norm)
+        # Strip token-boundary and partial-token balanced quotes: "rm" / r"m" / r'm' -> rm
+        norm = re.sub(
+            r"(?:(?<=^)|(?<=[\s;&|]))([^\s;&|]+)(?=$|[\s;&|])",
+            self._unquote_inline_token,
+            norm,
+        )
+        # Normalize CMD caret escapes (^d^e^l) & PowerShell backtick escapes (i`e`x, R`e`m`o`v`e`-`I`t`e`m)
+        norm = re.sub(r"(?:(?<=^)|(?<=[\s;&|/\-]))[\^`]+(?=[A-Za-z0-9_\-])", "", norm)
+        norm = re.sub(r"(?<=[A-Za-z0-9_\-])[\^`]+(?=[A-Za-z0-9_\-])", "", norm)
+        # Normalize POSIX backslash escapes (\r\m -> rm) without corrupting Windows paths (C:\Windows)
+        norm = re.sub(r"[^\s;&|]+", self._strip_posix_escapes, norm)
         # Normalize rm flag permutations: rm -fr / -R -f / --recursive --force / -rfv / -- / //
         norm = re.sub(r"\brm\s+(?:-[rRfFvViI]+\s+)*--recursive\s+--force\b", "rm -rf", norm)
         norm = re.sub(r"\brm\s+(?:-[rRfFvViI]+\s+)*--force\s+--recursive\b", "rm -rf", norm)
@@ -280,9 +318,165 @@ class SafetyChecker:
         norm = re.sub(r"\brm\s+-rf\s+/{2,}\s*$", "rm -rf /", norm)
         # Normalize root wildcards: rm -rf /* -> rm -rf /
         norm = re.sub(r"\brm\s+-rf\s+/\*\s*$", "rm -rf /", norm)
-        # Normalize windows del / rd flags: del /q /s -> del /s /q
-        norm = re.sub(r"\b(del|rd|rmdir)\s+/[qQ]\s+/[sS]\b", r"\1 /s /q", norm, flags=re.IGNORECASE)
+        # Normalize windows del / erase / rd / rmdir flags regardless of ordering (/f /s /q, /q /s)
+        norm = re.sub(r"\b(del|erase|rd|rmdir)\s+/[qQ]\s+/[sS]\b", r"\1 /s /q", norm, flags=re.IGNORECASE)
         return norm
+
+    @staticmethod
+    def _is_catastrophic_delete_target(raw_target: str) -> bool:
+        """Return True if a deletion target resolves to a drive root, OS dir, or home root."""
+        target = raw_target.strip().strip("\"'").strip()
+        if not target:
+            return False
+
+        # POSIX critical paths
+        posix = re.sub(r"/{2,}", "/", target)
+        posix_lower = posix.lower()
+        if posix_lower in {"/", "/*", "~", "~/", "~/*", "$home", "${home}", "$home/", "$home/*", "*"}:
+            return True
+        if re.fullmatch(
+            r"/(?:etc|usr|var|bin|sbin|lib|lib64|opt|boot|root|system|library|volumes|dev|proc|sys)(?:/.*)?",
+            posix_lower,
+        ):
+            return True
+
+        # Windows drive roots, OS directories, and system environment roots
+        win = target.replace("/", "\\")
+        if not win.startswith("\\\\"):
+            win = re.sub(r"\\{2,}", r"\\", win)
+        win_lower = win.lower()
+        if re.fullmatch(r"[a-z]:(?:\\\*?)?", win_lower):
+            return True
+        if re.fullmatch(r"[a-z]:\\(?:windows|winnt)(?:\\.*)?", win_lower):
+            return True
+        if re.fullmatch(
+            r"[a-z]:\\(?:program files|program files \(x86\)|programdata|boot|recovery|system volume information|users)(?:\\\*?)?",
+            win_lower,
+        ):
+            return True
+        if re.fullmatch(
+            r"(?:%(?:systemroot|windir)%|\$env:(?:systemroot|windir))(?:\\.*)?",
+            win_lower,
+        ):
+            return True
+        if re.fullmatch(
+            r"(?:%(?:systemdrive|userprofile)%|\$env:(?:systemdrive|userprofile))(?:\\\*?)?",
+            win_lower,
+        ):
+            return True
+        return False
+
+    @classmethod
+    def _check_catastrophic_delete(cls, command: str) -> str | None:
+        """Inspect delete invocations (POSIX rm, CMD del/erase/rd/rmdir, PowerShell Remove-Item/ri)
+        across arbitrary flag orderings and multi-target argument lists."""
+        if not command or not command.strip():
+            return None
+        try:
+            lexer = shlex.shlex(command, posix=True)
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            lexer.escape = ""
+            tokens = list(lexer)
+        except ValueError:
+            tokens = command.split()
+
+        if not tokens:
+            return None
+
+        # Strip common wrappers and env assignments
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            lower = tok.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+            if tok == "&" or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok):
+                idx += 1
+                continue
+            if lower in {"sudo", "env", "command", "nohup", "call"}:
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    flag = tokens[idx]
+                    idx += 1
+                    if lower == "sudo" and flag in {"-u", "-g", "-C", "-h", "-p"} and idx < len(tokens):
+                        idx += 1
+                continue
+            break
+
+        if idx >= len(tokens):
+            return None
+
+        verb = tokens[idx].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+        args = tokens[idx + 1:]
+        if not args:
+            return None
+
+        if verb in {"rm", "remove-item", "ri", "del", "erase", "rd", "rmdir"}:
+            is_recursive = False
+            targets: list[str] = []
+            after_double_dash = False
+            i = 0
+            while i < len(args):
+                arg = args[i]
+                arg_l = arg.lower()
+                if after_double_dash:
+                    targets.append(arg)
+                    i += 1
+                    continue
+                if arg == "--":
+                    after_double_dash = True
+                    i += 1
+                    continue
+
+                # PowerShell -Path / -LiteralPath parameter handling
+                if re.fullmatch(r"-(?:path|literalpath|lp)", arg_l):
+                    if i + 1 < len(args):
+                        targets.append(args[i + 1])
+                        i += 2
+                        continue
+                m_ps_path = re.match(r"^-(?:path|literalpath|lp):(.+)$", arg, re.IGNORECASE)
+                if m_ps_path:
+                    targets.append(m_ps_path.group(1))
+                    i += 1
+                    continue
+
+                # CMD slash flags (/f, /s, /q, /a:h, /s/q) — never mistake POSIX /etc or / for a flag
+                if verb in {"del", "erase", "rd", "rmdir"} and re.fullmatch(r"(?:/[a-zA-Z](?::[^\s]*)?)+", arg):
+                    if re.search(r"/[sS](?![a-zA-Z])", arg):
+                        is_recursive = True
+                    i += 1
+                    continue
+
+                # POSIX and PowerShell flags
+                if arg.startswith("-"):
+                    if verb == "rm" and (
+                        arg_l in {"--recursive", "-recurse", "-rec"}
+                        or re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", arg)
+                    ):
+                        is_recursive = True
+                    elif verb in {"remove-item", "ri", "del", "erase", "rd", "rmdir"} and re.fullmatch(
+                        r"-(?:r|re|rec|recu|recur|recurs|recurse)", arg_l
+                    ):
+                        is_recursive = True
+                    i += 1
+                    continue
+
+                # PowerShell comma-separated target list support
+                if "," in arg and verb in {"remove-item", "ri", "del", "erase", "rd", "rmdir"}:
+                    for part in arg.split(","):
+                        if part.strip():
+                            targets.append(part.strip())
+                else:
+                    targets.append(arg)
+                i += 1
+
+            for target in targets:
+                if cls._is_catastrophic_delete_target(target):
+                    # Recursive delete or direct wildcard/drive-root wipe via del/erase/Remove-Item
+                    cleaned = target.strip().strip("\"'")
+                    if is_recursive or cleaned.endswith("*") or re.fullmatch(r"[a-zA-Z]:[\\/]?$", cleaned):
+                        return f"Catastrophic deletion targeting critical path '{cleaned}'"
+
+        return None
 
     def check(self, command: str, *, cwd: str | None = None) -> SafetyResult:
         """Evaluate policy before applying exact, development-only preapproval."""
@@ -328,7 +522,7 @@ class SafetyChecker:
                         buf.clear()
                         i += 2
                         continue
-                    if ch in (";", "|", "\n"):
+                    if ch in (";", "|", "\n", "\r"):
                         seg = "".join(buf).strip()
                         if seg:
                             segments.append(seg)
@@ -352,6 +546,63 @@ class SafetyChecker:
             segments.append(tail)
         return segments
 
+    @staticmethod
+    def _mask_quoted_literals(command: str) -> str:
+        """Replace balanced quoted literal contents with benign placeholders for risk checks.
+
+        Prevents false positives like `git commit -m "fix: rm -rf bug"` or `grep 'drop table' app.sql`,
+        while preserving shell execution vectors (eval/bash -c/iex/powershell -c) untouched via caller.
+        """
+        out: list[str] = []
+        i = 0
+        n = len(command)
+        while i < n:
+            ch = command[i]
+            if ch in ("'", '"'):
+                quote = ch
+                j = i + 1
+                while j < n:
+                    if command[j] == "\\" and quote == '"' and j + 1 < n:
+                        j += 2
+                        continue
+                    if command[j] == "'" and quote == "'" and j + 1 < n and command[j + 1] == "'":
+                        j += 2
+                        continue
+                    if command[j] == quote:
+                        break
+                    j += 1
+                if j < n:
+                    inner = command[i + 1:j]
+                    # Do NOT mask if double-quoted string contains command substitution $(...) or backticks.
+                    if quote == '"' and ("$(" in inner or "`" in inner):
+                        out.append(command[i:j + 1])
+                    else:
+                        out.append(quote + "LIT" + quote)
+                    i = j + 1
+                    continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
+    def _decode_ps_encoded_command(command: str) -> str | None:
+        """Decode PowerShell -EncodedCommand / -enc UTF-16LE base64 payload if present."""
+        import base64
+        m = re.search(
+            r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n;|&]*\s-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+[\"']?([A-Za-z0-9+/=]{8,})[\"']?",
+            command,
+            re.I,
+        )
+        if not m:
+            return None
+        blob = m.group(1)
+        try:
+            padded = blob + ("=" * ((4 - len(blob) % 4) % 4))
+            decoded = base64.b64decode(padded).decode("utf-16le", errors="ignore").strip()
+            return decoded if decoded and any(c.isalpha() for c in decoded) else None
+        except Exception:
+            return None
+
     def _check_unapproved(self, command: str, *, cwd: str | None = None) -> SafetyResult:
         """Run comprehensive four-layer safety check."""
         if not self.config.enabled:
@@ -369,26 +620,74 @@ class SafetyChecker:
             self._log_audit(command, result)
             return result
 
-        cmds_to_test = [command] if norm_cmd == command else [command, norm_cmd]
+        # Inspect decoded PowerShell -EncodedCommand payloads directly
+        decoded_ps = self._decode_ps_encoded_command(command)
+        if decoded_ps:
+            sub_res = self._check_unapproved(decoded_ps, cwd=cwd)
+            if sub_res.risk_level in (RiskLevel.BLOCKED, RiskLevel.DANGER):
+                sub_res.reason = f"Encoded PowerShell payload risk: {sub_res.reason}"
+                self._log_audit(command, sub_res)
+                return sub_res
+            return SafetyResult(
+                risk_level=RiskLevel.DANGER,
+                reason="PowerShell -EncodedCommand executes obfuscated base64 code",
+                is_reversible=False,
+                needs_confirmation=True,
+                affected=self._estimate_scope(decoded_ps, cwd=cwd),
+            )
 
-        # Recursive check for composite / chained command segments (quote & brace-aware)
-        is_readonly_ps = any(pat.fullmatch(command.strip()) for pat in self._READONLY_PS_EXPR_PATTERNS)
+        # For benign literal-string commands (commit messages, echo, grep/rg/findstr),
+        # mask balanced quoted literals so prose like `git commit -m "fix: rm -rf bug"` isn't DANGER.
+        _literal_safe_head = bool(re.match(
+            r"^\s*(?:git\s+commit\b|echo\b|write-output\b|printf\b|grep\b|rg\b|findstr\b|select-string\b)",
+            command,
+            re.I,
+        ))
+        if _literal_safe_head and not re.search(r"[|;&]|(?<!\s)>\s*", self._mask_quoted_literals(command)):
+            eval_cmd = self._mask_quoted_literals(command)
+            cmds_to_test = [eval_cmd]
+        else:
+            cmds_to_test = [command] if norm_cmd == command else [command, norm_cmd]
+
+        # Recursive check for composite / chained command segments (quote & brace-aware).
+        # Track the worst severity across ALL segments; only short-circuit immediately on BLOCKED.
+        is_readonly_ps = self._is_readonly_ps_expr(command)
         chain_segments = [] if is_readonly_ps else self._split_chain_segments(norm_cmd)
-        chain_caution = None
+        worst_chain_res: SafetyResult | None = None
+        worst_chain_seg: str = ""
+        chain_caution: SafetyResult | None = None
         if len(chain_segments) > 1:
             for seg in chain_segments:
                 if seg != command and seg != norm_cmd:
                     seg_res = self._check_unapproved(seg, cwd=cwd)
-                    if seg_res.risk_level in (RiskLevel.BLOCKED, RiskLevel.DANGER):
+                    if seg_res.risk_level == RiskLevel.BLOCKED:
                         seg_res.reason = f"Chain segment risk ({seg[:30]}): {seg_res.reason}"
                         self._log_audit(command, seg_res)
                         return seg_res
-                    if seg_res.needs_confirmation:
+                    if (
+                        worst_chain_res is None
+                        or self._RISK_SEVERITY[seg_res.risk_level] > self._RISK_SEVERITY[worst_chain_res.risk_level]
+                    ):
+                        worst_chain_res = seg_res
+                        worst_chain_seg = seg
+                    if seg_res.needs_confirmation and chain_caution is None:
                         chain_caution = seg_res
 
-        # Layer 1: BLOCKED patterns (built-in + configured custom blocked patterns)
+        # Layer 1: BLOCKED patterns (built-in + structural catastrophic delete + custom blocked patterns)
         custom_blocked = getattr(self.config, "blocked_patterns", None) or []
         for c in cmds_to_test:
+            catastrophic_reason = self._check_catastrophic_delete(c)
+            if catastrophic_reason:
+                result = SafetyResult(
+                    risk_level=RiskLevel.BLOCKED,
+                    reason=f"🚫 BLOCKED: {catastrophic_reason}",
+                    is_reversible=False,
+                    needs_confirmation=True,
+                    affected=self._estimate_scope(command, cwd=cwd),
+                )
+                result = self._apply_policy_overrides(command, result)
+                self._log_audit(command, result)
+                return result
             for pattern, reason in self.BLOCKED_PATTERNS:
                 if re.search(pattern, c, re.IGNORECASE):
                     result = SafetyResult(
@@ -418,6 +717,13 @@ class SafetyChecker:
                         result = self._apply_policy_overrides(command, result)
                         self._log_audit(command, result)
                         return result
+
+        # If any chain segment reached DANGER (and full command did not hit BLOCKED), return it now.
+        if worst_chain_res is not None and worst_chain_res.risk_level == RiskLevel.DANGER:
+            worst_chain_res.reason = f"Chain segment risk ({worst_chain_seg[:30]}): {worst_chain_res.reason}"
+            worst_chain_res = self._apply_policy_overrides(command, worst_chain_res)
+            self._log_audit(command, worst_chain_res)
+            return worst_chain_res
 
         # Layer 2: Chain analysis (pipes, &&, ;)
         chain_risks = self._analyze_chain(command)
@@ -543,21 +849,28 @@ class SafetyChecker:
     _READONLY_PS_EXPR_PATTERNS = (
         re.compile(r"^\(Get-Date\)\s*-\s*\(Get-CimInstance\s+Win32_OperatingSystem\)\.LastBootUpTime$", re.I),
         re.compile(r"^\(Get-CimInstance\s+Win32_OperatingSystem\)\.LastBootUpTime$", re.I),
-        re.compile(r"^\(Invoke-RestMethod\s+-Uri\s+https://[^\s'\";&|`$]+\)\.Trim\(\)$", re.I),
-        re.compile(r"^\(Invoke-WebRequest\s+-Method\s+Head\s+-Uri\s+https?://[^\s'\";&|`$]+\)\.Headers$", re.I),
-        re.compile(r"^\(Get-ChildItem\s+-Recurse\s+-Filter\s+[^;&|`$()]+\s*\|\s*Get-Content(?:\s+-ErrorAction\s+SilentlyContinue)?\s*\|\s*Measure-Object\s+-Line\)\.Lines$", re.I),
-        re.compile(r"^\(Get-Content\s+-LiteralPath\s+[^;&|`$()]+\s*\|\s*Measure-Object\s+-(?:Line|Word)\)\.(?:Lines|Words)$", re.I),
-        re.compile(r"^\(Get-ChildItem\s+-Path\s+[^;&|`$()]+\s+-Recurse\s+-File\)\.Count$", re.I),
-        re.compile(r"^\(Select-String\s+-Path\s+[^;&|`$()]+\s+-Pattern\s+'[^'\r\n;&|`$()]+'\)\.Count$", re.I),
+        re.compile(r"^\(Invoke-RestMethod\s+-Uri\s+https://[^\s'\";&|`$\r\n]+\)\.Trim\(\)$", re.I),
+        re.compile(r"^\(Invoke-WebRequest\s+-Method\s+Head\s+-Uri\s+https?://[^\s'\";&|`$\r\n]+\)\.Headers$", re.I),
+        re.compile(r"^\(Get-ChildItem\s+-Recurse\s+-Filter\s+[^;&|`$()\r\n]+\s*\|\s*Get-Content(?:\s+-ErrorAction\s+SilentlyContinue)?\s*\|\s*Measure-Object\s+-Line\)\.Lines$", re.I),
+        re.compile(r"^\(Get-Content\s+-LiteralPath\s+[^;&|`$()\r\n]+\s*\|\s*Measure-Object\s+-(?:Line|Word)\)\.(?:Lines|Words)$", re.I),
+        re.compile(r"^\(Get-ChildItem\s+-Path\s+[^;&|`$()\r\n]+\s+-Recurse\s+-File\)\.Count$", re.I),
+        re.compile(r"^\(Select-String\s+-Path\s+[^;&|`$()\r\n]+\s+-Pattern\s+'[^'\r\n;&|`$()]+'\)\.Count$", re.I),
         re.compile(r"^\(Get-Command\s+[A-Za-z0-9_.\-+]+\)\.(?:Source|Path|Definition|Version)$", re.I),
         _CMD_SAFE_TOUCH_RE,
     )
 
+    @classmethod
+    def _is_readonly_ps_expr(cls, command: str) -> bool:
+        """Return True only for single-line allowlisted read-only PowerShell/CMD expressions."""
+        if not command or "\n" in command or "\r" in command:
+            return False
+        stripped_cmd = command.strip()
+        return any(pat.fullmatch(stripped_cmd) for pat in cls._READONLY_PS_EXPR_PATTERNS)
+
     @staticmethod
     def _runs_unassessed_code(command: str) -> bool:
         """Conservative, local-only classification, not a shell security parser."""
-        stripped_cmd = command.strip()
-        if any(pat.fullmatch(stripped_cmd) for pat in SafetyChecker._READONLY_PS_EXPR_PATTERNS):
+        if SafetyChecker._is_readonly_ps_expr(command):
             return False
         # Substitution is code even when embedded in another command's arguments.
         # Deliberately conservative across supported shell dialects; quoted literal
@@ -626,14 +939,14 @@ class SafetyChecker:
         """Analyze piped and chained commands for hidden risks."""
         risks = []
 
-        # Split by pipes, &&, ||, ;, \n
-        segments = re.split(r'\|\||&&|;|\||\n', command)
+        # Split by pipes, &&, ||, ;, \r, \n
+        segments = re.split(r'\|\||&&|;|\||\r|\n', command)
         if len(segments) <= 1:
             return risks
 
         for i, segment in enumerate(segments):
             seg = segment.strip()
-            if any(pat.fullmatch(seg) for pat in self._READONLY_PS_EXPR_PATTERNS):
+            if self._is_readonly_ps_expr(seg):
                 continue
 
             # Piped execution

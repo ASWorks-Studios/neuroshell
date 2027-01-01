@@ -170,3 +170,10 @@ class LSPClient:
     def get_definition(self, file_uri: str, line: int, character: int):
         return self.send_request('textDocument/definition', {
             'textDocument': {'uri':file_uri}, 'position':{'line':line,'character':character}})
+
+    def get_references(self, file_uri: str, line: int, character: int, include_declaration: bool = True):
+        return self.send_request('textDocument/references', {
+            'textDocument': {'uri': file_uri},
+            'position': {'line': line, 'character': character},
+            'context': {'includeDeclaration': include_declaration},
+        })

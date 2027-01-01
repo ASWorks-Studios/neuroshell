@@ -98,8 +98,11 @@ class UniversalCodeRunner:
         ".ps1": "powershell",
     }
 
-    def __init__(self, cwd: Path | str | None = None):
+    COMPILE_TIMEOUT_SECONDS = 120
+
+    def __init__(self, cwd: Path | str | None = None, *, allow_local_venv: bool = False):
         self.cwd = (Path(cwd) if cwd else Path.cwd()).resolve()
+        self.allow_local_venv = allow_local_venv
 
     def identify_language(self, file_path: Path | str) -> str:
         """Identify programming language from file extension."""
@@ -108,12 +111,14 @@ class UniversalCodeRunner:
         return self.LANGUAGE_EXTENSIONS.get(ext, "unknown")
 
     def _find_python(self) -> str:
-        """Find the most specific Python binary (preferring active .venv)."""
-        executable = 'Scripts/python.exe' if _IS_WINDOWS else 'bin/python'
-        candidates = [self.cwd / directory / executable for directory in ('.venv', 'venv')]
-        for c in candidates:
-            if c.is_file():
-                return str(c)
+        """Find the Python binary, using local .venv only when explicitly opted in."""
+        trust_venv = self.allow_local_venv or os.environ.get("NEUROSHELL_TRUST_LOCAL_VENV", "").strip().lower() in ("1", "true", "yes")
+        if trust_venv:
+            executable = 'Scripts/python.exe' if _IS_WINDOWS else 'bin/python'
+            candidates = [self.cwd / directory / executable for directory in ('.venv', 'venv')]
+            for c in candidates:
+                if c.is_file() and not c.is_symlink():
+                    return str(c)
         return sys.executable or shutil.which("python") or shutil.which("python3") or "python"
 
     def _find_cpp_compiler(self) -> tuple[str, str]:
@@ -223,7 +228,16 @@ class UniversalCodeRunner:
             else:  # MSVC
                 compile_cmd = [compiler, "/EHsc", "/std:c++20", str(path), f"/Fe:{bin_path}", f"/Fo:{tmpdir}{os.sep}"]
 
-            comp_proc = subprocess.run(compile_cmd, cwd=str(path.parent), capture_output=True, text=True)
+            try:
+                comp_proc = subprocess.run(
+                    compile_cmd,
+                    cwd=str(path.parent),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.COMPILE_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired:
+                return ExecutionResult(False, 124, "cpp", " ".join(compile_cmd), error=f"Compilation timed out after {self.COMPILE_TIMEOUT_SECONDS}s", compiler_used=compiler)
             if comp_proc.returncode != 0:
                 print(f"  {C_RED}❌ Compilation failed:{C_RESET}\n{comp_proc.stderr or comp_proc.stdout}")
                 return ExecutionResult(False, comp_proc.returncode, "cpp", " ".join(compile_cmd), error=comp_proc.stderr or comp_proc.stdout, compiler_used=compiler)
@@ -246,7 +260,16 @@ class UniversalCodeRunner:
             else:  # MSVC
                 compile_cmd = [compiler, str(path), f"/Fe:{bin_path}", f"/Fo:{tmpdir}{os.sep}"]
 
-            comp_proc = subprocess.run(compile_cmd, cwd=str(path.parent), capture_output=True, text=True)
+            try:
+                comp_proc = subprocess.run(
+                    compile_cmd,
+                    cwd=str(path.parent),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.COMPILE_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired:
+                return ExecutionResult(False, 124, "c", " ".join(compile_cmd), error=f"Compilation timed out after {self.COMPILE_TIMEOUT_SECONDS}s", compiler_used=compiler)
             if comp_proc.returncode != 0:
                 print(f"  {C_RED}❌ Compilation failed:{C_RESET}\n{comp_proc.stderr or comp_proc.stdout}")
                 return ExecutionResult(False, comp_proc.returncode, "c", " ".join(compile_cmd), error=comp_proc.stderr or comp_proc.stdout, compiler_used=compiler)
@@ -282,7 +305,16 @@ class UniversalCodeRunner:
         with tempfile.TemporaryDirectory(prefix="nsrun_") as tmpdir:
             bin_path = Path(tmpdir) / bin_name
             print(f"  {C_DIM}Compiling with rustc...{C_RESET}")
-            comp_proc = subprocess.run([rustc, str(path), "-o", str(bin_path)], cwd=str(path.parent), capture_output=True, text=True)
+            try:
+                comp_proc = subprocess.run(
+                    [rustc, str(path), "-o", str(bin_path)],
+                    cwd=str(path.parent),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.COMPILE_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired:
+                return ExecutionResult(False, 124, "rust", f"rustc {path.name}", error=f"Compilation timed out after {self.COMPILE_TIMEOUT_SECONDS}s", compiler_used="rustc")
             if comp_proc.returncode != 0:
                 print(f"  {C_RED}❌ Compilation failed:{C_RESET}\n{comp_proc.stderr or comp_proc.stdout}")
                 return ExecutionResult(False, comp_proc.returncode, "rust", f"rustc {path.name}", error=comp_proc.stderr, compiler_used="rustc")
@@ -341,13 +373,22 @@ class UniversalCodeRunner:
             print(f"  {C_RED}❌ Kotlin compiler (kotlinc) or Java not found.{C_RESET}\n")
             return ExecutionResult(False, 1, "kotlin", "", error="kotlinc not found")
 
-        jar_path = path.parent / (path.stem + ".jar")
-        comp = subprocess.run([kotlinc, str(path), "-include-runtime", "-d", str(jar_path)], capture_output=True, text=True)
-        if comp.returncode != 0:
-            print(f"  {C_RED}❌ Kotlin compilation failed:{C_RESET}\n{comp.stderr}")
-            return ExecutionResult(False, comp.returncode, "kotlin", "kotlinc", error=comp.stderr)
+        with tempfile.TemporaryDirectory(prefix="nsrun_") as tmpdir:
+            jar_path = Path(tmpdir) / (path.stem + ".jar")
+            try:
+                comp = subprocess.run(
+                    [kotlinc, str(path), "-include-runtime", "-d", str(jar_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=self.COMPILE_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired:
+                return ExecutionResult(False, 124, "kotlin", "kotlinc", error=f"Compilation timed out after {self.COMPILE_TIMEOUT_SECONDS}s")
+            if comp.returncode != 0:
+                print(f"  {C_RED}❌ Kotlin compilation failed:{C_RESET}\n{comp.stderr}")
+                return ExecutionResult(False, comp.returncode, "kotlin", "kotlinc", error=comp.stderr)
 
-        return self._run_command([java, '-jar', str(jar_path), *args], language="kotlin", interactive=interactive)
+            return self._run_command([java, '-jar', str(jar_path), *args], language="kotlin", interactive=interactive)
 
     def _run_dart(self, path: Path, args: list[str], interactive: bool = True) -> ExecutionResult:
         dart = shutil.which("dart")

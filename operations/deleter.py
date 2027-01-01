@@ -132,6 +132,23 @@ class AssetDeleter:
             resolved_str = str(resolved).rstrip("\\/")
             resolved_norm = resolved_str.lower() if _IS_WINDOWS else resolved_str
 
+            # Protect ALL filesystem/drive roots (e.g. "/", "C:\", "D:\", "E:\")
+            if resolved.parent == resolved:
+                return True
+
+            # Protect all user home directories (e.g. C:\Users\<user>, /home/<user>, /Users/<user>)
+            parts = resolved.parts
+            if _IS_WINDOWS:
+                if len(parts) == 2 and parts[1].lower() == "users":
+                    return True
+                if len(parts) == 3 and parts[1].lower() == "users":
+                    return True
+            else:
+                if len(parts) == 2 and parts[1] in ("home", "Users"):
+                    return True
+                if len(parts) == 3 and parts[1] in ("home", "Users"):
+                    return True
+
             # Never delete the active working directory or an ancestor of it
             try:
                 cwd_resolved = self.cwd.resolve()
@@ -222,7 +239,7 @@ class AssetDeleter:
                             items.append(DeleteItem(path=p, is_dir=False, size_bytes=size))
                         except Exception:
                             items.append(DeleteItem(path=p, is_dir=False, size_bytes=0))
-            return items
+            return self._prune_descendant_items(items)
 
         # Check direct path (relative or absolute)
         # Preserve the directory entry: deleting a symlink must not delete its target.
@@ -273,7 +290,29 @@ class AssetDeleter:
                 pass
             items.append(DeleteItem(path=p, is_dir=is_d, size_bytes=sz))
 
-        return items
+        return self._prune_descendant_items(items)
+
+    @staticmethod
+    def _prune_descendant_items(items: list[DeleteItem]) -> list[DeleteItem]:
+        """Remove duplicate targets and children already covered by an ancestor directory."""
+        if len(items) <= 1:
+            return items
+        # Deduplicate exact paths while keeping directories before children
+        ordered = sorted(items, key=lambda it: (len(it.path.parts), 0 if it.is_dir else 1))
+        kept: list[DeleteItem] = []
+        seen_paths: set[Path] = set()
+        selected_dirs: list[Path] = []
+        for item in ordered:
+            abs_p = item.path.absolute()
+            if abs_p in seen_paths:
+                continue
+            if any(abs_p.is_relative_to(d) for d in selected_dirs):
+                continue
+            seen_paths.add(abs_p)
+            kept.append(item)
+            if item.is_dir:
+                selected_dirs.append(abs_p)
+        return kept
 
     def delete(
         self,

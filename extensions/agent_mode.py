@@ -2,7 +2,7 @@
 from dataclasses import dataclass, field
 from enum import Enum
 
-from extensions.error_recovery import SmartErrorRecovery as SmartErrorRecovery
+from extensions.error_recovery import SmartErrorRecovery  # noqa: F401
 
 MESSAGE = "Autonomous project agents are retired. Use explicit project scripts or shell commands; no action was performed."
 

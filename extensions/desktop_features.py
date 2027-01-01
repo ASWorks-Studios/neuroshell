@@ -361,9 +361,18 @@ class NotebookMode:
     def save(self, path: Path):
         path.write_text(self.export_markdown(), encoding="utf-8")
 
+    def save_json(self, path: Path):
+        """Serialize notebook title, timestamp, and cells to JSON."""
+        data = {
+            "title": self.title,
+            "created_at": self.created_at,
+            "cells": [asdict(c) for c in self.cells],
+        }
+        Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
+
     def load_json(self, path: Path):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
             self.title = data.get("title", self.title)
             self.cells = [NotebookCell(**c) for c in data.get("cells", [])]
         except Exception as e:
@@ -378,7 +387,7 @@ class DiffPreview:
     """Preview what a command would do before executing it."""
 
     DRY_RUN_MAP = {
-        r"^rm\s": ("rm -i", "Will ask before each deletion"),
+        r"^rm\s": ("ls -la -- {target}", "Shows files/directories that would be deleted"),
         r"^rsync\s": ("{cmd} --dry-run", "Shows what would be transferred"),
         r"^mv\s": ("{cmd} -i", "Will ask before overwriting"),
         r"^cp\s": ("{cmd} -i", "Will ask before overwriting"),

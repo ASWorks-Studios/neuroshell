@@ -65,16 +65,26 @@ Only output the raw markdown of the entirely rewritten document. Do not wrap in 
             # In production, route to a fast model like Groq LLaMA 3
             updated_doc = self.llm.generate(prompt, "You are an expert technical writer and knowledge base manager.")
 
-            if updated_doc:
-                # Remove markdown fences if it incorrectly added them
-                if updated_doc.startswith("```markdown") or updated_doc.startswith("```"):
-                    updated_doc = "\n".join(updated_doc.split("\n")[1:-1])
+            if updated_doc is not None:
+                updated_text = getattr(updated_doc, "text", updated_doc)
+                if not isinstance(updated_text, str):
+                    updated_text = str(updated_text)
+                updated_text = updated_text.strip()
+                if updated_text:
+                    # Remove markdown fences if it incorrectly added them
+                    if updated_text.startswith("```markdown") or updated_text.startswith("```"):
+                        lines = updated_text.split("\n")
+                        if len(lines) >= 2 and lines[-1].strip() == "```":
+                            updated_text = "\n".join(lines[1:-1]).strip()
+                        elif len(lines) >= 2:
+                            updated_text = "\n".join(lines[1:]).strip()
 
-                ctx_file = self.find_project_context()
-                ctx_file.write_text(updated_doc.strip(), encoding="utf-8")
+                    if updated_text:
+                        ctx_file = self.find_project_context()
+                        ctx_file.write_text(updated_text, encoding="utf-8")
 
-                if ui_callback:
-                    ui_callback("MagicDocs updated project_context.md silently.")
+                        if ui_callback:
+                            ui_callback("MagicDocs updated project_context.md silently.")
 
         except Exception as e:
             if ui_callback:

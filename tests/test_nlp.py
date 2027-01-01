@@ -37,12 +37,13 @@ class TestSafeModelPersistence:
             f.write(b"\x00\xFF malicious")
         assert _safe_model_load(model_path) is None, "Tampered file must return None"
 
-    def test_load_without_sidecar_still_loads(self, tmp_path):
+    def test_load_without_sidecar_refuses_unverified_pickle(self, tmp_path):
         from nlp.intent_classifier import _safe_model_save, _safe_model_load
         model_path = tmp_path / "model.pkl"
         _safe_model_save({"legacy": True}, model_path)
         (tmp_path / "model.sha256").unlink()
-        assert _safe_model_load(model_path) is not None
+        assert _safe_model_load(model_path) is None
+        assert not (tmp_path / "model.sha256").exists()
 
     def test_load_rejects_inconsistent_version_warning_and_retrains(self, tmp_path, monkeypatch):
         import nlp.intent_classifier as ic

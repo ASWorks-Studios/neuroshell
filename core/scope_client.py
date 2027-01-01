@@ -43,6 +43,56 @@ def bind_local_server(server: Any) -> None:
     bind_local_state(_ServerAuthority(server))
 
 
+def _verify_unix_peer_uid(sock: socket.socket) -> None:
+    """Verify the connected AF_UNIX peer process runs as the current effective UID.
+
+    Eliminates the lstat-then-connect TOCTOU race by querying kernel peer credentials
+    on the live connected socket before transmitting any request bytes.
+    """
+    if not hasattr(os, 'geteuid'):
+        return
+    expected_uid = os.geteuid()
+
+    # Linux: SO_PEERCRED -> struct ucred { pid_t pid; uid_t uid; gid_t gid; }
+    if hasattr(socket, 'SO_PEERCRED'):
+        import struct
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('=iII'))
+        _pid, peer_uid, _peer_gid = struct.unpack('=iII', creds)
+        if peer_uid != expected_uid:
+            raise PermissionError(
+                f'IPC peer UID mismatch: connected peer uid {peer_uid} != current uid {expected_uid}'
+            )
+        return
+
+    # macOS / BSD: getpeereid(fd, &euid, &egid) via libc, or LOCAL_PEERCRED
+    import ctypes
+    import ctypes.util
+
+    libc_name = ctypes.util.find_library('c') or ('libSystem.B.dylib' if sys.platform == 'darwin' else 'libc.so')
+    try:
+        libc = ctypes.CDLL(libc_name, use_errno=True)
+        getpeereid = getattr(libc, 'getpeereid', None)
+        if getpeereid is not None:
+            getpeereid.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
+            getpeereid.restype = ctypes.c_int
+            euid = ctypes.c_uint32()
+            egid = ctypes.c_uint32()
+            if getpeereid(sock.fileno(), ctypes.byref(euid), ctypes.byref(egid)) != 0:
+                err = ctypes.get_errno()
+                raise PermissionError(f'Failed to verify IPC peer credentials via getpeereid (errno={err})')
+            if euid.value != expected_uid:
+                raise PermissionError(
+                    f'IPC peer UID mismatch: connected peer uid {euid.value} != current uid {expected_uid}'
+                )
+            return
+    except PermissionError:
+        raise
+    except Exception as exc:
+        raise PermissionError(f'Unable to verify IPC peer credentials on {sys.platform}: {exc}') from exc
+
+    raise PermissionError(f'Platform {sys.platform} does not expose Unix socket peer credentials')
+
+
 def _exchange(endpoint: str, payload: bytes, timeout: float) -> bytes:
     deadline = time.monotonic() + timeout
 
@@ -62,6 +112,7 @@ def _exchange(endpoint: str, payload: bytes, timeout: float) -> bytes:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(remaining())
             client.connect(endpoint)
+            _verify_unix_peer_uid(client)
             client.settimeout(remaining())
             client.sendall(payload + b'\n')
             reply = bytearray()

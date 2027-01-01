@@ -172,7 +172,8 @@ class ConfigEditor:
             obj = self.config
             for part in parts:
                 obj = getattr(obj, part, "?")
-            lines.append(f"  {key:<40} = {obj:<10}  ({type_name}) {desc}")
+            val_str = str(obj)
+            lines.append(f"  {key:<40} = {val_str:<10}  ({type_name}) {desc}")
         return "\n".join(lines)
 
     # ── Formatting ──

@@ -121,16 +121,22 @@ private:
         bool in_single = false, in_double = false, escape_next = false;
 
         for (char ch : command) {
-            if (escape_next) {
+            if (in_single) {
+                if (ch == '\'') {
+                    in_single = false;
+                } else {
+                    current += ch;
+                }
+            } else if (escape_next) {
                 current += ch;
                 escape_next = false;
             } else if (ch == '\\') {
                 escape_next = true;
             } else if (ch == '\'' && !in_double) {
-                in_single = !in_single;
-            } else if (ch == '"' && !in_single) {
+                in_single = true;
+            } else if (ch == '"') {
                 in_double = !in_double;
-            } else if (ch == ' ' && !in_single && !in_double) {
+            } else if (ch == ' ' && !in_double) {
                 if (!current.empty()) {
                     tokens.push_back(current);
                     current.clear();

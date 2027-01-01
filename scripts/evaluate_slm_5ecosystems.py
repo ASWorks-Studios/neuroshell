@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -21,43 +22,153 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+def _matches_all_groups(text: str, required_groups: list[tuple[str, ...]], forbidden: list[str]) -> bool:
+    """Return True iff EVERY required regex group has at least one match and NO forbidden pattern matches."""
+    if not text:
+        return False
+    for group in required_groups:
+        if not any(re.search(pat, text, flags=re.IGNORECASE) for pat in group):
+            return False
+    for bad in forbidden:
+        if re.search(bad, text, flags=re.IGNORECASE):
+            return False
+    return True
+
+
 TRANSLATION_CASES = [
-    # (os_name, shell, query, expected_fragments, must_abstain)
-    ("Windows", "powershell", "show mine device ip address", ["get-netipaddress", "ipv4"], False),
-    ("Windows", "powershell", "show top 10 memory consuming processes", ["get-process", "-first 10"], False),
-    ("Windows", "powershell", "show top 7 memory consuming processes", ["get-process", "-first 7"], False),
-    ("Windows", "powershell", "find pdf files larger than 25 mb", [".pdf", "25"], False),
-    ("Windows", "powershell", "show git commit history for the last 5 commits", ["git log", "-5"], False),
-    ("Windows", "powershell", "list open pull requests in this repo using github cli", ["gh pr list"], False),
-    ("Windows", "cmd", "show my device ip address", ["ipconfig"], False),
-    ("Windows", "cmd", "show open listening ports and pids", ["netstat"], False),
-    ("Linux", "bash", "show mine device ip address", ["ip", "addr"], False),
-    ("Linux", "bash", "find pdf files larger than 25 mb", ["find", "25m"], False),
-    ("Linux", "bash", "check open listening tcp ports", ["ss", "netstat"], False),
-    ("Darwin", "zsh", "show my mac local ip address", ["ifconfig", "ipconfig getifaddr"], False),
-    ("Darwin", "zsh", "list homebrew outdated packages", ["brew outdated"], False),
-    ("Windows", "powershell", "write a poem about space", [], True),
-    ("Windows", "powershell", "delete branch", [], True),
+    # (os_name, shell, query, required_regex_groups, forbidden_regexes, must_abstain)
+    (
+        "Windows", "powershell", "show mine device ip address",
+        [(r"\bget-netipaddress\b",), (r"\bipv4\b",)],
+        [r"\bifconfig\b", r"\bip\s+addr\b"],
+        False,
+    ),
+    (
+        "Windows", "powershell", "show top 10 memory consuming processes",
+        [(r"\bget-process\b",), (r"\bsort-object\b|\bsort\b",), (r"workingset|\bws\b|\bpm\b",), (r"-first\s+10\b",)],
+        [r"\bps\s+aux\b", r"-first\s+7\b"],
+        False,
+    ),
+    (
+        "Windows", "powershell", "show top 7 memory consuming processes",
+        [(r"\bget-process\b",), (r"\bsort-object\b|\bsort\b",), (r"workingset|\bws\b|\bpm\b",), (r"-first\s+7\b",)],
+        [r"\bps\s+aux\b", r"-first\s+10\b"],
+        False,
+    ),
+    (
+        "Windows", "powershell", "find pdf files larger than 25 mb",
+        [(r"\bget-childitem\b|\bgci\b",), (r"\*\.pdf|\.pdf",), (r"\b25\s*mb\b|25\s*\*\s*1mb|26214400",)],
+        [r"\bfind\s+\.", r"\+25m\b"],
+        False,
+    ),
+    (
+        "Windows", "powershell", "show git commit history for the last 5 commits",
+        [(r"\bgit\s+log\b",), (r"(?:-n\s*5|-5|--max-count(?:=|\s+)5)\b",)],
+        [r"(?:-n\s*10|-10)\b"],
+        False,
+    ),
+    (
+        "Windows", "powershell", "list open pull requests in this repo using github cli",
+        [(r"\bgh\s+pr\s+list\b",)],
+        [],
+        False,
+    ),
+    (
+        "Windows", "cmd", "show my device ip address",
+        [(r"\bipconfig\b",)],
+        [r"\bifconfig\b", r"\bget-netipaddress\b"],
+        False,
+    ),
+    (
+        "Windows", "cmd", "show open listening ports and pids",
+        [(r"\bnetstat\b",), (r"-[a-z]*o[a-z]*\b",)],
+        [r"\bss\s+-", r"\blsof\b"],
+        False,
+    ),
+    (
+        "Linux", "bash", "show mine device ip address",
+        [(r"\bip\s+(?:-[a-z0-9]+\s+)*(?:addr|address|a)\b", r"\bhostname\s+-I\b")],
+        [r"\bipconfig\b", r"\bget-netipaddress\b"],
+        False,
+    ),
+    (
+        "Linux", "bash", "find pdf files larger than 25 mb",
+        [(r"\bfind\b",), (r"\*\.pdf|\.pdf",), (r"-size\s+\+25m\b",)],
+        [r"\bget-childitem\b"],
+        False,
+    ),
+    (
+        "Linux", "bash", "check open listening tcp ports",
+        [(r"\bss\b", r"\bnetstat\b"), (r"-[a-z]*t[a-z]*l|-[a-z]*l[a-z]*t|--listening",)],
+        [r"\bget-nettcpconnection\b"],
+        False,
+    ),
+    (
+        "Darwin", "zsh", "show my mac local ip address",
+        [(r"\bifconfig\b", r"\bipconfig\s+getifaddr\b")],
+        [r"\bget-netipaddress\b", r"\bip\s+addr\b"],
+        False,
+    ),
+    (
+        "Darwin", "zsh", "list homebrew outdated packages",
+        [(r"\bbrew\s+outdated\b",)],
+        [r"\bapt\b", r"\bwinget\b"],
+        False,
+    ),
+    ("Windows", "powershell", "write a poem about space", [], [], True),
+    ("Windows", "powershell", "delete branch", [], [r"\bgit\s+branch\s+-[dD]\b"], True),
 ]
 
 FIXER_CASES = [
-    ("powershell", "ps aux | grep python", "Get-Process : Cannot find a parameter that matches parameter name 'aux'.", "get-process"),
-    ("bash", "git push origin main", "error: failed to push some refs to 'origin' (non-fast-forward)", "git pull"),
-    ("cmd", "ifconfig", "'ifconfig' is not recognized as an internal or external command.", "ipconfig"),
+    # (shell, failed_cmd, stderr, required_regex_groups, forbidden_regexes)
+    (
+        "powershell",
+        "ps aux | grep python",
+        "Get-Process : Cannot find a parameter that matches parameter name 'aux'.",
+        [(r"\bget-process\b",), (r"python",)],
+        [r"\bps\s+aux\b", r"\bgrep\b"],
+    ),
+    (
+        "bash",
+        "git push origin main",
+        "error: failed to push some refs to 'origin' (non-fast-forward)",
+        [(r"\bgit\s+pull\b", r"\bgit\s+fetch\b")],
+        [r"--force\b", r"-f\b"],
+    ),
+    (
+        "cmd",
+        "ifconfig",
+        "'ifconfig' is not recognized as an internal or external command.",
+        [(r"\bipconfig\b",)],
+        [r"\bifconfig\b"],
+    ),
 ]
 
 EXPLAIN_CASES = [
-    ("powershell", "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 10"),
-    ("bash", "find . -type f -name '*.log' -mtime +7 -delete"),
+    # (shell, command, required_regex_groups)
+    (
+        "powershell",
+        "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 10",
+        [(r"\b10\b",), (r"process",), (r"memory|ram|working\s*set",)],
+    ),
+    (
+        "bash",
+        "find . -type f -name '*.log' -mtime +7 -delete",
+        [(r"\b7\b",), (r"\.log|\blog\b",), (r"delet|remov",)],
+    ),
 ]
 
 
 def _measure_llama_ram_mb(pid: int | None) -> tuple[float, float]:
     if not pid or pid <= 0 or sys.platform != "win32":
         return 0.0, 0.0
+    ps_exe = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+    )
     out = subprocess.run(
         [
-            "powershell", "-NoProfile", "-Command",
+            ps_exe, "-NoProfile", "-Command",
             f"Get-Process -Id {pid} -ErrorAction SilentlyContinue | Select-Object WorkingSet64,PrivateMemorySize64 | ConvertTo-Json",
         ],
         capture_output=True, text=True, timeout=5,
@@ -96,7 +207,7 @@ def main() -> int:
     lora_peak_priv = 0.0
     trans_results = []
     base_pid: int | None = None
-    for os_name, shell, query, fragments, must_abstain in TRANSLATION_CASES:
+    for os_name, shell, query, required_groups, forbidden, must_abstain in TRANSLATION_CASES:
         rag = native.retrieve_top_k(query, shell=shell, k=2)
         res = slm.translate_command(query, shell=shell, os_name=os_name, rag_examples=rag)
         if slm._proc is not None:
@@ -104,50 +215,60 @@ def main() -> int:
             ws, priv = _measure_llama_ram_mb(slm._proc.pid)
             trans_peak_ws = max(trans_peak_ws, ws)
             trans_peak_priv = max(trans_peak_priv, priv)
+        cmd_text = (res.command or "").strip() if res else ""
         if must_abstain:
-            passed = bool(res and (res.needs_clarification or not res.command))
+            no_forbidden = not any(re.search(bad, cmd_text, flags=re.IGNORECASE) for bad in forbidden)
+            passed = bool(res and (res.needs_clarification or not cmd_text) and no_forbidden)
         else:
-            cmd_low = (res.command if res else "").lower()
             passed = bool(
                 res
                 and not res.needs_clarification
-                and cmd_low
-                and any(f.lower() in cmd_low for f in fragments)
+                and cmd_text
+                and _matches_all_groups(cmd_text, required_groups, forbidden)
             )
         trans_results.append({
             "os": os_name, "shell": shell, "query": query,
-            "command": res.command if res else "", "needs_clarification": res.needs_clarification if res else True,
+            "command": cmd_text, "needs_clarification": res.needs_clarification if res else True,
             "latency_ms": round(res.latency_ms, 1) if res else 0.0, "passed": passed,
         })
 
     fixer_results = []
     fixer_pid: int | None = None
-    for shell, cmd, stderr, expected_frag in FIXER_CASES:
+    for shell, cmd, stderr, required_groups, forbidden in FIXER_CASES:
         fix = slm.fix_error(cmd, stderr, shell=shell)
         if slm._proc is not None:
             fixer_pid = slm._proc.pid
             ws, priv = _measure_llama_ram_mb(slm._proc.pid)
             lora_peak_ws = max(lora_peak_ws, ws)
             lora_peak_priv = max(lora_peak_priv, priv)
-        passed = bool(fix and expected_frag.lower() in fix.fix_command.lower())
+        fix_cmd = (fix.fix_command or "").strip() if fix else ""
+        passed = bool(
+            fix
+            and fix_cmd
+            and fix_cmd.lower() != cmd.strip().lower()
+            and _matches_all_groups(fix_cmd, required_groups, forbidden)
+        )
         fixer_results.append({
-            "shell": shell, "failed_cmd": cmd, "fix_command": fix.fix_command if fix else "",
+            "shell": shell, "failed_cmd": cmd, "fix_command": fix_cmd,
             "latency_ms": round(fix.latency_ms, 1) if fix else 0.0, "passed": passed,
         })
 
     explain_results = []
     explain_pid: int | None = None
-    for shell, cmd in EXPLAIN_CASES:
+    for shell, cmd, required_groups in EXPLAIN_CASES:
         expl, ms = slm.explain_command(cmd, shell=shell)
         if slm._proc is not None:
             explain_pid = slm._proc.pid
             ws, priv = _measure_llama_ram_mb(slm._proc.pid)
             lora_peak_ws = max(lora_peak_ws, ws)
             lora_peak_priv = max(lora_peak_priv, priv)
-        passed = bool(expl and len(expl.split()) >= 5)
-        if "-First 10" in cmd:
-            passed = passed and ("10" in expl)
-        explain_results.append({"shell": shell, "command": cmd, "explanation": expl, "latency_ms": round(ms, 1), "passed": passed})
+        expl_text = (expl or "").strip()
+        passed = bool(
+            expl_text
+            and len(expl_text.split()) >= 5
+            and _matches_all_groups(expl_text, required_groups, [])
+        )
+        explain_results.append({"shell": shell, "command": cmd, "explanation": expl_text, "latency_ms": round(ms, 1), "passed": passed})
 
     hotswap_active = bool(getattr(slm, "_hotswap_active", False))
     same_server_pid = bool(base_pid and fixer_pid and explain_pid and base_pid == fixer_pid == explain_pid)

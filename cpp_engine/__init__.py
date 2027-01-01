@@ -15,6 +15,6 @@ try:
     )
     _USING_CPP = True
 except ImportError:
-    from cpp_engine.engine import FastParser, FuzzyMatcher, MarkovEngine
+    from cpp_engine.engine import FastParser, FuzzyMatcher, MarkovEngine, ParsedCommand
 
-__all__ = ["FastParser", "FuzzyMatcher", "MarkovEngine", "_USING_CPP"]
+__all__ = ["FastParser", "FuzzyMatcher", "MarkovEngine", "ParsedCommand", "_USING_CPP"]

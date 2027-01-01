@@ -31,12 +31,16 @@ connection (~10ms). No paramiko, no new dependencies, and your existing
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+_remote_log = logging.getLogger("neuroshell.remote_executor")
 
 __all__ = [
     "RemoteTarget",
@@ -50,6 +54,7 @@ CONTROL_PERSIST = "120"          # keep the master connection open (seconds)
 CONNECT_TIMEOUT = "10"
 DEFAULT_COMMAND_TIMEOUT = 120    # seconds a remote command may run
 MAX_OUTPUT_CHARS = 200_000
+MAX_OUTPUT_BYTES = MAX_OUTPUT_CHARS * 4  # hard memory ceiling for bounded pipe capture
 
 
 # ═══════════════════════════════════════════════════════════
@@ -149,13 +154,15 @@ class RemoteExecutor:
     def __init__(self, target: RemoteTarget,
                  safety=None, policy=None, audit=None,
                  transport_argv: list[str] | None = None,
-                 command_timeout: int = DEFAULT_COMMAND_TIMEOUT):
+                 command_timeout: int = DEFAULT_COMMAND_TIMEOUT,
+                 standalone: bool = False):
         self.target = target
         self._safety = safety
         self._policy = policy
         self._audit = audit
         self._transport_argv = transport_argv
         self.command_timeout = command_timeout
+        self.standalone = standalone
 
     # ── lazy engines (only built when actually used) ──────
 
@@ -247,28 +254,23 @@ class RemoteExecutor:
         try:
             require_scope('unconfined', 'remote shell commands and SSH transports')
         except PermissionError as exc:
-            res.error = str(exc)
-            self._record({'event': 'remote_refused_scope', 'target': self.target.label, 'command': command,
-                          'reason': res.error})
-            return res
+            if not self._allow_standalone_scope_fallback(exc):
+                res.error = str(exc)
+                self._record({'event': 'remote_refused_scope', 'target': self.target.label, 'command': command,
+                              'reason': res.error})
+                return res
+            _remote_log.info(
+                "Standalone nsh CLI running without active NeuroShell daemon; "
+                "enforcing local PolicyEngine, SafetyChecker, DLP, and audit."
+            )
         argv = self._build_argv(command)
         start = time.monotonic()
         try:
-            proc = subprocess.run(
-                argv, capture_output=True, text=True,
-                stdin=subprocess.DEVNULL,
-                timeout=self.command_timeout,
-            )
-            res.exit_code = proc.returncode
-            raw_out, raw_err = proc.stdout, proc.stderr
-        except subprocess.TimeoutExpired as exc:
-            res.error = f"remote command timed out after {self.command_timeout}s"
-            raw_out = (exc.stdout or "")
-            raw_err = (exc.stderr or "")
-            if isinstance(raw_out, bytes):
-                raw_out = raw_out.decode("utf-8", "replace")
-            if isinstance(raw_err, bytes):
-                raw_err = raw_err.decode("utf-8", "replace")
+            exit_code, raw_out, raw_err, timed_out = self._run_bounded(argv, self.command_timeout)
+            if timed_out:
+                res.error = f"remote command timed out after {self.command_timeout}s"
+            else:
+                res.exit_code = exit_code
         except FileNotFoundError:
             res.error = "ssh binary not found on PATH"
             self._record({"event": "remote_error", "target": self.target.label,
@@ -288,6 +290,87 @@ class RemoteExecutor:
                       "duration_ms": round(res.duration_ms, 1)})
         return res
 
+    @staticmethod
+    def _run_bounded(argv: list[str], timeout: int) -> tuple[int, str, str, bool]:
+        """Run a subprocess with bounded stdout/stderr memory capture to prevent OOM."""
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        out_buf = bytearray()
+        err_buf = bytearray()
+
+        def _drain(pipe, target: bytearray) -> None:
+            if pipe is None:
+                return
+            try:
+                while True:
+                    chunk = pipe.read(65536)
+                    if not chunk:
+                        break
+                    remaining = MAX_OUTPUT_BYTES - len(target)
+                    if remaining > 0:
+                        target.extend(chunk[:remaining])
+            except OSError:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        finally:
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+
+        return (
+            proc.returncode if proc.returncode is not None else -1,
+            bytes(out_buf).decode("utf-8", "replace"),
+            bytes(err_buf).decode("utf-8", "replace"),
+            timed_out,
+        )
+
+    def _allow_standalone_scope_fallback(self, exc: PermissionError) -> bool:
+        """Allow standalone `nsh` CLI execution only when no daemon/IPC endpoint or ScopeGuard is active."""
+        if not self.standalone:
+            return False
+        # Never bypass an explicit IPC endpoint configuration.
+        if os.environ.get("NEUROSHELL_IPC_ENDPOINT", "").strip():
+            return False
+        # Never bypass an active daemon authority that explicitly refused the scope check.
+        cause = exc.__cause__
+        if cause is None or not isinstance(cause, (OSError, TimeoutError, ConnectionError)):
+            return False
+        # Never bypass an active local ScopeGuard engagement.
+        try:
+            from core.scope_guard import ScopeGuard
+            scope = ScopeGuard.get_scope()
+            if getattr(scope, "enabled", False):
+                return False
+        except Exception:
+            return False
+        return True
+
     # ── connection health ──────────────────────────────────
 
     def check_connection(self) -> tuple[bool, str]:
@@ -301,11 +384,17 @@ class RemoteExecutor:
         """Tear down the multiplexed master connection, if any."""
         if self._transport_argv is not None:
             return
+        cmd = [
+            "ssh", "-O", "exit",
+            "-o", f"ControlPath={self._control_path()}",
+        ]
+        if self.target.port:
+            cmd += ["-p", str(self.target.port)]
+        cmd += ["--", self.target.ssh_destination()]
         try:
             subprocess.run(
-                ["ssh", "-O", "exit",
-                 "-o", f"ControlPath={self._control_path()}",
-                 self.target.ssh_destination()],
+                cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True, timeout=10,
             )
         except (subprocess.SubprocessError, FileNotFoundError, OSError):
@@ -335,6 +424,8 @@ class RemoteExecutor:
             "-o", f"ConnectTimeout={CONNECT_TIMEOUT}",
             "-o", "BatchMode=yes",       # never hang on a password prompt
             "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "ForwardAgent=no",
+            "-o", "ClearAllForwardings=yes",
         ]
         if self.target.port:
             argv += ["-p", str(self.target.port)]
@@ -409,36 +500,108 @@ def _translate_local(text: str) -> str | None:
     return None
 
 
-def cli_main(argv: list[str] | None = None) -> int:
+def _parse_cli_args(argv: list[str]) -> tuple[str, list[str], bool, int]:
+    """Deterministically parse nsh CLI flags without argparse.REMAINDER swallowing flags."""
     import argparse
-    import sys as _sys
 
     parser = argparse.ArgumentParser(
         prog="nsh",
         description="NeuroShell remote execution — safety checks run "
                     "locally, commands run over SSH.",
     )
-    parser.add_argument("target", help="[user@]host[:port]")
-    parser.add_argument("command", nargs=argparse.REMAINDER,
-                        help="One-shot command (omit for interactive REPL). "
-                             "Everything after the target is passed through "
-                             "verbatim — flags like -rf are never parsed by nsh.")
     parser.add_argument("--yes", "-y", action="store_true",
                         help="Auto-confirm CAUTION/DANGER commands (not BLOCKED)")
     parser.add_argument("--timeout", type=int, default=DEFAULT_COMMAND_TIMEOUT,
                         help="Per-command timeout in seconds")
-    args = parser.parse_args(argv)
-    # argparse.REMAINDER keeps a leading "--" separator if present; drop it.
-    if args.command and args.command[0] == "--":
-        args.command = args.command[1:]
+    parser.add_argument("target", help="[user@]host[:port]")
+    parser.add_argument("command", nargs="*",
+                        help="One-shot command (omit for interactive REPL).")
+
+    # Parse nsh options before target, and also support nsh options placed immediately
+    # after target (e.g. `nsh host --yes ls -la`) while preserving all remote command flags.
+    nsh_flags: list[str] = []
+    target_tok: str | None = None
+    cmd_tokens: list[str] = []
+    idx = 0
+    n = len(argv)
+    while idx < n:
+        tok = argv[idx]
+        if tok in ("-h", "--help"):
+            parser.parse_args([tok])
+        if target_tok is None:
+            if tok == "--":
+                idx += 1
+                if idx < n:
+                    target_tok = argv[idx]
+                    cmd_tokens = list(argv[idx + 1:])
+                break
+            if tok in ("-y", "--yes"):
+                nsh_flags.append(tok)
+                idx += 1
+                continue
+            if tok == "--timeout":
+                if idx + 1 >= n:
+                    parser.error("argument --timeout: expected one argument")
+                nsh_flags.extend([tok, argv[idx + 1]])
+                idx += 2
+                continue
+            if tok.startswith("--timeout="):
+                nsh_flags.append(tok)
+                idx += 1
+                continue
+            if tok.startswith("-"):
+                parser.error(f"unrecognized arguments: {tok}")
+            target_tok = tok
+            idx += 1
+            # Consume optional nsh-only flags placed right after target, before remote command.
+            while idx < n:
+                nxt = argv[idx]
+                if nxt == "--":
+                    idx += 1
+                    break
+                if nxt in ("-y", "--yes"):
+                    nsh_flags.append(nxt)
+                    idx += 1
+                    continue
+                if nxt == "--timeout":
+                    if idx + 1 >= n:
+                        parser.error("argument --timeout: expected one argument")
+                    nsh_flags.extend([nxt, argv[idx + 1]])
+                    idx += 2
+                    continue
+                if nxt.startswith("--timeout="):
+                    nsh_flags.append(nxt)
+                    idx += 1
+                    continue
+                break
+            cmd_tokens = list(argv[idx:])
+            break
+
+    if target_tok is None:
+        parser.error("the following arguments are required: target")
+
+    ns = parser.parse_args(nsh_flags + ["--", target_tok])
+    if ns.timeout <= 0 or ns.timeout > 86400:
+        parser.error("--timeout must be between 1 and 86400 seconds")
+    return ns.target, cmd_tokens, ns.yes, ns.timeout
+
+
+def cli_main(argv: list[str] | None = None) -> int:
+    import sys as _sys
+
+    raw_argv = list(_sys.argv[1:] if argv is None else argv)
+    try:
+        raw_target, cmd_tokens, auto_yes_flag, timeout_s = _parse_cli_args(raw_argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
 
     try:
-        target = RemoteTarget.parse(args.target)
+        target = RemoteTarget.parse(raw_target)
     except ValueError as exc:
         print(_c("red", f"✘ {exc}"), file=_sys.stderr)
         return 2
 
-    ex = RemoteExecutor(target, command_timeout=args.timeout)
+    ex = RemoteExecutor(target, command_timeout=timeout_s, standalone=True)
 
     def run_one(cmd: str, auto_yes: bool) -> int:
         r = ex.execute(cmd)
@@ -467,38 +630,40 @@ def cli_main(argv: list[str] | None = None) -> int:
             _sys.stderr.write(r.stderr)
         return r.exit_code if r.exit_code >= 0 else 1
 
-    # One-shot mode
-    if args.command:
-        cmd = " ".join(args.command)
-        return run_one(cmd, args.yes)
+    try:
+        # One-shot mode
+        if cmd_tokens:
+            cmd = " ".join(cmd_tokens)
+            return run_one(cmd, auto_yes_flag)
 
-    # Interactive REPL
-    ok, msg = ex.check_connection()
-    if not ok:
-        print(_c("red", f"✘ cannot reach {target.label}: {msg}"), file=_sys.stderr)
-        return 1
-    print(_c("green", f"⌬ NeuroShell remote → {target.label}"))
-    print(_c("dim", "  safety, translation & DLP run locally · "
-                    "'exit' to quit"))
-    rc = 0
-    while True:
-        try:
-            line = input(_c("cyan", f"{target.label} ❯ ")).strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        if not line:
-            continue
-        if line in ("exit", "quit", "q"):
-            break
-        if not _looks_like_shell(line):
-            translated = _translate_local(line)
-            if translated:
-                print(_c("dim", f"  ⌬ {line!r} → {translated}"))
-                line = translated
-        rc = run_one(line, args.yes)
-    ex.close()
-    return rc
+        # Interactive REPL
+        ok, msg = ex.check_connection()
+        if not ok:
+            print(_c("red", f"✘ cannot reach {target.label}: {msg}"), file=_sys.stderr)
+            return 1
+        print(_c("green", f"⌬ NeuroShell remote → {target.label}"))
+        print(_c("dim", "  safety, translation & DLP run locally · "
+                        "'exit' to quit"))
+        rc = 0
+        while True:
+            try:
+                line = input(_c("cyan", f"{target.label} ❯ ")).strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not line:
+                continue
+            if line in ("exit", "quit", "q"):
+                break
+            if not _looks_like_shell(line):
+                translated = _translate_local(line)
+                if translated:
+                    print(_c("dim", f"  ⌬ {line!r} → {translated}"))
+                    line = translated
+            rc = run_one(line, auto_yes_flag)
+        return rc
+    finally:
+        ex.close()
 
 
 if __name__ == "__main__":

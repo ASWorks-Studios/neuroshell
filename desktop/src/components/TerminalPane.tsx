@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type IBufferCell, type IMarker, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -12,6 +12,8 @@ import {
   AlertTriangle,
   ArrowDown,
   Check,
+  ChevronDown,
+  ChevronUp,
   Columns2,
   Maximize2,
   Minimize2,
@@ -19,7 +21,7 @@ import {
   RotateCcw,
   Rows2,
   Search,
-  Sparkles,
+  Terminal as TerminalIcon,
   X,
 } from "lucide-react";
 import type {
@@ -38,6 +40,7 @@ import {
   isPlainEnglishRequest,
 } from "../utils/nlDetector";
 import { readClipboardText, writeClipboardText } from "../utils/clipboard";
+import { IS_MAC, fmtShortcut, isPrimaryMod } from "../utils/platform";
 
 interface TerminalPaneProps {
   pane: PaneMeta;
@@ -59,17 +62,48 @@ interface TerminalPaneProps {
   onSetTheme: (theme: ThemeId) => void;
 }
 
-import type { IBufferCell, IMarker, ITheme } from "@xterm/xterm";
+const AI_HISTORY_KEY = "neuroshell_ai_bar_history_v1";
+
+function loadAiHistory(): string[] {
+  try {
+    const raw = localStorage.getItem(AI_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string").slice(0, 25) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAiHistory(items: string[]): void {
+  try {
+    localStorage.setItem(AI_HISTORY_KEY, JSON.stringify(items.slice(0, 25)));
+  } catch {}
+}
 
 function normalizeHostCwd(rawCwd: string): string {
   const s = rawCwd.trim();
-  const msys = /^\/(?:cygdrive\/)?([a-zA-Z])(?:\/(.*))?$/.exec(s);
+  const msys = /^\/(?:cygdrive\/|mnt\/)?([a-zA-Z])(?:\/(.*))?$/.exec(s);
   if (msys && typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)) {
     const drive = msys[1].toUpperCase();
     const tail = (msys[2] || "").replace(/\//g, "\\");
     return tail ? `${drive}:\\${tail}` : `${drive}:\\`;
   }
   return s;
+}
+
+function filterNoiseTitle(rawTitle: string): string | undefined {
+  const t = rawTitle.trim();
+  if (!t) return undefined;
+  if (
+    /^[a-zA-Z]:\\windows\\system32\\/i.test(t) ||
+    /\/(?:cmd|powershell|pwsh)\.exe$/i.test(t) ||
+    /^windows powershell/i.test(t) ||
+    /^command prompt/i.test(t)
+  ) {
+    return undefined;
+  }
+  return t;
 }
 
 function isSuggestionGhostCell(cell: IBufferCell): boolean {
@@ -89,92 +123,96 @@ function isSuggestionGhostCell(cell: IBufferCell): boolean {
 
 const XTERM_THEMES: Record<ThemeId, ITheme> = {
   obsidian: {
-    background: "#090A0D",
-    foreground: "#E6EDF3",
-    cursor: "#22C55E",
-    selectionBackground: "rgba(56, 189, 248, 0.25)",
-    black: "#161B22",
-    red: "#F85149",
-    green: "#3FB950",
-    yellow: "#D29922",
-    blue: "#58A6FF",
-    magenta: "#BC8CFF",
-    cyan: "#39C5CF",
-    white: "#B1BAC4",
-    brightBlack: "#6E7681",
-    brightRed: "#FFA198",
-    brightGreen: "#56D364",
-    brightYellow: "#E3B341",
-    brightBlue: "#79C0FF",
-    brightMagenta: "#D2A8FF",
-    brightCyan: "#56D4DD",
-    brightWhite: "#F0F6FC",
+    background: "#0a0c10",
+    foreground: "#e8edf4",
+    cursor: "#34d399",
+    cursorAccent: "#0a0c10",
+    selectionBackground: "rgba(56, 189, 248, 0.24)",
+    black: "#151a22",
+    red: "#f87171",
+    green: "#34d399",
+    yellow: "#fbbf24",
+    blue: "#60a5fa",
+    magenta: "#c084fc",
+    cyan: "#22d3ee",
+    white: "#cbd5e1",
+    brightBlack: "#64748b",
+    brightRed: "#fca5a5",
+    brightGreen: "#6ee7b7",
+    brightYellow: "#fde68a",
+    brightBlue: "#93c5fd",
+    brightMagenta: "#d8b4fe",
+    brightCyan: "#67e8f9",
+    brightWhite: "#f8fafc",
   },
   pitch: {
     background: "#000000",
-    foreground: "#F0F4F8",
-    cursor: "#22C55E",
-    selectionBackground: "rgba(34, 197, 94, 0.25)",
+    foreground: "#f1f5f9",
+    cursor: "#38bdf8",
+    cursorAccent: "#000000",
+    selectionBackground: "rgba(56, 189, 248, 0.26)",
     black: "#111318",
-    red: "#FF5C57",
-    green: "#5AF78E",
-    yellow: "#F3F99D",
-    blue: "#57C7FF",
-    magenta: "#FF6AC1",
-    cyan: "#9AEDFE",
-    white: "#D0D7DE",
-    brightBlack: "#686868",
-    brightRed: "#FF7B72",
-    brightGreen: "#7EE787",
-    brightYellow: "#F8E3A1",
-    brightBlue: "#79C0FF",
-    brightMagenta: "#FF9BCE",
-    brightCyan: "#A5F3FC",
-    brightWhite: "#FFFFFF",
+    red: "#fb7185",
+    green: "#4ade80",
+    yellow: "#fde047",
+    blue: "#38bdf8",
+    magenta: "#e879f9",
+    cyan: "#67e8f9",
+    white: "#cbd5e1",
+    brightBlack: "#64748b",
+    brightRed: "#fda4af",
+    brightGreen: "#86efac",
+    brightYellow: "#fef08a",
+    brightBlue: "#7dd3fc",
+    brightMagenta: "#f0abfc",
+    brightCyan: "#a5f3fc",
+    brightWhite: "#ffffff",
   },
   slate: {
-    background: "#0D1117",
-    foreground: "#E6EDF3",
-    cursor: "#3FB950",
+    background: "#0d1117",
+    foreground: "#e6edf3",
+    cursor: "#58a6ff",
+    cursorAccent: "#0d1117",
     selectionBackground: "rgba(88, 166, 255, 0.25)",
-    black: "#21262D",
-    red: "#F85149",
-    green: "#3FB950",
-    yellow: "#D29922",
-    blue: "#58A6FF",
-    magenta: "#BC8CFF",
-    cyan: "#39C5CF",
-    white: "#B1BAC4",
-    brightBlack: "#6E7681",
-    brightRed: "#FFA198",
-    brightGreen: "#56D364",
-    brightYellow: "#E3B341",
-    brightBlue: "#79C0FF",
-    brightMagenta: "#D2A8FF",
-    brightCyan: "#56D4DD",
-    brightWhite: "#F0F6FC",
+    black: "#21262d",
+    red: "#f85149",
+    green: "#3fb950",
+    yellow: "#d29922",
+    blue: "#58a6ff",
+    magenta: "#bc8cff",
+    cyan: "#39c5cf",
+    white: "#b1bac4",
+    brightBlack: "#6e7681",
+    brightRed: "#ffa198",
+    brightGreen: "#56d364",
+    brightYellow: "#e3b341",
+    brightBlue: "#79c0ff",
+    brightMagenta: "#d2a8ff",
+    brightCyan: "#56d4dd",
+    brightWhite: "#f0f6fc",
   },
   phosphor: {
-    background: "#040805",
-    foreground: "#D1FAE5",
-    cursor: "#34D399",
-    selectionBackground: "rgba(52, 211, 153, 0.22)",
-    black: "#08140C",
-    red: "#F87171",
-    green: "#34D399",
-    yellow: "#FBBF24",
-    blue: "#38BDF8",
-    magenta: "#C084FC",
-    cyan: "#2DD4BF",
-    white: "#A7F3D0",
-    brightBlack: "#3E6B50",
-    brightRed: "#FCA5A5",
-    brightGreen: "#6EE7B7",
-    brightYellow: "#FDE68A",
-    brightBlue: "#7DD3FC",
-    brightMagenta: "#DDD6FE",
-    brightCyan: "#5EEAD4",
-    brightWhite: "#ECFDF5",
+    background: "#050a07",
+    foreground: "#dcfce7",
+    cursor: "#4ade80",
+    cursorAccent: "#050a07",
+    selectionBackground: "rgba(74, 222, 128, 0.22)",
+    black: "#09140d",
+    red: "#f87171",
+    green: "#4ade80",
+    yellow: "#fbbf24",
+    blue: "#38bdf8",
+    magenta: "#c084fc",
+    cyan: "#5eead4",
+    white: "#bbf7d0",
+    brightBlack: "#3d6b4d",
+    brightRed: "#fca5a5",
+    brightGreen: "#86efac",
+    brightYellow: "#fde68a",
+    brightBlue: "#7dd3fc",
+    brightMagenta: "#d8b4fe",
+    brightCyan: "#99f6e4",
+    brightWhite: "#f0fdf4",
   },
 };
 
@@ -192,7 +230,13 @@ function extractEntitiesFromText(raw: string): string[] {
       const [owner, repo] = slug.split("/");
       if (!owner || !repo || /^\d+$/.test(owner)) continue;
       if (/\.(?:py|ts|tsx|js|cpp|rs|exe)$/i.test(repo)) continue;
-      if (["http", "https", "c", "d", "usr", "bin", "etc", "var", "tmp", "src", "core", "tests"].includes(owner.toLowerCase())) continue;
+      if (
+        ["http", "https", "c", "d", "usr", "bin", "etc", "var", "tmp", "src", "core", "tests"].includes(
+          owner.toLowerCase()
+        )
+      ) {
+        continue;
+      }
       const key = slug.toLowerCase();
       if (!seen.has(key)) {
         seen.add(key);
@@ -204,7 +248,7 @@ function extractEntitiesFromText(raw: string): string[] {
   return out;
 }
 
-export const TerminalPane: React.FC<TerminalPaneProps> = ({
+export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
   pane,
   isActive,
   isSplit,
@@ -227,10 +271,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
+  const webglRef = useRef<WebglAddon | null>(null);
   const sessionIdRef = useRef<string | null>(null);
   const shellIdRef = useRef<string>(pane.shellId);
   const dialectRef = useRef<string>(pane.dialect);
   const cwdRef = useRef<string>(pane.cwd);
+  const isTabVisibleRef = useRef<boolean>(isTabVisible);
+  const isActiveRef = useRef<boolean>(isActive);
+  const scrolledUpRef = useRef<boolean>(false);
+  const suppressNextDomPasteRef = useRef<boolean>(false);
   const lastPtySizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const aiEnabledRef = useRef<boolean>(settings.aiEnabled);
   const onSetThemeRef = useRef(onSetTheme);
@@ -238,18 +287,29 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const promptAnchorRef = useRef<{ row: number; col: number } | null>(null);
   const promptMarkerRef = useRef<IMarker | null>(null);
   const cmdGenRef = useRef<number>(0);
+  const cmdStartAtRef = useRef<number>(0);
   const busyInterceptRef = useRef<boolean>(false);
   const lineBufRef = useRef<string>("");
   const lastCmdRef = useRef<string>("");
   const lastNlQueryRef = useRef<string>("");
   const pendingNlQueryRef = useRef<string>("");
+  const unreadReportedRef = useRef<boolean>(Boolean(pane.hasUnreadActivity));
+  const toastTimerRef = useRef<number | null>(null);
+  const diagTimerRef = useRef<number | null>(null);
 
   const [toast, setToast] = useState<string>("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchCase, setSearchCase] = useState(false);
+  const [searchRegex, setSearchRegex] = useState(false);
+  const [searchMeta, setSearchMeta] = useState<{ index: number; count: number }>({ index: -1, count: 0 });
   const [aiBarOpen, setAiBarOpen] = useState(false);
   const [aiBarQuery, setAiBarQuery] = useState("");
-  const [pendingConfirm, setPendingConfirm] = useState<TranslateResponseDto | null>(null);
+  const [aiHistory, setAiHistory] = useState<string[]>(() => loadAiHistory());
+  const [aiHistIdx, setAiHistIdx] = useState<number>(-1);
+  const [pendingConfirm, setPendingConfirm] = useState<
+    (TranslateResponseDto & { allowUnassessedBypass?: boolean }) | null
+  >(null);
   const [pendingPaste, setPendingPaste] = useState<string | null>(null);
   const [scrolledUp, setScrolledUp] = useState(false);
   const [restartNonce, setRestartNonce] = useState(0);
@@ -263,14 +323,48 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   shellIdRef.current = pane.shellId;
   dialectRef.current = pane.dialect;
   cwdRef.current = pane.cwd;
+  isTabVisibleRef.current = isTabVisible;
+  isActiveRef.current = isActive;
   onSetThemeRef.current = onSetTheme;
+  if (isTabVisible) {
+    unreadReportedRef.current = false;
+  }
 
   const flashToast = useCallback((msg: string, ms = 2400) => {
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), ms);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast((cur) => (cur === msg ? "" : cur));
+    }, ms);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      if (diagTimerRef.current !== null) {
+        window.clearTimeout(diagTimerRef.current);
+        diagTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const updateScrolledState = useCallback((term: Terminal) => {
+    const b = term.buffer.active;
+    const up = b.viewportY < b.baseY - 2;
+    if (up !== scrolledUpRef.current) {
+      scrolledUpRef.current = up;
+      setScrolledUp(up);
+    }
   }, []);
 
   const refitTerminal = useCallback(() => {
+    if (!isTabVisibleRef.current) return;
     const term = termRef.current;
     const fit = fitRef.current;
     const el = hostRef.current;
@@ -297,7 +391,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     if (!sid || !rawText) return;
     const term = termRef.current;
     lineBufRef.current = "";
-    const crNormalized = rawText.replace(/\r\n/g, "\r").replace(/\n/g, "\r");
+    const sanitized = rawText.replace(/(?:\x1b\[|\x9b)20[01]~/g, "");
+    if (!sanitized) return;
+    const crNormalized = sanitized.replace(/\r\n/g, "\r").replace(/\n/g, "\r");
     const payload = term?.modes.bracketedPasteMode
       ? `\x1b[200~${crNormalized}\x1b[201~`
       : crNormalized;
@@ -307,15 +403,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const handlePasteText = useCallback(
     async (clip: string) => {
       if (!clip) return;
-      // Protect against accidental execution of multi-line pastes in raw shell mode
-      if (/\r?\n/.test(clip.trimEnd())) {
+      const trimmedEnd = clip.replace(/[\r\n]+$/, "");
+      const hasControlEscape = /(?:\x1b\[|\x9b)20[01]~/.test(clip);
+      if (/[\r\n]/.test(trimmedEnd) || hasControlEscape) {
         setPendingPaste(clip);
         return;
       }
-      // Strip a trailing single-line newline so pasting an isolated copied line doesn't auto-submit Enter
-      const singleLine = clip.replace(/[\r\n]+$/, "");
-      if (!singleLine) return;
-      await sendPastePayload(singleLine);
+      if (!trimmedEnd) return;
+      await sendPastePayload(trimmedEnd);
     },
     [sendPastePayload]
   );
@@ -342,7 +437,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     const d = dialectRef.current.toLowerCase();
 
     if (shellLower === "cmd" || d === "cmd") {
-      // ConPTY parses \x1b followed immediately by bytes as Alt+<char>; send lone ESC first
       await invoke("write_pty", { sessionId: sid, data: "\x1b" });
       if (cmd) {
         await new Promise((r) => setTimeout(r, 75));
@@ -351,7 +445,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       return;
     }
 
-    // PowerShell (PSReadLine Ctrl+U -> RevertLine) & POSIX (Ctrl+E + Ctrl+U) never touch 0x1B
     const clearSeq =
       shellLower === "powershell" || shellLower === "pwsh" || d === "powershell" || d === "pwsh"
         ? "\x15"
@@ -361,7 +454,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   };
 
   const readActivePromptLine = (term: Terminal): string => {
-    const markerLine = promptMarkerRef.current && !promptMarkerRef.current.isDisposed ? promptMarkerRef.current.line : -1;
+    const markerLine =
+      promptMarkerRef.current && !promptMarkerRef.current.isDisposed ? promptMarkerRef.current.line : -1;
     const anchor = promptAnchorRef.current;
     const anchorRow = markerLine >= 0 ? markerLine : anchor?.row ?? -1;
     const anchorCol = anchor?.col ?? 0;
@@ -412,6 +506,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
   const resetSessionTracking = useCallback(() => {
     cmdGenRef.current += 1;
+    cmdStartAtRef.current = 0;
     atPromptRef.current = true;
     promptAnchorRef.current = null;
     try {
@@ -432,15 +527,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   const applyBuiltinExecResult = async (res: BuiltinExecResult, displayCmd: string, clearCurrentPrompt: boolean) => {
     const sid = sessionIdRef.current;
     if (!sid) return;
-    if (res.set_theme) {
-      onSetThemeRef.current(res.set_theme);
-    }
-    if (res.open_monitor_tab) {
-      onOpenMonitor(res.open_monitor_tab);
-    }
+    if (res.set_theme) onSetThemeRef.current(res.set_theme);
+    if (res.open_monitor_tab) onOpenMonitor(res.open_monitor_tab);
 
     if (res.cd_command) {
       cmdGenRef.current += 1;
+      cmdStartAtRef.current = performance.now();
       lastCmdRef.current = res.cd_command;
       if (res.new_cwd) {
         cwdRef.current = res.new_cwd;
@@ -452,10 +544,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       return;
     }
 
-    // Always flush built-in output and clear-screen commands THROUGH the ConPTY shell
-    // so ConPTY's shadow console cursor never desyncs from xterm.js.
     if (res.pty_command) {
       cmdGenRef.current += 1;
+      cmdStartAtRef.current = performance.now();
       lastCmdRef.current = displayCmd;
       setErrorFix(null);
       await invoke("mark_pty_command_start", { sessionId: sid });
@@ -491,6 +582,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
       if (!res.handled) {
         if (clearCurrentPrompt) {
+          cmdStartAtRef.current = performance.now();
           lastCmdRef.current = trimmed;
           setErrorFix(null);
           await invoke("mark_pty_command_start", { sessionId: sid });
@@ -536,7 +628,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     busyInterceptRef.current = true;
     try {
       if (clearCurrentPrompt) await writeLineClearedCommand("", false);
-      flashToast(`Resolving: "${trimmed}"...`, 2000);
+      flashToast(`Resolving "${trimmed}"…`, 2200);
       lastNlQueryRef.current = trimmed;
       const recentRaw = await invoke<string>("get_pty_recent_output", {
         sessionId: sid,
@@ -573,10 +665,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
       if (autoRun) {
         cmdGenRef.current += 1;
+        cmdStartAtRef.current = performance.now();
         lastCmdRef.current = res.command;
         pendingNlQueryRef.current = trimmed;
-        const ms = res.latency_ms > 0 ? `${Math.round(res.latency_ms)}ms` : "Fast";
-        flashToast(`✔ ${res.command} · ${ms}`, 2200);
+        const ms = res.latency_ms > 0 ? `${Math.round(res.latency_ms)}ms` : "fast";
+        flashToast(`${res.command} · ${ms}`, 2200);
         await invoke("mark_pty_command_start", { sessionId: sid });
         await writeLineClearedCommand(res.command, true);
       } else {
@@ -589,7 +682,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     }
   };
 
-  // Focus terminal when pane becomes active, visible, or UI focus restores
+  // Focus terminal when pane becomes active/visible and no floating overlay input is open
   useEffect(() => {
     if (isActive && isTabVisible && termRef.current && !pendingConfirm && !searchOpen && !aiBarOpen) {
       const id = requestAnimationFrame(() => termRef.current?.focus());
@@ -608,25 +701,57 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     return () => window.removeEventListener("focus", onWinFocus);
   }, [isActive, isTabVisible, pendingConfirm, searchOpen, aiBarOpen]);
 
-  // Refit cleanly whenever layout geometry or overlay bars change
+  // Refit ONLY on genuine geometry changes (never on floating overlay toggles!)
   useEffect(() => {
     if (!isTabVisible) return;
     const raf = requestAnimationFrame(() => refitTerminal());
     return () => cancelAnimationFrame(raf);
-  }, [isTabVisible, isSplit, isZoomed, pendingConfirm, pendingPaste, explainText, errorFix, pane.exited, refitTerminal]);
+  }, [isTabVisible, isSplit, isZoomed, refitTerminal]);
 
-  // Apply live theme & font size updates cleanly without resetting shell session
+  // Attach WebGL strictly to visible panes (conserves WebGL contexts across many tabs)
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
-    const th = XTERM_THEMES[settings.theme];
-    term.options.theme = th;
+    if (isTabVisible) {
+      if (!webglRef.current) {
+        try {
+          const webgl = new WebglAddon();
+          webgl.onContextLoss(() => {
+            try {
+              webgl.dispose();
+            } catch {}
+            if (webglRef.current === webgl) webglRef.current = null;
+          });
+          term.loadAddon(webgl);
+          webglRef.current = webgl;
+        } catch {
+          webglRef.current = null;
+        }
+      }
+    } else if (webglRef.current) {
+      try {
+        webglRef.current.dispose();
+      } catch {}
+      webglRef.current = null;
+    }
+  }, [isTabVisible, restartNonce]);
+
+  // Live theme & typography updates with texture atlas refresh
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.theme = XTERM_THEMES[settings.theme];
     term.options.fontSize = settings.fontSize;
+    term.options.fontFamily = settings.fontFamily;
+    term.options.lineHeight = settings.lineHeight;
+    term.options.cursorStyle = settings.cursorStyle;
+    try {
+      term.clearTextureAtlas();
+    } catch {}
     const raf = requestAnimationFrame(() => refitTerminal());
     return () => cancelAnimationFrame(raf);
-  }, [settings.theme, settings.fontSize, refitTerminal]);
+  }, [settings.theme, settings.fontSize, settings.fontFamily, settings.lineHeight, settings.cursorStyle, refitTerminal]);
 
-  // Keep global alt-screen dataset attribute synced for active pane TUI protection
   useEffect(() => {
     if (!isActive || !isTabVisible) return;
     const syncAlt = () => {
@@ -640,7 +765,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     };
   }, [isActive, isTabVisible, restartNonce]);
 
-  // Dismiss context menu on outside click
   useEffect(() => {
     if (!ctxMenu) return;
     const close = () => setCtxMenu(null);
@@ -648,7 +772,91 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     return () => window.removeEventListener("mousedown", close);
   }, [ctxMenu]);
 
-  // Keyboard shortcuts local to active pane (capture phase so xterm.js cannot swallow Escape / overlays)
+  const handleApplyErrorFix = useCallback(
+    async (fixDto: DiagnoseResponseDto) => {
+      const fix = fixDto.auto_fix?.trim();
+      if (!fix || !sessionIdRef.current) return;
+      setErrorFix(null);
+
+      if (/[\r\n\0]/.test(fix)) {
+        flashToast("Refused auto-fix containing embedded newline/control characters.", 3500);
+        return;
+      }
+      if (!atPromptRef.current || termRef.current?.buffer.active.type === "alternate") {
+        flashToast("Shell is busy — finish or Ctrl+C current process before applying fix.", 2600);
+        return;
+      }
+
+      try {
+        const assess = await invoke<{
+          allowed?: boolean;
+          risk_level?: string;
+          needs_confirmation?: boolean;
+          is_destructive?: boolean;
+          reason?: string;
+        }>("ipc_assess", {
+          command: fix,
+          cwd: cwdRef.current,
+          shell: dialectRef.current,
+        });
+
+        if (!assess || assess.allowed === false || assess.risk_level === "BLOCKED") {
+          flashToast(assess?.reason || "Suggested fix blocked by safety policy.", 3500);
+          return;
+        }
+
+        const riskLevel = (assess.risk_level || fixDto.risk_level || "CAUTION").toUpperCase();
+        const safeToAutoRun =
+          riskLevel === "SAFE" && !assess.needs_confirmation && !assess.is_destructive;
+
+        if (!safeToAutoRun) {
+          setPendingConfirm({
+            success: true,
+            command: fix,
+            explanation:
+              assess.reason ||
+              `Suggested fix (${fixDto.root_cause || "error diagnosis"}) requires confirmation before running.`,
+            risk_level: riskLevel,
+            confidence: fixDto.confidence ?? 0.7,
+            source: "error_fix",
+            latency_ms: 0,
+            needs_confirmation: true,
+            is_destructive: Boolean(assess.is_destructive),
+            is_multi_step: false,
+            steps: [],
+            shell: dialectRef.current,
+          });
+          return;
+        }
+
+        cmdGenRef.current += 1;
+        cmdStartAtRef.current = performance.now();
+        lastCmdRef.current = fix;
+        await invoke("mark_pty_command_start", { sessionId: sessionIdRef.current });
+        await writeLineClearedCommand(fix, true);
+        termRef.current?.focus();
+      } catch (err) {
+        setPendingConfirm({
+          success: true,
+          command: fix,
+          explanation: `Safety check unavailable (${String(err)}). Review carefully and click Run again to execute unassessed.`,
+          risk_level: "CAUTION",
+          confidence: fixDto.confidence ?? 0.5,
+          source: "error_fix_unassessed",
+          latency_ms: 0,
+          needs_confirmation: true,
+          is_destructive: false,
+          is_multi_step: false,
+          steps: [],
+          shell: dialectRef.current,
+          allowUnassessedBypass: true,
+        });
+      }
+    },
+    [flashToast]
+  );
+
+  // Active-pane keyboard shortcuts
   useEffect(() => {
     if (!isActive || !isTabVisible) return;
     const onKey = (e: KeyboardEvent) => {
@@ -656,29 +864,29 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       const inModal = e.target instanceof Element && Boolean(e.target.closest(".modal-backdrop"));
       if (inModal) return;
 
+      const mod = isPrimaryMod(e);
       if (e.ctrlKey && e.code === "Space") {
         e.preventDefault();
         e.stopPropagation();
+        setAiHistIdx(-1);
         setAiBarOpen((v) => !v);
-      } else if (e.altKey && e.key.toLowerCase() === "y" && errorFix?.auto_fix && document.body.dataset.altScreen !== "1") {
+      } else if (
+        e.altKey &&
+        e.key.toLowerCase() === "y" &&
+        errorFix?.auto_fix &&
+        document.body.dataset.altScreen !== "1"
+      ) {
         e.preventDefault();
         e.stopPropagation();
-        const fix = errorFix.auto_fix;
-        cmdGenRef.current += 1;
-        lastCmdRef.current = fix;
-        setErrorFix(null);
-        void (async () => {
-          if (sessionIdRef.current) {
-            await invoke("mark_pty_command_start", { sessionId: sessionIdRef.current });
-          }
-          await writeLineClearedCommand(fix, true);
-        })();
-        termRef.current?.focus();
-      } else if ((e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "f" && document.body.dataset.altScreen !== "1") || (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "f")) {
+        void handleApplyErrorFix(errorFix);
+      } else if (
+        (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f" && document.body.dataset.altScreen !== "1") ||
+        (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "f")
+      ) {
         e.preventDefault();
         e.stopPropagation();
         setSearchOpen((v) => !v);
-      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "o") {
+      } else if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
         e.stopPropagation();
         if (sessionIdRef.current) {
@@ -718,15 +926,56 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           e.preventDefault();
           e.stopPropagation();
           setSearchOpen(false);
+          searchRef.current?.clearDecorations();
+          setSearchMeta({ index: -1, count: 0 });
           termRef.current?.focus();
         }
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [isActive, isTabVisible, ctxMenu, pendingPaste, aiBarOpen, pendingConfirm, errorFix, searchOpen, onOpenInspector]);
+  }, [
+    isActive,
+    isTabVisible,
+    ctxMenu,
+    pendingPaste,
+    aiBarOpen,
+    pendingConfirm,
+    errorFix,
+    searchOpen,
+    handleApplyErrorFix,
+    onOpenInspector,
+  ]);
 
-  // Initialize xterm.js + ConPTY/PTY session once per pane mount
+  // Run find whenever search options change
+  const runSearch = useCallback(
+    (q: string, dir: "next" | "prev", caseSensitive: boolean, regex: boolean) => {
+      const addon = searchRef.current;
+      if (!addon) return;
+      if (!q) {
+        addon.clearDecorations();
+        setSearchMeta({ index: -1, count: 0 });
+        return;
+      }
+      const opts = {
+        caseSensitive,
+        regex,
+        decorations: {
+          matchBackground: "rgba(245, 158, 11, 0.25)",
+          matchBorder: "rgba(245, 158, 11, 0.55)",
+          matchOverviewRuler: "#f59e0b",
+          activeMatchBackground: "rgba(52, 211, 153, 0.45)",
+          activeMatchBorder: "#34d399",
+          activeMatchColorOverviewRuler: "#34d399",
+        },
+      };
+      if (dir === "prev") addon.findPrevious(q, opts);
+      else addon.findNext(q, opts);
+    },
+    []
+  );
+
+  // Initialize xterm.js + PTY session once per pane mount
   useEffect(() => {
     const el = hostRef.current;
     if (!el) return;
@@ -734,17 +983,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     let unlistenData: (() => void) | null = null;
     let unlistenExit: (() => void) | null = null;
 
-    const th = XTERM_THEMES[settings.theme];
     const term = new Terminal({
-      fontFamily: "'Cascadia Code', 'JetBrains Mono', 'Fira Code', 'Consolas', monospace",
+      fontFamily: settings.fontFamily,
       fontSize: settings.fontSize,
-      lineHeight: 1.24,
-      cursorStyle: "block",
-      cursorInactiveStyle: "none",
+      lineHeight: settings.lineHeight,
+      cursorStyle: settings.cursorStyle,
+      cursorInactiveStyle: "outline",
       cursorBlink: true,
       scrollback: 10000,
       allowProposedApi: true,
-      theme: th,
+      theme: XTERM_THEMES[settings.theme],
     });
 
     const fit = new FitAddon();
@@ -759,43 +1007,51 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     term.unicode.activeVersion = "11";
     term.loadAddon(webLinks);
     term.open(el);
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        try {
-          webgl.dispose();
-        } catch {}
-      });
-      term.loadAddon(webgl);
-    } catch {
-      // Canvas renderer fallback is automatic
+
+    if (isTabVisibleRef.current) {
+      try {
+        const webgl = new WebglAddon();
+        webgl.onContextLoss(() => {
+          try {
+            webgl.dispose();
+          } catch {}
+          if (webglRef.current === webgl) webglRef.current = null;
+        });
+        term.loadAddon(webgl);
+        webglRef.current = webgl;
+      } catch {
+        webglRef.current = null;
+      }
+      fit.fit();
+      term.focus();
     }
-    fit.fit();
-    term.focus();
 
     termRef.current = term;
     fitRef.current = fit;
     searchRef.current = search;
 
-    const titleDisp = term.onTitleChange((title) => {
+    const searchResDisp = search.onDidChangeResults((ev) => {
       if (!disposed) {
-        onUpdatePane(pane.paneId, { shellTitle: title.trim() || undefined });
-      }
-    });
-    const scrollDisp = term.onScroll(() => {
-      if (!disposed) {
-        const b = term.buffer.active;
-        setScrolledUp(b.viewportY < b.baseY - 2);
+        setSearchMeta({ index: ev.resultIndex, count: ev.resultCount });
       }
     });
 
-    // Capture any native DOM paste events on xterm container/textarea so multi-line guard
-    // applies uniformly and xterm never emits a duplicate second paste alongside Ctrl+V.
-    let lastKeyPasteAt = 0;
+    const titleDisp = term.onTitleChange((title) => {
+      if (!disposed) {
+        onUpdatePane(pane.paneId, { shellTitle: filterNoiseTitle(title) });
+      }
+    });
+    const scrollDisp = term.onScroll(() => {
+      if (!disposed) updateScrolledState(term);
+    });
+
     const onDomPaste = (ev: ClipboardEvent) => {
       ev.preventDefault();
       ev.stopImmediatePropagation();
-      if (performance.now() - lastKeyPasteAt < 40) return;
+      if (suppressNextDomPasteRef.current) {
+        suppressNextDomPasteRef.current = false;
+        return;
+      }
       const text = ev.clipboardData?.getData("text/plain") || "";
       if (text) {
         void handlePasteText(text);
@@ -803,15 +1059,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     };
     el.addEventListener("paste", onDomPaste, true);
 
-    // Smart terminal Copy/Paste + prevent UI shortcuts from leaking into ConPTY shell (TUI safe)
     term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
       if (ev.type !== "keydown") return true;
       const lower = ev.key.toLowerCase();
       const inAlt = term.buffer.active.type === "alternate";
 
-      // Copy selection on Ctrl+C / Ctrl+Shift+C / Ctrl+Insert
-      if ((ev.ctrlKey && !ev.altKey && lower === "c") || (ev.ctrlKey && !ev.altKey && ev.key === "Insert")) {
-        if (term.hasSelection() || ev.shiftKey || ev.key === "Insert") {
+      const mod = isPrimaryMod(ev);
+
+      if (IS_MAC) {
+        if (ev.metaKey && !ev.ctrlKey && !ev.altKey && lower === "c") {
           ev.preventDefault();
           ev.stopPropagation();
           if (ev.repeat) return false;
@@ -822,57 +1078,100 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 term.clearSelection();
                 flashToast("Copied to clipboard", 1300);
               })
-              .catch(() => {
-                flashToast("Copy failed", 1500);
-              });
+              .catch(() => flashToast("Copy failed", 1500));
           }
           return false;
         }
-        return true;
-      }
-
-      // Paste cleanly on Ctrl+V / Ctrl+Shift+V / Shift+Insert
-      if ((ev.ctrlKey && !ev.altKey && lower === "v") || (ev.shiftKey && !ev.ctrlKey && !ev.altKey && ev.key === "Insert")) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        if (!ev.repeat) {
-          lastKeyPasteAt = performance.now();
-          void pasteIntoPty();
+        if (ev.metaKey && !ev.ctrlKey && !ev.altKey && lower === "v") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!ev.repeat) {
+            suppressNextDomPasteRef.current = true;
+            requestAnimationFrame(() => {
+              suppressNextDomPasteRef.current = false;
+            });
+            void pasteIntoPty();
+          }
+          return false;
         }
-        return false;
+      } else {
+        if (
+          (ev.ctrlKey && !ev.altKey && lower === "c") ||
+          (ev.ctrlKey && !ev.altKey && ev.key === "Insert")
+        ) {
+          if (term.hasSelection() || ev.shiftKey || ev.key === "Insert") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (ev.repeat) return false;
+            const sel = term.getSelection();
+            if (sel) {
+              void writeClipboardText(sel)
+                .then(() => {
+                  term.clearSelection();
+                  flashToast("Copied to clipboard", 1300);
+                })
+                .catch(() => flashToast("Copy failed", 1500));
+            }
+            return false;
+          }
+          return true;
+        }
+
+        if (
+          (ev.ctrlKey && !ev.altKey && lower === "v") ||
+          (ev.shiftKey && !ev.ctrlKey && !ev.altKey && ev.key === "Insert")
+        ) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!ev.repeat) {
+            suppressNextDomPasteRef.current = true;
+            requestAnimationFrame(() => {
+              suppressNextDomPasteRef.current = false;
+            });
+            void pasteIntoPty();
+          }
+          return false;
+        }
       }
 
-      // Scrollback paging via Shift+PageUp / Shift+PageDown
-      if (ev.shiftKey && !ev.ctrlKey && !ev.altKey && (ev.key === "PageUp" || ev.key === "PageDown") && !inAlt) {
+      if (ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey && (ev.key === "PageUp" || ev.key === "PageDown") && !inAlt) {
         term.scrollPages(ev.key === "PageUp" ? -1 : 1);
         return false;
       }
 
-      // Block global & pane UI shortcuts from sending raw control bytes to the shell
       if (ev.key === "F1") return false;
       if (ev.ctrlKey && ev.code === "Space") return false;
-      if (ev.ctrlKey && (ev.key === "Tab" || /^[1-9]$/.test(ev.key))) return false;
-      // Preserve bare Ctrl+K / Ctrl+F / Ctrl+T when inside vim/nano/htop/fzf alternate screen
-      if (ev.ctrlKey && !ev.shiftKey && !ev.altKey && CTRL_ISOLATED_KEYS.has(lower)) {
+      if (ev.ctrlKey && ev.key === "Tab") return false;
+      if (mod && /^[1-9]$/.test(ev.key)) return false;
+      if (IS_MAC && mod && !ev.shiftKey && !ev.altKey && lower === "q") return false;
+      if (mod && !ev.shiftKey && !ev.altKey && CTRL_ISOLATED_KEYS.has(lower)) {
         if (inAlt && ["k", "f", "t"].includes(lower)) return true;
         return false;
       }
-      if (ev.ctrlKey && !ev.shiftKey && !ev.altKey && ev.key === "-") {
+      if (mod && !ev.shiftKey && !ev.altKey && ev.key === "-") return false;
+      if (
+        mod &&
+        ev.shiftKey &&
+        !ev.altKey &&
+        ["d", "e", "w", "z", "m", "a", "o", "p", "f", "t", "=", "+"].includes(lower)
+      ) {
         return false;
       }
-      if (ev.ctrlKey && ev.shiftKey && !ev.altKey && ["d", "e", "w", "z", "m", "a", "o", "p", "f", "t", "=", "+"].includes(lower)) {
+      if (
+        ev.altKey &&
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        (ev.key.startsWith("Arrow") || (lower === "y" && Boolean(errorFixRef.current?.auto_fix) && !inAlt))
+      ) {
         return false;
       }
-      if (ev.altKey && !ev.ctrlKey && (ev.key.startsWith("Arrow") || (lower === "y" && Boolean(errorFixRef.current?.auto_fix) && !inAlt))) {
-        return false;
-      }
-      if (ev.altKey && ev.shiftKey && !ev.ctrlKey && ["-", "_", "=", "+"].includes(ev.key)) {
+      if (ev.altKey && ev.shiftKey && !ev.ctrlKey && !ev.metaKey && ["-", "_", "=", "+"].includes(ev.key)) {
         return false;
       }
       return true;
     });
 
-    // OSC 133 Shell Integration: exact prompt state, command output isolation & exit code
+    // OSC 133 Shell Integration + Duration Tracking
     term.parser.registerOscHandler(133, (payload) => {
       const parts = payload.split(";");
       const kind = parts[0];
@@ -888,6 +1187,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         promptAnchorRef.current = { row: buf.baseY + buf.cursorY, col: buf.cursorX };
       } else if (kind === "C") {
         atPromptRef.current = false;
+        cmdStartAtRef.current = performance.now();
         promptAnchorRef.current = null;
         try {
           promptMarkerRef.current?.dispose();
@@ -901,7 +1201,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         atPromptRef.current = true;
         const rawCode = parts[1] !== undefined && parts[1] !== "" ? Number.parseInt(parts[1], 10) : 0;
         const exitCode = Number.isFinite(rawCode) ? rawCode : 0;
-        onUpdatePane(pane.paneId, { lastExitCode: exitCode });
+        const durationMs =
+          cmdStartAtRef.current > 0 ? Math.max(0, Math.round(performance.now() - cmdStartAtRef.current)) : null;
+        cmdStartAtRef.current = 0;
+        onUpdatePane(pane.paneId, { lastExitCode: exitCode, lastDurationMs: durationMs });
 
         const failedCmd = lastCmdRef.current;
         const diagGen = cmdGenRef.current;
@@ -921,7 +1224,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           const sid = sessionIdRef.current;
           const activeShell = dialectRef.current;
           const activeCwd = cwdRef.current;
-          setTimeout(() => {
+          if (diagTimerRef.current !== null) window.clearTimeout(diagTimerRef.current);
+          diagTimerRef.current = window.setTimeout(() => {
+            diagTimerRef.current = null;
             if (disposed || cmdGenRef.current !== diagGen) return;
             void invoke<string>("get_pty_recent_output", { sessionId: sid, maxChars: 2400 })
               .then((recent) => {
@@ -947,7 +1252,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       return true;
     });
 
-    // OSC 9;9 (Windows PowerShell/CMD/GitBash) & OSC 7 (POSIX/Bash/Zsh) live CWD tracking
     term.parser.registerOscHandler(9, (payload) => {
       if (payload.startsWith("9;")) {
         const nextCwd = normalizeHostCwd(payload.slice(2));
@@ -968,11 +1272,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       const m = /^file:\/\/[^/]*(.+)$/i.exec(payload.trim());
       if (m) {
         let nextCwd = decodeURIComponent(m[1]);
-        if (/^\/[A-Za-z]:/.test(nextCwd)) {
-          nextCwd = nextCwd.slice(1).replace(/\//g, "\\");
-        } else {
-          nextCwd = normalizeHostCwd(nextCwd);
-        }
+        nextCwd = /^\/[A-Za-z]:/.test(nextCwd)
+          ? nextCwd.slice(1).replace(/\//g, "\\")
+          : normalizeHostCwd(nextCwd);
         cwdRef.current = nextCwd;
         onUpdatePane(pane.paneId, { cwd: nextCwd });
         void invoke<string>("get_git_branch", { cwd: nextCwd })
@@ -984,7 +1286,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       return true;
     });
 
-    // Direct authentic shell keystroke forwarding + targeted Built-in / Telemetry / NL intercept
     term.onData((data) => {
       const sid = sessionIdRef.current;
       if (!sid) return;
@@ -1014,6 +1315,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           }
 
           cmdGenRef.current += 1;
+          cmdStartAtRef.current = performance.now();
           atPromptRef.current = false;
           promptAnchorRef.current = null;
           try {
@@ -1022,8 +1324,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
           promptMarkerRef.current = null;
           lastCmdRef.current = candidate;
           setErrorFix(null);
-          void invoke("mark_pty_command_start", { sessionId: sid });
-          void invoke("write_pty", { sessionId: sid, data });
+          // Await marker clear before sending CR so fast errors never lose output capture
+          void invoke("mark_pty_command_start", { sessionId: sid }).finally(() => {
+            void invoke("write_pty", { sessionId: sid, data });
+          });
           return;
         }
 
@@ -1045,7 +1349,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       void invoke("write_pty", { sessionId: sid, data });
     });
 
-    // Pre-register PTY event listeners BEFORE spawning so initial prompt & OSC 133;B bytes are never missed
     const preSessionId =
       typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
         ? crypto.randomUUID()
@@ -1055,25 +1358,35 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
     void (async () => {
       try {
-        unlistenData = await listen<string>(`pty:data:${preSessionId}`, (ev) => {
-          if (!disposed) {
-            term.write(ev.payload, () => {
-              const b = term.buffer.active;
-              setScrolledUp(b.viewportY < b.baseY - 2);
-            });
+        const dFn = await listen<string>(`pty:data:${preSessionId}`, (ev) => {
+          if (disposed) return;
+          if (!isTabVisibleRef.current && !unreadReportedRef.current) {
+            unreadReportedRef.current = true;
+            onUpdatePane(pane.paneId, { hasUnreadActivity: true });
           }
+          term.write(ev.payload, () => {
+            if (!disposed) updateScrolledState(term);
+          });
         });
-        unlistenExit = await listen<number>(`pty:exit:${preSessionId}`, (ev) => {
+        if (disposed) {
+          dFn();
+          return;
+        }
+        unlistenData = dFn;
+
+        const eFn = await listen<number>(`pty:exit:${preSessionId}`, (ev) => {
           if (!disposed) {
             term.writeln(`\r\n\x1b[90m[Process exited with code ${ev.payload}]\x1b[0m`);
             onUpdatePane(pane.paneId, { exited: true, lastExitCode: ev.payload });
           }
         });
         if (disposed) {
+          eFn();
           unlistenData();
-          unlistenExit();
+          unlistenData = null;
           return;
         }
+        unlistenExit = eFn;
 
         const info = await invoke<SpawnedPtyInfo>("spawn_pty", {
           shellId: pane.shellId,
@@ -1101,9 +1414,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
 
         void invoke<string>("get_git_branch", { cwd: info.cwd })
           .then((branch) => {
-            if (!disposed && branch) {
-              onUpdatePane(pane.paneId, { gitBranch: branch });
-            }
+            if (!disposed && branch) onUpdatePane(pane.paneId, { gitBranch: branch });
           })
           .catch(() => {});
       } catch (err) {
@@ -1121,17 +1432,36 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     });
     ro.observe(el);
 
+    const onWinResize = () => {
+      if (disposed) return;
+      cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => refitTerminal());
+    };
+    window.addEventListener("resize", onWinResize);
+
     return () => {
       disposed = true;
       cancelAnimationFrame(rafId);
+      if (diagTimerRef.current !== null) {
+        window.clearTimeout(diagTimerRef.current);
+        diagTimerRef.current = null;
+      }
       ro.disconnect();
+      window.removeEventListener("resize", onWinResize);
       el.removeEventListener("paste", onDomPaste, true);
       try {
         promptMarkerRef.current?.dispose();
       } catch {}
       promptMarkerRef.current = null;
+      searchResDisp.dispose();
       titleDisp.dispose();
       scrollDisp.dispose();
+      if (webglRef.current) {
+        try {
+          webglRef.current.dispose();
+        } catch {}
+        webglRef.current = null;
+      }
       if (unlistenData) unlistenData();
       if (unlistenExit) unlistenExit();
       if (sessionIdRef.current) {
@@ -1157,7 +1487,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
     if (pendingConfirm.is_multi_step && pendingConfirm.steps.length >= 2) {
       const d = dialectRef.current.toLowerCase();
       if (d === "powershell" || d === "pwsh") {
-        // Keep backend's fail-closed `if ($?)` chain if provided; otherwise construct safely
         if (!cmd.includes("if ($?)")) {
           cmd = pendingConfirm.steps
             .map((s) => s.command)
@@ -1166,25 +1495,35 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       } else {
         cmd = pendingConfirm.steps.map((s) => s.command).join(" && ");
       }
-    } else {
-      // Re-assess user-edited or single-step command via IPC before executing
-      try {
-        const assess = await invoke<{ allowed?: boolean; risk_level?: string; reason?: string }>("ipc_assess", {
+    }
+    try {
+      const assess = await invoke<{ allowed?: boolean; risk_level?: string; reason?: string }>("ipc_assess", {
+        command: cmd,
+        cwd: cwdRef.current,
+        shell: dialectRef.current,
+      });
+      if (!assess || assess.allowed === false || assess.risk_level === "BLOCKED") {
+        flashToast(assess?.reason || "Blocked by safety policy.", 3500);
+        return;
+      }
+    } catch (err) {
+      if (!pendingConfirm.allowUnassessedBypass) {
+        setPendingConfirm({
+          ...pendingConfirm,
           command: cmd,
-          cwd: cwdRef.current,
-          shell: dialectRef.current,
+          risk_level: "CAUTION",
+          needs_confirmation: true,
+          explanation: `Safety check failed (${String(err)}). Command is UNASSESSED — review carefully and click Run again to proceed.`,
+          allowUnassessedBypass: true,
         });
-        if (assess && (assess.allowed === false || assess.risk_level === "BLOCKED")) {
-          flashToast(assess.reason || "Blocked by safety policy.", 3500);
-          return;
-        }
-      } catch {}
+        flashToast("Safety check unavailable — confirm again to run unassessed.", 3500);
+        return;
+      }
     }
     cmdGenRef.current += 1;
+    cmdStartAtRef.current = performance.now();
     lastCmdRef.current = cmd;
-    if (lastNlQueryRef.current) {
-      pendingNlQueryRef.current = lastNlQueryRef.current;
-    }
+    if (lastNlQueryRef.current) pendingNlQueryRef.current = lastNlQueryRef.current;
     setPendingConfirm(null);
     setExplainText("");
     if (cmd.startsWith("/") || classifyInput(cmd) === "builtin") {
@@ -1221,6 +1560,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
   };
 
   const shortFolder = pane.cwd ? pane.cwd.split(/[\\/]/).filter(Boolean).pop() || pane.cwd : "~";
+  const riskUpper = (pendingConfirm?.risk_level || "CAUTION").toUpperCase();
+  const isDanger = riskUpper === "DANGER";
+  const isCaution = riskUpper === "CAUTION";
+  const isClarify = riskUpper === "CLARIFY";
+
+  const pasteLines = pendingPaste ? pendingPaste.split(/\r\n|\r|\n/) : [];
+  const pastePreview = pendingPaste ? pasteLines.slice(0, 5).join("\n").slice(0, 320) : "";
+  const hiddenPasteLines = Math.max(0, pasteLines.length - 5);
 
   return (
     <div
@@ -1229,24 +1576,22 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       onContextMenu={(e) => {
         e.preventDefault();
         onFocus(pane.paneId);
-        const menuW = 215;
+        const menuW = 220;
         const menuH = 290;
-        const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
-        const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
-        setCtxMenu({ x, y });
+        setCtxMenu({
+          x: Math.min(e.clientX, window.innerWidth - menuW - 8),
+          y: Math.min(e.clientY, window.innerHeight - menuH - 8),
+        });
       }}
     >
-      {/* Split Pane Header — automatically appears when 2+ panes exist or zoomed */}
+      {/* Split Pane Header */}
       {(isSplit || isZoomed) && (
         <div className="pane-header mono">
           <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, overflow: "hidden" }}>
             <span
+              className="tab-status-dot"
               style={{
-                width: 6,
-                height: 6,
-                borderRadius: "50%",
                 background: pane.exited ? "var(--danger)" : isActive ? "var(--accent)" : "var(--text-muted)",
-                flexShrink: 0,
               }}
             />
             <span className="tab-badge">{pane.shortBadge}</span>
@@ -1255,7 +1600,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             </span>
             {pane.gitBranch && (
               <span style={{ color: "var(--info)", fontSize: 10.5, flexShrink: 0 }}>
-                ({pane.gitBranch})
+                {pane.gitBranch}
               </span>
             )}
             {pane.lastExitCode !== null && pane.lastExitCode !== 0 && (
@@ -1273,7 +1618,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 e.stopPropagation();
                 onSplitRight();
               }}
-              title="Split Pane Right"
+              title="Split Right"
             >
               <Columns2 size={12} />
             </button>
@@ -1284,7 +1629,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 e.stopPropagation();
                 onSplitDown();
               }}
-              title="Split Pane Down"
+              title="Split Down"
             >
               <Rows2 size={12} />
             </button>
@@ -1295,7 +1640,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 e.stopPropagation();
                 onToggleZoom();
               }}
-              title={isZoomed ? "Restore Split Panes (Ctrl+Shift+Z)" : "Maximize Pane (Ctrl+Shift+Z)"}
+              title={isZoomed ? `Restore Panes (${fmtShortcut("Ctrl+Shift+Z")})` : `Maximize Pane (${fmtShortcut("Ctrl+Shift+Z")})`}
             >
               {isZoomed ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
             </button>
@@ -1306,7 +1651,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 e.stopPropagation();
                 onClosePane();
               }}
-              title="Close Pane (Ctrl+Shift+W)"
+              title={`Close Pane (${fmtShortcut("Ctrl+Shift+W")})`}
             >
               <X size={13} />
             </button>
@@ -1317,90 +1662,176 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
       {/* Non-blocking status pill */}
       {toast && (
         <div className="overlay-pill mono">
-          <Sparkles size={12} style={{ color: "var(--accent)" }} />
+          <span className="tab-status-dot" style={{ background: "var(--accent)" }} />
           <span>{toast}</span>
         </div>
       )}
 
-      {/* Search bar (Ctrl+F) */}
+      {/* Enhanced Floating Search Bar (Ctrl+F) */}
       {searchOpen && (
         <div
-          className="overlay-bar"
-          style={{
-            position: "absolute",
-            top: isSplit || isZoomed ? 33 : 8,
-            right: 12,
-            borderRadius: 6,
-            border: "1px solid var(--border-strong)",
-            width: 310,
-            zIndex: 30,
-          }}
+          className="floating-search-bar"
+          style={{ top: isSplit || isZoomed ? 34 : 10 }}
         >
-          <Search size={13} style={{ color: "var(--text-muted)" }} />
+          <Search size={12} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
           <input
             autoFocus
             value={searchQuery}
             onChange={(e) => {
-              setSearchQuery(e.target.value);
-              if (e.target.value) searchRef.current?.findNext(e.target.value);
+              const q = e.target.value;
+              setSearchQuery(q);
+              runSearch(q, "next", searchCase, searchRegex);
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
-                if (e.shiftKey) searchRef.current?.findPrevious(searchQuery);
-                else searchRef.current?.findNext(searchQuery);
+                runSearch(searchQuery, e.shiftKey ? "prev" : "next", searchCase, searchRegex);
               }
             }}
-            placeholder="Find in terminal..."
+            placeholder="Find in terminal…"
             className="mono"
-            style={{ flex: 1, background: "transparent", border: "none", outline: "none", color: "var(--text-primary)", fontSize: 12 }}
+            style={{
+              flex: 1,
+              minWidth: 100,
+              background: "transparent",
+              border: "none",
+              outline: "none",
+              color: "var(--text-primary)",
+              fontSize: 12,
+            }}
           />
-          <button type="button" className="icon-btn" onClick={() => setSearchOpen(false)}>
+          {searchQuery && (
+            <span className="mono tabular" style={{ fontSize: 10, color: "var(--text-muted)", flexShrink: 0 }}>
+              {searchMeta.count > 0 ? `${searchMeta.index + 1}/${searchMeta.count}` : "0/0"}
+            </span>
+          )}
+          <button
+            type="button"
+            className={`pane-hdr-btn mono ${searchCase ? "active" : ""}`}
+            style={{
+              fontSize: 10,
+              fontWeight: 600,
+              color: searchCase ? "var(--accent)" : undefined,
+              background: searchCase ? "var(--accent-dim)" : undefined,
+            }}
+            title="Match Case"
+            onClick={() => {
+              const next = !searchCase;
+              setSearchCase(next);
+              runSearch(searchQuery, "next", next, searchRegex);
+            }}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            className={`pane-hdr-btn mono ${searchRegex ? "active" : ""}`}
+            style={{
+              fontSize: 10,
+              fontWeight: 600,
+              color: searchRegex ? "var(--accent)" : undefined,
+              background: searchRegex ? "var(--accent-dim)" : undefined,
+            }}
+            title="Use Regular Expression"
+            onClick={() => {
+              const next = !searchRegex;
+              setSearchRegex(next);
+              runSearch(searchQuery, "next", searchCase, next);
+            }}
+          >
+            .*
+          </button>
+          <button
+            type="button"
+            className="pane-hdr-btn"
+            title="Previous match (Shift+Enter)"
+            onClick={() => runSearch(searchQuery, "prev", searchCase, searchRegex)}
+          >
+            <ChevronUp size={13} />
+          </button>
+          <button
+            type="button"
+            className="pane-hdr-btn"
+            title="Next match (Enter)"
+            onClick={() => runSearch(searchQuery, "next", searchCase, searchRegex)}
+          >
+            <ChevronDown size={13} />
+          </button>
+          <button
+            type="button"
+            className="pane-hdr-btn"
+            title="Close (Esc)"
+            onClick={() => {
+              setSearchOpen(false);
+              searchRef.current?.clearDecorations();
+              setSearchMeta({ index: -1, count: 0 });
+              termRef.current?.focus();
+            }}
+          >
             <X size={12} />
           </button>
         </div>
       )}
 
-      {/* Floating AI Command Bar (Ctrl+Space) */}
+      {/* Floating AI Command Bar (Ctrl+Space) with 25-item History */}
       {aiBarOpen && (
-        <div
-          className="overlay-bar mono"
-          style={{
-            position: "absolute",
-            bottom: 14,
-            left: "50%",
-            transform: "translateX(-50%)",
-            width: "min(620px, 92%)",
-            borderRadius: 7,
-            border: "1px solid var(--border-strong)",
-            boxShadow: "0 12px 32px rgba(0,0,0,0.7)",
-            zIndex: 35,
-          }}
-        >
-          <Sparkles size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+        <div className="floating-ai-bar mono">
+          <TerminalIcon size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
           <input
             autoFocus
             value={aiBarQuery}
-            onChange={(e) => setAiBarQuery(e.target.value)}
+            onChange={(e) => {
+              setAiBarQuery(e.target.value);
+              setAiHistIdx(-1);
+            }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && aiBarQuery.trim()) {
+              if (e.key === "ArrowUp" && aiHistory.length > 0) {
+                e.preventDefault();
+                const nextIdx = Math.min(aiHistory.length - 1, aiHistIdx + 1);
+                setAiHistIdx(nextIdx);
+                setAiBarQuery(aiHistory[nextIdx]);
+              } else if (e.key === "ArrowDown" && aiHistIdx >= 0) {
+                e.preventDefault();
+                const nextIdx = aiHistIdx - 1;
+                setAiHistIdx(nextIdx);
+                setAiBarQuery(nextIdx >= 0 ? aiHistory[nextIdx] : "");
+              } else if (e.key === "Enter" && aiBarQuery.trim()) {
                 const q = aiBarQuery.trim();
+                const updated = [q, ...aiHistory.filter((item) => item !== q)].slice(0, 25);
+                setAiHistory(updated);
+                saveAiHistory(updated);
+                setAiHistIdx(-1);
                 setAiBarQuery("");
                 setAiBarOpen(false);
                 void submitNaturalLanguage(q, false);
                 termRef.current?.focus();
               }
             }}
-            placeholder="Ask in plain English or open monitor (e.g. 'show c++ version', 'live ram')..."
+            placeholder="Describe a command in plain English… (↑↓ history)"
             className="mono"
-            style={{ flex: 1, background: "transparent", border: "none", outline: "none", color: "var(--text-primary)", fontSize: 12.5 }}
+            style={{
+              flex: 1,
+              background: "transparent",
+              border: "none",
+              outline: "none",
+              color: "var(--text-primary)",
+              fontSize: 12.5,
+            }}
           />
-          <button type="button" className="icon-btn" onClick={() => setAiBarOpen(false)}>
+          <span className="tab-badge">↵</span>
+          <button
+            type="button"
+            className="pane-hdr-btn"
+            onClick={() => {
+              setAiBarOpen(false);
+              termRef.current?.focus();
+            }}
+          >
             <X size={12} />
           </button>
         </div>
       )}
 
-      {/* Zero-clipping padded outer wrapper + clean inner FitAddon mount */}
+      {/* Zero-clipping padded outer wrapper */}
       <div
         className="xterm-stage"
         style={{ position: "relative" }}
@@ -1415,15 +1846,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             className="action-chip"
             onClick={() => {
               termRef.current?.scrollToBottom();
+              scrolledUpRef.current = false;
               setScrolledUp(false);
               termRef.current?.focus();
             }}
             style={{
               position: "absolute",
-              right: 14,
-              bottom: 12,
+              right: 16,
+              bottom: 14,
               zIndex: 28,
-              boxShadow: "0 6px 18px rgba(0,0,0,0.65)",
+              boxShadow: "var(--shadow-float)",
             }}
           >
             <ArrowDown size={11} /> Jump to bottom
@@ -1431,17 +1863,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         )}
       </div>
 
-      {/* Exited Shell Restart Prompt */}
+      {/* Zero-Reflow Floating Exited Shell Banner */}
       {pane.exited && (
-        <div className="overlay-bar mono">
+        <div className="floating-sheet mono" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
           <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-            Shell exited (code {pane.lastExitCode ?? 0}).
+            Shell exited with code {pane.lastExitCode ?? 0}.
           </span>
           <button
             type="button"
             className="action-chip primary"
             onClick={() => {
-              onUpdatePane(pane.paneId, { exited: false, lastExitCode: null });
+              onUpdatePane(pane.paneId, { exited: false, lastExitCode: null, lastDurationMs: null });
               resetSessionTracking();
               setRestartNonce((n) => n + 1);
             }}
@@ -1451,17 +1883,30 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
       )}
 
-      {/* Multi-line Safe Paste Guard Bar */}
+      {/* Zero-Reflow Floating Multi-Line Paste Guard */}
       {pendingPaste !== null && (
-        <div className="overlay-bar mono" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ color: "var(--warn)", fontSize: 11.5 }}>
-              Multi-line paste ({pendingPaste.split(/\r?\n/).length} lines) — review before sending to shell:
+        <div className="floating-sheet is-caution mono">
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <span style={{ color: "var(--warn)", fontSize: 11.5, display: "flex", alignItems: "center", gap: 6 }}>
+              <AlertTriangle size={13} />
+              Review multi-line paste ({pasteLines.length} lines)
             </span>
             <div style={{ display: "flex", gap: 6 }}>
               <button
                 type="button"
-                className="action-chip primary"
+                className="action-chip warn-solid"
+                onClick={() => {
+                  const p = pendingPaste.replace(/[\r\n]+$/, "");
+                  setPendingPaste(null);
+                  void sendPastePayload(p);
+                  termRef.current?.focus();
+                }}
+              >
+                <Check size={11} /> Paste (no trailing ↵)
+              </button>
+              <button
+                type="button"
+                className="action-chip"
                 onClick={() => {
                   const p = pendingPaste;
                   setPendingPaste(null);
@@ -1469,7 +1914,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                   termRef.current?.focus();
                 }}
               >
-                <Check size={11} /> Paste Safely
+                Paste As-Is
               </button>
               <button
                 type="button"
@@ -1487,24 +1932,29 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             className="mono"
             style={{
               margin: 0,
-              maxHeight: 68,
+              maxHeight: 84,
               overflow: "auto",
-              padding: "4px 6px",
-              borderRadius: 4,
+              padding: "6px 8px",
+              borderRadius: 6,
               background: "var(--bg-canvas)",
               border: "1px solid var(--border-hairline)",
               color: "var(--text-secondary)",
               fontSize: 11,
             }}
           >
-            {pendingPaste.slice(0, 320)}
+            {pastePreview}
+            {hiddenPasteLines > 0 ? `\n… + ${hiddenPasteLines} hidden lines` : ""}
           </pre>
         </div>
       )}
 
-      {/* Inline Caution / SLM / Clarification / Multi-Step Review Bar */}
+      {/* Zero-Reflow Floating Safety / Clarification / Multi-Step Review Sheet */}
       {pendingConfirm && (
-        <div className="overlay-bar mono" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+        <div
+          className={`floating-sheet mono ${
+            isDanger ? "is-danger" : isCaution ? "is-caution" : isClarify ? "is-clarify" : ""
+          }`}
+        >
           {pendingConfirm.suggestions && pendingConfirm.suggestions.length > 0 && (
             <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, fontSize: 11 }}>
               <span style={{ color: "var(--info)" }}>Suggestions:</span>
@@ -1526,35 +1976,45 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               ))}
             </div>
           )}
+
           {pendingConfirm.is_multi_step && pendingConfirm.steps.length >= 2 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11, color: "var(--text-secondary)" }}>
               {pendingConfirm.steps.map((st) => (
                 <div key={st.order} style={{ display: "flex", gap: 8 }}>
-                  <span style={{ color: "var(--warn)" }}>[{st.order}/{pendingConfirm.steps.length} {st.risk_level}]</span>
+                  <span style={{ color: st.risk_level === "DANGER" ? "var(--danger)" : "var(--warn)" }}>
+                    [{st.order}/{pendingConfirm.steps.length} {st.risk_level}]
+                  </span>
                   <span style={{ color: "var(--text-primary)" }}>{st.command}</span>
                 </div>
               ))}
             </div>
           )}
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
               <span
-                style={{
-                  fontSize: 10.5,
-                  fontWeight: 700,
-                  padding: "2px 6px",
-                  borderRadius: 4,
-                  background: pendingConfirm.risk_level === "DANGER" ? "var(--danger-dim)" : pendingConfirm.risk_level === "CAUTION" ? "var(--warn-dim)" : "var(--accent-dim)",
-                  color: pendingConfirm.risk_level === "DANGER" ? "var(--danger)" : pendingConfirm.risk_level === "CAUTION" ? "var(--warn)" : "var(--accent)",
-                }}
+                className={`risk-badge ${
+                  isDanger ? "danger" : isCaution ? "caution" : isClarify ? "clarify" : "safe"
+                }`}
               >
-                {pendingConfirm.risk_level}
+                {riskUpper}
               </span>
               <input
+                autoFocus
                 value={pendingConfirm.command}
-                onChange={(e) => setPendingConfirm({ ...pendingConfirm, command: e.target.value, is_multi_step: false })}
+                onChange={(e) =>
+                  setPendingConfirm({
+                    ...pendingConfirm,
+                    command: e.target.value,
+                    is_multi_step: false,
+                    allowUnassessedBypass: false,
+                  })
+                }
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") void handleRunConfirmed();
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleRunConfirmed();
+                  }
                 }}
                 className="mono"
                 style={{
@@ -1562,21 +2022,24 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                   minWidth: 160,
                   background: "var(--bg-canvas)",
                   border: "1px solid var(--border-strong)",
-                  borderRadius: 4,
-                  padding: "3px 8px",
+                  borderRadius: 6,
+                  padding: "4px 8px",
                   color: "var(--text-primary)",
                   fontSize: 12,
                 }}
               />
             </div>
+
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
               <button
                 type="button"
-                className="action-chip primary"
+                className={`action-chip ${
+                  isDanger ? "danger-solid" : isCaution ? "warn-solid" : isClarify ? "info-solid" : "primary"
+                }`}
                 disabled={!pendingConfirm.command.trim()}
                 onClick={() => void handleRunConfirmed()}
               >
-                <Play size={11} /> Run
+                <Play size={11} /> {isDanger ? "Run (Risky)" : "Run"}
               </button>
               <button
                 type="button"
@@ -1599,6 +2062,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               </button>
             </div>
           </div>
+
           {pendingConfirm.explanation && (
             <div style={{ fontSize: 11.5, color: "var(--text-secondary)", paddingLeft: 2 }}>
               {pendingConfirm.explanation}
@@ -1612,16 +2076,25 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
         </div>
       )}
 
-      {/* Smart Error Fixer Bar */}
+      {/* Zero-Reflow Floating Error Fixer Sheet */}
       {errorFix && !pendingConfirm && (
-        <div className="overlay-bar mono">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <AlertTriangle size={14} style={{ color: "var(--warn)", flexShrink: 0 }} />
+        <div className="floating-sheet is-caution mono" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+            <AlertTriangle size={13} style={{ color: "var(--warn)", flexShrink: 0 }} />
             <span style={{ color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {errorFix.root_cause}
             </span>
             {errorFix.auto_fix && (
-              <code style={{ padding: "2px 6px", borderRadius: 4, background: "var(--bg-canvas)", border: "1px solid var(--border-hairline)", color: "var(--accent)" }}>
+              <code
+                style={{
+                  padding: "2px 7px",
+                  borderRadius: 5,
+                  background: "var(--bg-canvas)",
+                  border: "1px solid var(--border-hairline)",
+                  color: "var(--accent)",
+                  flexShrink: 0,
+                }}
+              >
                 {errorFix.auto_fix}
               </code>
             )}
@@ -1631,31 +2104,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               <button
                 type="button"
                 className="action-chip primary"
-                onClick={() => {
-                  const fix = errorFix.auto_fix;
-                  cmdGenRef.current += 1;
-                  lastCmdRef.current = fix;
-                  setErrorFix(null);
-                  void (async () => {
-                    if (sessionIdRef.current) {
-                      await invoke("mark_pty_command_start", { sessionId: sessionIdRef.current });
-                    }
-                    await writeLineClearedCommand(fix, true);
-                  })();
-                  termRef.current?.focus();
-                }}
+                onClick={() => void handleApplyErrorFix(errorFix)}
               >
-                <Check size={11} /> Apply Fix (Alt+Y)
+                <Check size={11} /> Apply Fix ({fmtShortcut("Alt+Y")})
               </button>
             )}
-            <button type="button" className="icon-btn" onClick={() => setErrorFix(null)}>
+            <button
+              type="button"
+              className="pane-hdr-btn"
+              onClick={() => {
+                setErrorFix(null);
+                termRef.current?.focus();
+              }}
+            >
               <X size={12} />
             </button>
           </div>
         </div>
       )}
 
-      {/* Native Right-Click Context Menu */}
+      {/* Right-Click Context Menu */}
       {ctxMenu && (
         <div
           className="dropdown-menu"
@@ -1680,7 +2148,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             }}
           >
             <span>Copy</span>
-            <span className="tab-badge mono">Ctrl+C</span>
+            <span className="tab-badge mono">{fmtShortcut("Ctrl+C")}</span>
           </button>
           <button
             type="button"
@@ -1692,7 +2160,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             }}
           >
             <span>Paste</span>
-            <span className="tab-badge mono">Ctrl+V</span>
+            <span className="tab-badge mono">{fmtShortcut("Ctrl+V")}</span>
           </button>
           <div style={{ borderTop: "1px solid var(--border-hairline)", margin: "4px 0" }} />
           <button
@@ -1704,7 +2172,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             }}
           >
             <span>Split Right</span>
-            <span className="tab-badge mono">Ctrl+Shift+D</span>
+            <span className="tab-badge mono">{fmtShortcut("Ctrl+Shift+D")}</span>
           </button>
           <button
             type="button"
@@ -1715,7 +2183,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             }}
           >
             <span>Split Down</span>
-            <span className="tab-badge mono">Ctrl+Shift+E</span>
+            <span className="tab-badge mono">{fmtShortcut("Ctrl+Shift+E")}</span>
           </button>
           {isSplit && (
             <>
@@ -1728,7 +2196,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 }}
               >
                 <span>{isZoomed ? "Restore Panes" : "Maximize Pane"}</span>
-                <span className="tab-badge mono">Ctrl+Shift+Z</span>
+                <span className="tab-badge mono">{fmtShortcut("Ctrl+Shift+Z")}</span>
               </button>
               <button
                 type="button"
@@ -1739,7 +2207,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
                 }}
               >
                 <span>Balance Split Sizes</span>
-                <span className="tab-badge mono">Ctrl+Shift+=</span>
+                <span className="tab-badge mono">{fmtShortcut("Ctrl+Shift+=")}</span>
               </button>
             </>
           )}
@@ -1758,7 +2226,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
             }}
           >
             <span>Inspect Last Output</span>
-            <span className="tab-badge mono">Ctrl+Shift+O</span>
+            <span className="tab-badge mono">{fmtShortcut("Ctrl+Shift+O")}</span>
           </button>
           <button
             type="button"
@@ -1793,11 +2261,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({
               }}
             >
               <span>Close Pane</span>
-              <span className="tab-badge mono">Ctrl+Shift+W</span>
+              <span className="tab-badge mono">{fmtShortcut("Ctrl+Shift+W")}</span>
             </button>
           )}
         </div>
       )}
     </div>
   );
-};
+});

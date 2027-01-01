@@ -446,16 +446,24 @@ class TerminalMarkdownRenderer:
 
     def _inline_format(self, text: str) -> str:
         """Format inline markdown elements: links, bold, italic, code, kbd."""
-        # 1. Format <kbd>Tag</kbd> -> [ Tag ]
+        # 1. Extract and protect inline code `code` spans so bold/italic/link
+        #    regexes never mangle identifiers such as `__init__` or `*args`.
+        code_placeholders: list[str] = []
+
+        def _stash_code(m: re.Match) -> str:
+            idx = len(code_placeholders)
+            code_placeholders.append(f"{C_YELLOW}{m.group(1)}{C_RESET}")
+            return f"\x00CODE{idx}\x00"
+
+        text = re.sub(r"`([^`]+)`", _stash_code, text)
+
+        # 2. Format <kbd>Tag</kbd> -> [ Tag ]
         text = re.sub(
             r"<kbd>(.*?)</kbd>",
             f"{C_TAG_BG} \\1 {C_RESET}",
             text,
             flags=re.IGNORECASE,
         )
-
-        # 2. Format inline code `code`
-        text = re.sub(r"`([^`]+)`", f"{C_YELLOW}\\1{C_RESET}", text)
 
         # 3. Format markdown links [Text](URL)
         def _replace_link(m: re.Match) -> str:
@@ -473,6 +481,10 @@ class TerminalMarkdownRenderer:
 
         # 5. Format italic *text* or _text_
         text = re.sub(r"(?<!\*)\*([^\*\n]+)\*(?!\*)", f"{C_DIM}{C_WHITE}\\1{C_RESET}", text)
+
+        # 6. Restore protected inline code spans
+        for idx, rendered in enumerate(code_placeholders):
+            text = text.replace(f"\x00CODE{idx}\x00", rendered)
 
         return text
 

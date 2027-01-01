@@ -50,6 +50,10 @@ impl BuiltinEngine {
         }
     }
 
+    fn lock_store(&self) -> std::sync::MutexGuard<'_, DesktopNavStore> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn execute(
         &self,
         raw_input: &str,
@@ -106,7 +110,7 @@ impl BuiltinEngine {
         if trimmed.starts_with('/') {
             let first_tok = trimmed.split_whitespace().next().unwrap_or("");
             // Guard POSIX file paths like /usr/bin/python or /etc/hosts
-            if first_tok.len() > 1 && first_tok[1..].contains('/') {
+            if first_tok.strip_prefix('/').is_some_and(|rest| rest.contains('/')) {
                 return BuiltinExecResult::default();
             }
             return self.handle_slash(trimmed, &cwd, shell_id, telemetry);
@@ -191,9 +195,9 @@ impl BuiltinEngine {
             return self.make_and_cd(rest, &cwd, shell_id);
         }
 
-        // 7. Native inspection shortcuts: ports, specs
-        if lower_full == "ports" {
-            return self.render_ports(telemetry);
+        // 7. Native inspection shortcuts: ports [filter], specs
+        if head_lower == "ports" {
+            return self.render_ports(telemetry, rest.trim());
         }
         if lower_full == "specs" {
             return self.render_specs(telemetry, &cwd);
@@ -246,14 +250,14 @@ impl BuiltinEngine {
                 terminal_output: Some(render_status_card(cwd, shell_id, telemetry)),
                 ..Default::default()
             },
-            "/ports" => self.render_ports(telemetry),
+            "/ports" => self.render_ports(telemetry, rest.trim()),
             "/specs" => self.render_specs(telemetry, cwd),
             "/bookmarks" => self.list_bookmarks(),
             "/theme" => handle_theme_command(rest),
             _ => {
                 // Delegate backend slash commands (/doctor, /health, /history, /config, etc.)
                 let cwd_str = clean_windows_path(&cwd.to_string_lossy());
-                match ipc_bridge::execute_slash(cmd, &cwd_str) {
+                match ipc_bridge::execute_slash(cmd, &cwd_str, shell_id) {
                     Ok(resp) if resp.handled || !resp.output.is_empty() || !resp.error.is_empty() => {
                         let mut text = String::new();
                         if !resp.output.trim().is_empty() {
@@ -301,7 +305,7 @@ impl BuiltinEngine {
         let lower = cleaned.to_lowercase();
 
         if lower == "back" || lower == "-" {
-            let guard = self.store.lock().unwrap();
+            let guard = self.lock_store();
             let Some(prev) = guard.last_dir.as_ref() else {
                 return BuiltinExecResult {
                     handled: true,
@@ -326,7 +330,7 @@ impl BuiltinEngine {
         }
 
         let target = {
-            let guard = self.store.lock().unwrap();
+            let guard = self.lock_store();
             resolve_jump_target(query, cwd, &guard)
         };
 
@@ -347,7 +351,7 @@ impl BuiltinEngine {
         let norm_prev = clean_windows_path(&prev_cwd.to_string_lossy());
 
         {
-            let mut guard = self.store.lock().unwrap();
+            let mut guard = self.lock_store();
             if !norm_prev.is_empty() && !paths_eq(&norm_prev, &norm_dest) {
                 guard.last_dir = Some(norm_prev);
             }
@@ -380,7 +384,7 @@ impl BuiltinEngine {
     }
 
     fn show_frecency_list(&self) -> BuiltinExecResult {
-        let guard = self.store.lock().unwrap();
+        let guard = self.lock_store();
         if guard.frecency.is_empty() {
             return BuiltinExecResult {
                 handled: true,
@@ -404,7 +408,7 @@ impl BuiltinEngine {
     }
 
     fn list_bookmarks(&self) -> BuiltinExecResult {
-        let guard = self.store.lock().unwrap();
+        let guard = self.lock_store();
         if guard.bookmarks.is_empty() {
             return BuiltinExecResult {
                 handled: true,
@@ -437,9 +441,16 @@ impl BuiltinEngine {
         if matches!(sub_lower.as_str(), "list" | "ls" | "-l") && arg.is_empty() {
             return self.list_bookmarks();
         }
-        if matches!(sub_lower.as_str(), "rm" | "del" | "remove" | "delete" | "-d") && !arg.is_empty() {
+        if matches!(sub_lower.as_str(), "rm" | "del" | "remove" | "delete" | "-d") {
             let target_alias = arg.trim();
-            let mut guard = self.store.lock().unwrap();
+            if target_alias.is_empty() {
+                return BuiltinExecResult {
+                    handled: true,
+                    terminal_output: Some(to_crlf("\x1b[33mUsage:\x1b[0m mark rm <alias>")),
+                    ..Default::default()
+                };
+            }
+            let mut guard = self.lock_store();
             let exact_key = if guard.bookmarks.contains_key(target_alias) {
                 Some(target_alias.to_string())
             } else {
@@ -464,7 +475,15 @@ impl BuiltinEngine {
 
         let name = trimmed.split_whitespace().next().unwrap_or("");
         let clean_cwd = clean_windows_path(&cwd.to_string_lossy());
-        let mut guard = self.store.lock().unwrap();
+        let mut guard = self.lock_store();
+        if let Some(existing_key) = guard
+            .bookmarks
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(name))
+            .cloned()
+        {
+            guard.bookmarks.remove(&existing_key);
+        }
         guard.bookmarks.insert(name.to_string(), clean_cwd.clone());
         let _ = save_store(&self.store_path, &guard);
         BuiltinExecResult {
@@ -543,13 +562,33 @@ impl BuiltinEngine {
         self.commit_jump(&target, cwd, shell_id)
     }
 
-    fn render_ports(&self, telemetry: &TelemetrySnapshot) -> BuiltinExecResult {
+    fn render_ports(&self, telemetry: &TelemetrySnapshot, filter: &str) -> BuiltinExecResult {
         if telemetry.open_ports.is_empty() {
             return BuiltinExecResult {
                 handled: true,
                 terminal_output: Some(to_crlf(
                     "\x1b[90mNo active listening sockets reported by telemetry yet.\x1b[0m",
                 )),
+                ..Default::default()
+            };
+        }
+        let needle = filter.trim().to_lowercase();
+        let filtered: Vec<_> = telemetry
+            .open_ports
+            .iter()
+            .filter(|p| {
+                needle.is_empty()
+                    || p.port.to_string().contains(&needle)
+                    || p.process_name.to_lowercase().contains(&needle)
+                    || p.protocol.to_lowercase().contains(&needle)
+            })
+            .collect();
+        if filtered.is_empty() {
+            return BuiltinExecResult {
+                handled: true,
+                terminal_output: Some(to_crlf(&format!(
+                    "\x1b[90mNo listening ports matching\x1b[0m \"{filter}\"."
+                ))),
                 ..Default::default()
             };
         }
@@ -560,7 +599,7 @@ impl BuiltinEngine {
                 "PROTO", "PORT", "ADDRESS", "PID", "PROCESS", "STATE"
             ),
         ];
-        for p in telemetry.open_ports.iter().take(30) {
+        for p in filtered.iter().take(30) {
             lines.push(format!(
                 "{:<6} \x1b[32m{:<8}\x1b[0m {:<16} {:<7} \x1b[36m{:<22}\x1b[0m {}",
                 p.protocol,
@@ -571,10 +610,10 @@ impl BuiltinEngine {
                 p.state
             ));
         }
-        if telemetry.open_ports.len() > 30 {
+        if filtered.len() > 30 {
             lines.push(format!(
                 "\x1b[90m... and {} more (run \x1b[36mopen ports monitor\x1b[90m to inspect & terminate).\x1b[0m",
-                telemetry.open_ports.len() - 30
+                filtered.len() - 30
             ));
         }
         BuiltinExecResult {
@@ -626,29 +665,25 @@ impl BuiltinEngine {
 pub fn strip_dir_filler(raw: &str) -> String {
     let mut s = raw.trim().trim_matches('"').trim_matches('\'').trim().to_string();
     loop {
-        let lower = s.to_lowercase();
-        if let Some(rest) = lower.strip_prefix("to ").map(|_| &s[3..]) {
-            s = rest.trim().to_string();
-        } else if let Some(rest) = lower.strip_prefix("the ").map(|_| &s[4..]) {
-            s = rest.trim().to_string();
-        } else if let Some(rest) = lower.strip_prefix("my ").map(|_| &s[3..]) {
+        if let Some(rest) = strip_prefix_ci(&s, "to ")
+            .or_else(|| strip_prefix_ci(&s, "the "))
+            .or_else(|| strip_prefix_ci(&s, "my "))
+        {
             s = rest.trim().to_string();
         } else {
             break;
         }
     }
     loop {
-        let lower = s.to_lowercase();
-        if lower.ends_with(" directory") && s.len() > " directory".len() {
-            s.truncate(s.len() - " directory".len());
-        } else if lower.ends_with(" folder") && s.len() > " folder".len() {
-            s.truncate(s.len() - " folder".len());
-        } else if lower.ends_with(" dir") && s.len() > " dir".len() {
-            s.truncate(s.len() - " dir".len());
+        if let Some(rest) = strip_suffix_ci(&s, " directory")
+            .or_else(|| strip_suffix_ci(&s, " folder"))
+            .or_else(|| strip_suffix_ci(&s, " dir"))
+            .filter(|r| !r.is_empty())
+        {
+            s = rest.trim().to_string();
         } else {
             break;
         }
-        s = s.trim().to_string();
     }
     s
 }
@@ -665,7 +700,7 @@ pub fn format_cd_command(target: &Path, shell_id: &str) -> String {
         let safe = posix.replace('\'', "'\\''");
         return format!("cd '{safe}'");
     }
-    if shell_lower == "gitbash" || shell_lower == "bash" || shell_lower == "zsh" {
+    if shell_lower == "gitbash" || shell_lower == "bash" || shell_lower == "zsh" || shell_lower == "sh" || shell_lower == "fish" {
         let posix = windows_to_posix_path(&raw, false);
         let safe = posix.replace('\'', "'\\''");
         return format!("cd '{safe}'");
@@ -683,7 +718,7 @@ fn windows_to_posix_path(path: &str, wsl: bool) -> String {
     let bytes = path.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         let drive = (bytes[0] as char).to_ascii_lowercase();
-        let tail = path[2..].replace('\\', "/");
+        let tail = path.get(2..).unwrap_or("").replace('\\', "/");
         if wsl {
             return format!("/mnt/{drive}{tail}");
         }
@@ -704,8 +739,8 @@ fn resolve_jump_target(query: &str, cwd: &Path, store: &DesktopNavStore) -> Opti
         if h.is_dir() {
             return Some(h);
         }
-    } else if literal.starts_with("~/") || literal.starts_with("~\\") {
-        let h = home_dir().join(&literal[2..]);
+    } else if let Some(rest) = literal.strip_prefix("~/").or_else(|| literal.strip_prefix("~\\")) {
+        let h = home_dir().join(rest);
         if h.is_dir() {
             return Some(h);
         }
@@ -974,14 +1009,18 @@ fn handle_readme_builtin(rest: &str, shell_id: &str) -> BuiltinExecResult {
             web = true;
             continue;
         }
-        if tok.chars().any(|c| matches!(c, ';' | '&' | '|' | '$' | '`' | '<' | '>' | '"' | '\'')) {
+        if tok.starts_with('-')
+            || tok.chars().any(|c| matches!(c, ';' | '&' | '|' | '$' | '`' | '<' | '>' | '"' | '\''))
+        {
             return BuiltinExecResult {
                 handled: true,
                 terminal_output: Some(to_crlf("\x1b[33mInvalid repository name.\x1b[0m")),
                 ..Default::default()
             };
         }
-        repo_arg = Some(tok.to_string());
+        if repo_arg.is_none() {
+            repo_arg = Some(tok.to_string());
+        }
     }
     match repo_arg {
         None => {
@@ -1016,11 +1055,18 @@ fn split_simple_args(input: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    for ch in input.chars() {
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
         match quote {
+            Some(q) if ch == '\\' && q == '"' && chars.peek() == Some(&'"') => {
+                if let Some(next_q) = chars.next() {
+                    cur.push(next_q);
+                }
+            }
             Some(q) if ch == q => quote = None,
             Some(_) => cur.push(ch),
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '"' => quote = Some(ch),
+            None if ch == '\'' && cur.is_empty() => quote = Some(ch),
             None if ch.is_whitespace() => {
                 if !cur.is_empty() {
                     args.push(std::mem::take(&mut cur));
@@ -1038,10 +1084,10 @@ fn split_simple_args(input: &str) -> Vec<String> {
 fn quote_shell_arg(arg: &str, shell_id: &str) -> String {
     let lower = shell_id.to_lowercase();
     if lower == "cmd" {
-        let safe = arg.replace('"', "");
+        let safe = arg.replace('"', "\"\"");
         if safe
             .chars()
-            .any(|c| matches!(c, ' ' | '\t' | '&' | '^' | '%' | '=' | '?' | '*' | '(' | ')' | '<' | '>' | '|'))
+            .any(|c| matches!(c, ' ' | '\t' | '&' | '^' | '%' | '=' | '?' | '*' | '(' | ')' | '<' | '>' | '|' | ',' | ';'))
         {
             let trailing_bs = safe.chars().rev().take_while(|&c| c == '\\').count();
             let padded = if trailing_bs > 0 {
@@ -1183,6 +1229,11 @@ fn format_flush_command(raw_cmd: &str, shell_id: &str, out_path: &Path) -> Strin
         let safe = raw.replace('\'', "'\\''");
         return format!("cat '{safe}' && rm -f '{safe}'");
     }
+    if lower == "fish" {
+        let raw = clean_windows_path(&out_path.to_string_lossy());
+        let safe = raw.replace('\'', "'\\''");
+        return format!("cat '{safe}'; and rm -f '{safe}'");
+    }
     let single_line: String = raw_cmd
         .chars()
         .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
@@ -1280,26 +1331,28 @@ fn save_store(path: &Path, store: &DesktopNavStore) -> Result<(), String> {
 }
 
 fn clean_windows_path(s: &str) -> String {
-    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(s);
+    let trimmed = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    } else {
+        s.strip_prefix(r"\\?\").unwrap_or(s)
+    };
     if cfg!(windows) {
-        let bytes = trimmed.as_bytes();
-        let after = if let Some(rest) = trimmed.strip_prefix("/cygdrive/") {
-            rest
-        } else {
-            trimmed.strip_prefix('/').unwrap_or("")
-        };
+        let after = trimmed
+            .strip_prefix("/cygdrive/")
+            .or_else(|| trimmed.strip_prefix("/mnt/"))
+            .or_else(|| trimmed.strip_prefix('/'))
+            .unwrap_or("");
         let ab = after.as_bytes();
-        if !after.is_empty()
+        if trimmed.starts_with('/')
+            && !after.is_empty()
             && ab[0].is_ascii_alphabetic()
             && (ab.len() == 1 || ab[1] == b'/')
-            && (bytes.len() > 2 && (bytes[1] != b':' || trimmed.starts_with('/')))
         {
             let drive = (ab[0] as char).to_ascii_uppercase();
-            let rest_path = if ab.len() > 2 {
-                after[2..].replace('/', "\\")
-            } else {
-                String::new()
-            };
+            let rest_path = after
+                .get(2..)
+                .map(|r| r.replace('/', "\\"))
+                .unwrap_or_default();
             return if rest_path.is_empty() {
                 format!("{drive}:\\")
             } else {
@@ -1335,20 +1388,52 @@ fn paths_eq(a: &str, b: &str) -> bool {
 fn split_head_tail(s: &str) -> (&str, &str) {
     let trimmed = s.trim();
     match trimmed.find(char::is_whitespace) {
-        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
+        Some(idx) => match (trimmed.get(..idx), trimmed.get(idx..)) {
+            (Some(head), Some(tail)) => (head, tail.trim_start()),
+            _ => (trimmed, ""),
+        },
         None => (trimmed, ""),
     }
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let lower_prefix = prefix.to_lowercase();
-    if s.len() >= prefix.len() {
-        let candidate = &s[..prefix.len()];
-        if candidate.to_lowercase() == lower_prefix {
-            return Some(&s[prefix.len()..]);
+    if prefix.is_ascii() {
+        let candidate = s.get(..prefix.len())?;
+        if candidate.eq_ignore_ascii_case(prefix) {
+            return s.get(prefix.len()..);
+        }
+        return None;
+    }
+    let mut s_chars = s.char_indices().peekable();
+    for p_ch in prefix.chars() {
+        let (_, s_ch) = s_chars.next()?;
+        if !s_ch.to_lowercase().eq(p_ch.to_lowercase()) {
+            return None;
         }
     }
-    None
+    let next_idx = s_chars.peek().map(|&(idx, _)| idx).unwrap_or(s.len());
+    s.get(next_idx..)
+}
+
+fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if suffix.is_ascii() {
+        let split_at = s.len().checked_sub(suffix.len())?;
+        let candidate = s.get(split_at..)?;
+        if candidate.eq_ignore_ascii_case(suffix) {
+            return s.get(..split_at);
+        }
+        return None;
+    }
+    let mut s_chars = s.char_indices().rev().peekable();
+    let mut split_at = s.len();
+    for p_ch in suffix.chars().rev() {
+        let (idx, s_ch) = s_chars.next()?;
+        if !s_ch.to_lowercase().eq(p_ch.to_lowercase()) {
+            return None;
+        }
+        split_at = idx;
+    }
+    s.get(..split_at)
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -1574,6 +1659,53 @@ mod tests {
             None => std::env::remove_var("NEUROSHELL_HOME"),
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multibyte_utf8_prefix_and_builtins_never_panic() {
+        // Multi-byte UTF-8 where ASCII prefix lengths (1, 2, 3, 4, 5...) land inside a char
+        let samples = [
+            "🚀 launch",
+            "🔥",
+            "日本語フォルダ",
+            "中文目录 folder",
+            "ééé café",
+            "İ folder",
+            "go to 🚀日本語",
+            "take me to 日本語 directory",
+            "/日本語/path",
+            "~/🚀/docs",
+            "a🚀b",
+        ];
+
+        for s in samples {
+            assert_eq!(strip_prefix_ci(s, "go to "), if s.starts_with("go to ") { Some("🚀日本語") } else { None });
+            let _ = strip_prefix_ci(s, "take me to ");
+            let _ = strip_prefix_ci(s, "a");
+            let _ = strip_prefix_ci(s, "ab");
+            let _ = strip_prefix_ci(s, "abc");
+            let _ = strip_prefix_ci(s, "ÉÉ");
+            let _ = strip_suffix_ci(s, " folder");
+            let _ = strip_suffix_ci(s, " directory");
+            let _ = strip_dir_filler(s);
+            let _ = split_head_tail(s);
+            let _ = clean_windows_path(s);
+            let _ = windows_to_posix_path(s, true);
+        }
+
+        // Verify exact case-insensitive matches for both ASCII and accented Unicode prefixes
+        assert_eq!(strip_prefix_ci("GO TO café", "go to "), Some("café"));
+        assert_eq!(strip_prefix_ci("ÉÉÉ café", "éé"), Some("É café"));
+        assert_eq!(strip_dir_filler("To the 日本語 folder"), "日本語");
+        assert_eq!(strip_dir_filler("My 🚀 dir"), "🚀");
+
+        // End-to-end execution through BuiltinEngine with multi-byte inputs
+        let (eng, base) = temp_engine("utf8_safe");
+        let t = TelemetrySnapshot::default();
+        for input in samples {
+            let _ = eng.execute(input, &base.to_string_lossy(), "powershell", None, &t);
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

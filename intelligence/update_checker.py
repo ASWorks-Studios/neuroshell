@@ -8,6 +8,7 @@ is available. No auto-download — user controls the upgrade.
 
 import json
 import logging
+import os
 import urllib.request
 
 from config import __version__
@@ -15,8 +16,15 @@ from config import __version__
 _log = logging.getLogger("neuroshell.update_checker")
 
 _GITHUB_API = "https://api.github.com/repos/{owner}/{repo}/releases/latest"
-_DEFAULT_OWNER = "abneeshsingh21"
+_DEFAULT_OWNER = "ASWorks-Studios"
 _DEFAULT_REPO = "neuroshell"
+
+
+def _is_offline_or_airgapped() -> bool:
+    for var in ("NEUROSHELL_AIRGAP", "NEUROSHELL_OFFLINE"):
+        if os.environ.get(var, "").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+    return False
 
 
 def _parse_version(v: str) -> tuple[int, ...]:
@@ -42,6 +50,8 @@ def check_for_update(
     Returns dict with keys: available, latest, current, url
     or None on failure.
     """
+    if _is_offline_or_airgapped():
+        return None
     try:
         url = _GITHUB_API.format(owner=owner, repo=repo)
         req = urllib.request.Request(
@@ -51,7 +61,7 @@ def check_for_update(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
-        latest_tag = data.get("tag_name", "0.0.0")
+        latest_tag = data.get("tag_name") or "0.0.0"
         latest_ver = _parse_version(latest_tag)
         current_ver = _parse_version(__version__)
 
@@ -59,8 +69,8 @@ def check_for_update(
             "available": latest_ver > current_ver,
             "latest": latest_tag,
             "current": __version__,
-            "url": data.get("html_url", ""),
-            "notes": data.get("body", "")[:200],
+            "url": data.get("html_url") or "",
+            "notes": (data.get("body") or "")[:200],
         }
     except Exception as exc:
         _log.debug("Update check failed: %s", exc)

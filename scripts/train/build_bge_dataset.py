@@ -178,58 +178,6 @@ def build_dataset(seed: int = 20261127) -> dict:
             "prototypes": list(dict.fromkeys([entry["canonical_nl"]] + list(entry.get("nl_templates", [])))),
         })
 
-    # Per-action positive pool
-    positives_by_id: dict[str, list[str]] = {}
-    for entry in raw_catalog:
-        aid = entry["action_id"]
-        params = entry.get("parameters", {})
-        pool = [entry["canonical_nl"]] + list(entry.get("nl_templates", []))
-        augmented = list(pool)
-        for p in pool:
-            augmented.append(_fill_slots(p, params, rng))
-            for _ in range(4):
-                augmented.append(_augment_english(_fill_slots(p, params, rng), rng, noisy=True))
-        positives_by_id[aid] = list(dict.fromkeys(x for x in augmented if x))
-
-    all_ids = list(by_id.keys())
-    triplets: list[dict[str, str]] = []
-    cosine_pairs: list[dict] = []
-
-    for entry in raw_catalog:
-        aid = entry["action_id"]
-        pos_list = positives_by_id[aid]
-        canon = _fill_slots(entry["canonical_nl"], entry.get("parameters", {}), rng)
-        siblings = sibling_map.get(aid, [])
-        same_cat = [o for o in all_ids if o != aid and by_id[o]["category"] == entry["category"]]
-        other_cats = [o for o in all_ids if o != aid and by_id[o]["category"] != entry["category"]]
-
-        # 90 high-signal triplets per action (~28,260 total across 314 actions + 1,200 NLI replay)
-        for _ in range(90):
-            anchor = rng.choice(pos_list)
-            positive = rng.choice(pos_list)
-            if siblings and rng.random() < 0.70:
-                neg_id = rng.choice(siblings)
-            elif same_cat and rng.random() < 0.65:
-                neg_id = rng.choice(same_cat)
-            else:
-                neg_id = rng.choice(other_cats)
-            negative = rng.choice(positives_by_id[neg_id])
-            if anchor != positive and neg_id != aid:
-                triplets.append({"anchor": anchor, "positive": positive, "negative": negative, "intent": aid})
-
-        # Calibrated cosine similarity pairs (36 per action -> ~11,304 pairs)
-        for _ in range(16):
-            cosine_pairs.append({"s1": canon, "s2": rng.choice(pos_list), "score": 0.96})
-        for _ in range(14):
-            neg_pool = siblings or same_cat or other_cats
-            neg_id = rng.choice(neg_pool)
-            cosine_pairs.append({"s1": canon, "s2": rng.choice(positives_by_id[neg_id]), "score": 0.12})
-        for _ in range(6):
-            cosine_pairs.append({"s1": canon, "s2": rng.choice(CHATTER_NEGATIVES), "score": 0.0})
-
-    rng.shuffle(triplets)
-    rng.shuffle(cosine_pairs)
-
     # 60 curated unseen held-out English test queries across all 5 ecosystems & v2 categories
     held_out_eval = [
         {"query": "show mine device ip address", "intent": "net_local_ip_address"},
@@ -298,6 +246,87 @@ def build_dataset(seed: int = 20261127) -> dict:
         missing = [r["intent"] for r in held_out_eval if r["intent"] not in by_id]
         raise ValueError(f"Invalid held_out_eval intents: {missing}")
 
+    # Partition chatter negatives strictly into disjoint train vs held-out eval sets
+    chatter_shuffled = list(CHATTER_NEGATIVES)
+    rng.shuffle(chatter_shuffled)
+    split_idx = max(1, int(len(chatter_shuffled) * 0.7))
+    train_chatter = chatter_shuffled[:split_idx]
+    eval_chatter = chatter_shuffled[split_idx:]
+    if not eval_chatter:
+        raise ValueError("eval_chatter split must be non-empty")
+
+    def _norm(text: str) -> str:
+        return " ".join(text.lower().split())
+
+    eval_forbidden_texts = {_norm(r["query"]) for r in valid_held_out} | {_norm(c) for c in eval_chatter}
+
+    # Per-action positive pool (strictly excluding any held-out eval text)
+    positives_by_id: dict[str, list[str]] = {}
+    for entry in raw_catalog:
+        aid = entry["action_id"]
+        params = entry.get("parameters", {})
+        pool = [entry["canonical_nl"]] + list(entry.get("nl_templates", []))
+        augmented = list(pool)
+        for p in pool:
+            augmented.append(_fill_slots(p, params, rng))
+            for _ in range(4):
+                augmented.append(_augment_english(_fill_slots(p, params, rng), rng, noisy=True))
+        filtered = [x for x in dict.fromkeys(augmented) if x and _norm(x) not in eval_forbidden_texts]
+        positives_by_id[aid] = filtered or [entry["canonical_nl"]]
+
+    all_ids = list(by_id.keys())
+    triplets: list[dict[str, str]] = []
+    cosine_pairs: list[dict] = []
+
+    for entry in raw_catalog:
+        aid = entry["action_id"]
+        pos_list = positives_by_id[aid]
+        canon = _fill_slots(entry["canonical_nl"], entry.get("parameters", {}), rng)
+        if _norm(canon) in eval_forbidden_texts:
+            canon = pos_list[0]
+        siblings = sibling_map.get(aid, [])
+        same_cat = [o for o in all_ids if o != aid and by_id[o]["category"] == entry["category"]]
+        other_cats = [o for o in all_ids if o != aid and by_id[o]["category"] != entry["category"]]
+
+        # 90 high-signal triplets per action (~28,260 total across 314 actions + 1,200 NLI replay)
+        for _ in range(90):
+            anchor = rng.choice(pos_list)
+            positive = rng.choice(pos_list)
+            if siblings and rng.random() < 0.70:
+                neg_id = rng.choice(siblings)
+            elif same_cat and rng.random() < 0.65:
+                neg_id = rng.choice(same_cat)
+            else:
+                neg_id = rng.choice(other_cats)
+            negative = rng.choice(positives_by_id[neg_id])
+            if anchor != positive and neg_id != aid:
+                triplets.append({"anchor": anchor, "positive": positive, "negative": negative, "intent": aid})
+
+        # Calibrated cosine similarity pairs (36 per action -> ~11,304 pairs)
+        for _ in range(16):
+            cosine_pairs.append({"s1": canon, "s2": rng.choice(pos_list), "score": 0.96})
+        for _ in range(14):
+            neg_pool = siblings or same_cat or other_cats
+            neg_id = rng.choice(neg_pool)
+            cosine_pairs.append({"s1": canon, "s2": rng.choice(positives_by_id[neg_id]), "score": 0.12})
+        for _ in range(6):
+            cosine_pairs.append({"s1": canon, "s2": rng.choice(train_chatter), "score": 0.0})
+
+    rng.shuffle(triplets)
+    rng.shuffle(cosine_pairs)
+
+    # Zero-leakage invariant check between training data and held-out eval sets
+    train_texts = (
+        {_norm(t["anchor"]) for t in triplets}
+        | {_norm(t["positive"]) for t in triplets}
+        | {_norm(t["negative"]) for t in triplets}
+        | {_norm(p["s1"]) for p in cosine_pairs}
+        | {_norm(p["s2"]) for p in cosine_pairs}
+    )
+    leaked = train_texts & eval_forbidden_texts
+    if leaked:
+        raise AssertionError(f"BGE train/eval leakage detected ({len(leaked)} overlapping queries): {sorted(leaked)[:5]}")
+
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     (OUT_DIR / "catalog.json").write_text(json.dumps(bge_catalog, indent=2, ensure_ascii=False), encoding="utf-8")
     with (OUT_DIR / "train_triplets.jsonl").open("w", encoding="utf-8") as f:
@@ -307,7 +336,7 @@ def build_dataset(seed: int = 20261127) -> dict:
         for row in cosine_pairs:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
     (OUT_DIR / "eval_cases.json").write_text(
-        json.dumps({"intent_eval": valid_held_out, "chatter_negatives": CHATTER_NEGATIVES}, indent=2),
+        json.dumps({"intent_eval": valid_held_out, "chatter_negatives": eval_chatter}, indent=2),
         encoding="utf-8",
     )
     (OUT_DIR / "dataset-metadata.json").write_text(

@@ -1,0 +1,50 @@
+workflows:
+  macos-arm64-dmg:
+    name: NeuroShell Terminal macOS ARM64 DMG & Runtime
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 16.4
+      node: 22
+      vars:
+        LLAMA_TAG: "b13885"
+        CARGO_TERM_COLOR: "always"
+    cache:
+      cache_paths:
+        - ~/.cargo/registry
+        - ~/.cargo/git
+        - ~/.npm
+    scripts:
+      - name: Setup Rust stable (aarch64-apple-darwin)
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          else
+            rustup toolchain install stable
+            rustup default stable
+          fi
+          rustup target add aarch64-apple-darwin
+          rustc --version
+          cargo --version
+          node --version
+          python3 --version
+      - name: TypeScript check & Rust unit tests
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd desktop
+          npm ci
+          npx tsc --noEmit
+          cd src-tauri
+          cargo test --locked
+      - name: Build self-contained ad-hoc DMG & macOS llama.cpp runtime ZIP
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash scripts/build_macos_dmg.sh
+    artifacts:
+      - dist/macos/NeuroShell-Terminal-*-arm64.dmg
+      - dist/macos/neuroshell-llama-runtime-macos-arm64.zip
+      - dist/macos/SHA256SUMS.macos.txt

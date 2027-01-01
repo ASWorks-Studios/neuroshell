@@ -7,6 +7,7 @@ confidence calibration, learn-from-feedback integration, and
 advanced smart-open resolution (folders, apps, URLs, system shortcuts).
 """
 
+import base64
 import math
 import os
 import platform
@@ -157,9 +158,9 @@ LOCAL_PATTERNS = {
     r"(?:show|view)\s+(?:git\s+)?diff": "git diff",
     r"(?:discard|reset)\s+(?:all\s+)?unstaged\s+changes": "git checkout -- .",
     r"(?:discard|revert)\s+(?:all\s+)?changes": "git restore --staged . && git restore . && git clean -fd",
-    r"(?:clone|git clone)\s+(https?://\S+)": "git clone {0}",
-    r"(?:clone|git clone)\s+([\w.-]+/[\w.-]+)": "git clone https://github.com/{0}.git",
-    r"(?:clone)\s+(\S+)": "git clone {0}",
+    r"(?:clone|git clone)\s+(https?://\S+)": "git clone -- {0}",
+    r"(?:clone|git clone)\s+([\w.-]+/[\w.-]+)": "git clone -- https://github.com/{0}.git",
+    r"(?:clone)\s+(\S+)": "git clone -- {0}",
     r"(?:delete|remove)\s+(?:local\s+)?branch\s+(\S+)": "git branch -D {0}",
     r"(?:delete|remove)\s+remote\s+branch\s+(\S+)": "git push origin --delete {0}",
     r"(?:delete|remove)\s+(?:github\s+)?repo(?:sitory)?\s+([\w.-]+/[\w.-]+)": "gh repo delete {0} --yes",
@@ -249,7 +250,7 @@ LOCAL_PATTERNS = {
     r"(?:change|set)\s+group\s+(?:of\s+)?(\S+)\s+(?:to\s+)?(\S+)": "chgrp {1} {0}",
 
     # ── Archives & compression ──
-    r"(?:create|make)\s+(?:a\s+)?tar(?:ball)?\s+(?:of\s+)?(\S+)": "tar -czf {0}.tar.gz {0}",
+    r"(?:create|make)\s+(?:a\s+)?tar(?:ball)?\s+(?:of\s+)?(\S+)": "tar -czf {0}.tar.gz -- {0}",
     r"(?:extract|untar)\s+(\S+\.tar\.gz)": "tar -xzf {0}",
     r"(?:extract|untar)\s+(\S+\.tar\.bz2)": "tar -xjf {0}",
     r"(?:extract|untar)\s+(\S+\.tar)": "tar -xf {0}",
@@ -357,7 +358,7 @@ LOCAL_PATTERNS = {
     r"(?:benchmark|test)\s+(?:disk\s+)?(?:speed|io|performance)": "dd if=/dev/zero of=testfile bs=1M count=1024 oflag=direct 2>&1; rm -f testfile",
     r"(?:show|list)\s+(?:all\s+)?(?:open\s+)?files?\s+(?:by|for)\s+(?:process\s+)?(\S+)": "lsof -p {0}",
     r"(?:show|find)\s+(?:files?\s+)?(?:modified|changed)\s+(?:in\s+)?(?:the\s+)?(?:last\s+)?(\d+)\s+(?:minutes?|mins?)": "find . -mmin -{0} -type f",
-    r"(?:show|find)\s+(?:files?\s+)?(?:modified|changed)\s+(?:in\s+)?(?:the\s+)?(?:last\s+)?(\d+)\s+(?:hours?)": "find . -mmin -{0}*60 -type f",
+    r"(?:show|find)\s+(?:files?\s+)?(?:modified|changed)\s+(?:in\s+)?(?:the\s+)?(?:last\s+)?(\d+)\s+(?:hours?)": "find . -mmin -$(( {0} * 60 )) -type f",
     r"(?:show|find)\s+(?:files?\s+)?(?:modified|changed)\s+(?:in\s+)?(?:the\s+)?(?:last\s+)?(\d+)\s+(?:days?)": "find . -mtime -{0} -type f",
     r"(?:count)\s+(?:files?\s+in)\s+(\S+)": "find {0} -type f | wc -l",
 
@@ -414,13 +415,13 @@ WINDOWS_OVERRIDES = {
     r"(?:deep\s+)?(?:search|grep|find)\s+(?:for\s+)?(.+?)\s+(?:in\s+)?(?:explorer|file explorer|windows)": 'explorer "search-ms:query={0}"',
     r"(?:show|view)\s+(?:the\s+)?(?:size|sizes)\s+(?:of\s+)?(?:all\s+)?(?:files?|folders?|directories)": "Get-ChildItem -Recurse",
     r"(?:compare|diff)\s+(\S+)\s+(?:and|with|vs)\s+(\S+)": "fc.exe {0} {1}",
-    r"(?:clear|cls)\s+(?:the\s+)?(?:screen|terminal|console)": "cls",
+    r"(?:clear|cls)(?:\s+(?:the\s+)?(?:screen|terminal|console))?": "cls",
 
     # System
     r"(?:show|what(?:'s|\s+is))\s+(?:is\s+)?(?:the\s+)?(?:free\s+)?(?:disk\s+)?space": "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID, VolumeName, @{N='Free(GB)';E={[math]::Round($_.FreeSpace/1GB,2)}}, @{N='Used(GB)';E={[math]::Round(($_.Size-$_.FreeSpace)/1GB,2)}}, @{N='Total(GB)';E={[math]::Round($_.Size/1GB,2)}} | Format-Table -AutoSize",
     r"(?:show|what(?:'s|\s+is))\s+(?:is\s+)?(?:the\s+)?memory\s+usage": "Get-CimInstance Win32_OperatingSystem | Select-Object @{N='TotalGB';E={[math]::Round($_.TotalVisibleMemorySize/1MB,2)}}, @{N='FreeGB';E={[math]::Round($_.FreePhysicalMemory/1MB,2)}} | Format-Table -AutoSize",
     r"(?:find|show|get|what(?:'s|\s+is))\s+(?:is\s+)?(?:the\s+)?(?:(?:my|mine|this)\s+)?(?:(?:device|laptop|pc|computer|machine|local)\s+)*(?:ip|IP)(?:\s+address)?": "ipconfig",
-    r"(?:check|test)\s+(?:the\s+)?(?:internet|network)\s+(?:connection)?": "ping -n 4 8.8.8.8",
+    r"(?:check|test)\s+(?:the\s+)?(?:internet|network|connectivity)(?:\s+connection)?": "ping -n 4 8.8.8.8",
     r"(?:show|list)\s+(?:all\s+)?(?:running\s+)?processes": "Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 25 Name, Id, @{N='Memory(MB)';E={[math]::Round($_.WorkingSet64/1MB,1)}} | Format-Table -AutoSize",
     r"(?:kill|stop)\s+process\s+(\d+)": "taskkill /PID {0} /F",
     r"(?:show|list)\s+(?:all\s+)?environment\s+variables?": "set",
@@ -502,11 +503,11 @@ WINDOWS_OVERRIDES = {
     r"(?:show|check)\s+(?:file\s+)?(?:permissions?|perms?|acl)\s+(?:of\s+)?(\S+)": "Get-Acl {0} | Format-List",
     r"(?:find)\s+(?:all\s+)?(?:world[- ]?writable|everyone)\s+files?": "Get-ChildItem -Recurse -ErrorAction SilentlyContinue | Get-Acl | Where-Object {$_.AccessToString -match 'Everyone'} | Select-Object Path | Format-Table -AutoSize",
 
-    # ── Event logs ──
-    r"(?:show|view)\s+(?:system\s+)?(?:event\s+)?logs?": "Get-EventLog -LogName System -Newest 20 | Format-Table TimeGenerated, EntryType, Source, Message -Wrap",
-    r"(?:show|view)\s+(?:security\s+)?(?:event\s+)?(?:audit\s+)?logs?": "Get-EventLog -LogName Security -Newest 20 | Format-Table TimeGenerated, EntryType, Message -Wrap",
-    r"(?:show|find)\s+(?:failed|bad)\s+(?:login|logon)\s+attempts?": "Get-EventLog -LogName Security -InstanceId 4625 -Newest 20 | Format-Table TimeGenerated, Message -Wrap",
-    r"(?:show|view)\s+(?:application\s+)?error\s+logs?": "Get-EventLog -LogName Application -EntryType Error -Newest 20 | Format-Table TimeGenerated, Source, Message -Wrap",
+    # ── Event logs ── (Get-WinEvent works on both PowerShell 5.1 & pwsh 7)
+    r"(?:show|view)\s+(?:system\s+)?(?:event\s+)?logs?": "Get-WinEvent -LogName System -MaxEvents 20 | Format-Table TimeCreated, LevelDisplayName, ProviderName, Message -Wrap",
+    r"(?:show|view)\s+(?:security\s+)?(?:event\s+)?(?:audit\s+)?logs?": "Get-WinEvent -LogName Security -MaxEvents 20 | Format-Table TimeCreated, LevelDisplayName, Message -Wrap",
+    r"(?:show|find)\s+(?:failed|bad)\s+(?:login|logon)\s+attempts?": "Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625} -MaxEvents 20 | Format-Table TimeCreated, Message -Wrap",
+    r"(?:show|view)\s+(?:application\s+)?error\s+logs?": "Get-WinEvent -FilterHashtable @{LogName='Application';Level=2} -MaxEvents 20 | Format-Table TimeCreated, ProviderName, Message -Wrap",
 
     # ── Scheduled tasks ──
     r"(?:show|list)\s+(?:all\s+)?scheduled\s+tasks?": "schtasks /query /fo TABLE",
@@ -712,11 +713,11 @@ _COMPILED_LOCAL_PATTERNS: dict[str, list[tuple[str, re.Pattern[str], str]]] = {}
 _WINDOWS_INCOMPATIBLE_LOCAL_TEMPLATE = re.compile(
     r"(?:^|[|;&]\s*)(?:lscpu|lspci|lsusb|lsblk|lshw|ss\s+|df\s+|free\s+|ps\s+aux|"
     r"cat\s+|pwd$|wc\s+-|du\s+-|find\s+[./]|grep\s+|awk\s+|sed\s+|tac\s+|cut\s+-|chmod\s+|"
-    r"chown\s+|chgrp\s+|crontab\s+|sudo\s+|who$|last$|zip\s+|unzip\s+|"
+    r"chown\s+|chgrp\s+|crontab\s+|sudo\s+|who$|last$|zip\s+|unzip\s+|cp\s+|mv\s+|ls\s+|"
     r"sha256sum\b|md5sum\b|ifconfig\b|ip\s+|uname\b|lsof\s+|rsync\s+|nohup\s+|"
     r"jobs\s+|iostat\b|iftop\b|dd\s+if=|tcpdump\b|tail\s+-|head\s+-|touch\s+|"
     r"rm\s+-|ls\s+-|kill\s+-9|netstat\s+-tulpn|sort\s+-u|diff\s+|"
-    r":\s*>|uptime$|echo\s+\$SHELL)",
+    r":\s*>|uptime$|echo\s+\$SHELL|clear$)",
     re.I,
 )
 
@@ -814,7 +815,22 @@ class Translator:
             config.default_shell = shell
         clone.context = ContextManager(config)
         clone.context.working_directory = directory
-        clone._smart_open = None
+        # Share cached SmartOpenEngine & PersonalSemanticCache across directory-scoped clones
+        # so Windows Registry App Paths scans & SQLite WAL connections stay warm.
+        if self._smart_open is None:
+            try:
+                from intelligence.smart_open import SmartOpenEngine
+                self._smart_open = SmartOpenEngine()
+            except Exception:
+                self._smart_open = None
+        clone._smart_open = self._smart_open
+        if self._personal_cache is None:
+            try:
+                from intelligence.personal_cache import PersonalSemanticCache
+                self._personal_cache = PersonalSemanticCache()
+            except Exception:
+                self._personal_cache = None
+        clone._personal_cache = self._personal_cache
         if isinstance(screen_entities, list):
             clone._screen_entities = [
                 str(item).strip()[:120]
@@ -1096,11 +1112,16 @@ class Translator:
         llm_cfg = getattr(getattr(self.context, "config", None), "llm", None)
         if llm_cfg is not None and not getattr(llm_cfg, "slm_enabled", True):
             return False
-        if self._native_engine is not None:
-            if not type(self._native_engine).__module__.startswith("intelligence.native_engine"):
+        if self._native_engine is None:
+            try:
+                from intelligence.native_engine import get_native_engine
+                self._native_engine = get_native_engine()
+            except Exception:
                 return False
-            if not (self._native_engine.get_status() or {}).get("ready"):
-                return False
+        if not type(self._native_engine).__module__.startswith("intelligence.native_engine"):
+            return False
+        if not (self._native_engine.get_status() or {}).get("ready"):
+            return False
         return True
 
     def _try_local_slm(self, user_input: str) -> TranslationResult | None:
@@ -1309,6 +1330,17 @@ class Translator:
                 query, re.I,
             )
             if not match:
+                # Never hijack metadata/time/package queries (`find files modified in the last 3 hours`,
+                # `search python in winget`, `find *.py in src`) — let local/Tier-1/SLM resolve them.
+                if re.search(
+                    r"\bin\s+(?:the\s+)?(?:last|past|previous)\s+\d+\s*(?:s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?|w|weeks?)\b"
+                    r"|\bin\s+(?:winget|choco|scoop|apt|brew|pip|npm|cargo|docker|git|github)\b"
+                    r"|\b(?:find|search)\s+\*?\.[a-z0-9]{1,6}\s+in\b"
+                    r"|\bfiles?\s+(?:modified|changed|created|updated|accessed)\s+in\b",
+                    query,
+                    re.I,
+                ):
+                    return None
                 if re.match(r"(?:find|search|grep)\s+.+\s+in\s+", query, re.I):
                     return rejected("Specify one literal search directory; quote a directory containing spaces.")
                 return None
@@ -1429,6 +1461,9 @@ class Translator:
             try:
                 if any(self._has_unsafe_local_chars(g) for g in m.groups() if g):
                     return rejected("Use literal arguments without shell control syntax.")
+                allow_leading_dash = p_str.startswith("(?:calculate|calc|math)")
+                if not allow_leading_dash and any(g.lstrip().startswith("-") for g in m.groups() if g):
+                    return rejected("Positional arguments must not start with '-' (option injection blocked).")
                 command = render_pattern(tpl, m.groups(), dialect)
             except ValueError as exc:
                 return rejected(exc)
@@ -1464,8 +1499,8 @@ class Translator:
                     "Remove-", "Compress-", "Expand-", "Test-", "Select-",
                     "(Get-", "(Select-", "while(", "$", "[math]::",
                 )):
-                    escaped = command.replace('"', '\\"')
-                    command = f'powershell -NoProfile -Command "{escaped}"'
+                    encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
+                    command = f"powershell -NoProfile -EncodedCommand {encoded}"
             return TranslationResult(
                 command=command,
                 confidence=self.CONFIDENCE_LOCAL,
@@ -1545,15 +1580,15 @@ class Translator:
             (r"stage\s+all(?:\s+(?:files?|changes))?\s*$", lambda g: "git add -A"),
             (r"(?:kill|stop|end)\s+(?:the\s+)?process\s+(\d+)", lambda g: self._build_cmd(["taskkill", "/PID", g[0], "/F"]) if is_windows else self._build_cmd(["kill", g[0]])),
             (r"(?:kill|stop|end)\s+(?:the\s+)?process\s+([A-Za-z0-9_.-]+)", lambda g: self._build_cmd(["taskkill", "/IM", g[0] if "." in g[0] else f"{g[0]}.exe", "/F"]) if is_windows else self._build_cmd(["pkill", g[0]])),
-            (r"(?:create|make)\s+(?:a\s+)?tar(?:ball)?\s+(?:of\s+)?(?:\"([^\"]+)\"|'([^']+)'|(\S+))", lambda g: (lambda target: self._build_cmd(["tar", "-czf", f"{target}.tar.gz", target]))(next((v for v in g if v), ""))),
+            (r"(?:create|make)\s+(?:a\s+)?tar(?:ball)?\s+(?:of\s+)?(?:\"([^\"]+)\"|'([^']+)'|(\S+))", lambda g: (lambda target: self._build_cmd(["tar", "-czf", f"{target}.tar.gz", "--", target]))(next((v for v in g if v), ""))),
             (r"install\s+(?:package\s+)?(\S+)(?:\s+(?:with|using)\s+pip)?", lambda g: self._build_cmd(["pip", "install", g[0]])),
             (r"uninstall\s+(?:package\s+)?(\S+)", lambda g: self._build_cmd(["pip", "uninstall", g[0]])),
             (r"(?:stop|halt)\s+(?:docker\s+)?container\s+(\S+)", lambda g: self._build_cmd(["docker", "stop", g[0]])),
             (r"(?:start|run)\s+(?:docker\s+)?container\s+(\S+)", lambda g: self._build_cmd(["docker", "start", g[0]])),
             # GitHub clone with owner/repo shorthand
-            (r"(?:clone|git\s+clone)\s+([\w.-]+/[\w.-]+)", lambda g: self._build_cmd(["git", "clone", f"https://github.com/{g[0]}.git"])),
+            (r"(?:clone|git\s+clone)\s+([\w.-]+/[\w.-]+)", lambda g: self._build_cmd(["git", "clone", "--", f"https://github.com/{g[0]}.git"])),
             # GitHub clone with full URL
-            (r"(?:clone|git\s+clone)\s+(https?://\S+)", lambda g: self._build_cmd(["git", "clone", g[0]])),
+            (r"(?:clone|git\s+clone)\s+(https?://\S+)", lambda g: self._build_cmd(["git", "clone", "--", g[0]])),
             # GitHub profile dynamic resolution
             (r"(?:show|open|view|display)\s+(?:mine|my)\s+github\s+profile\s*$", lambda g: self._build_github_profile_cmd(is_windows)),
             # GitHub organizations discovery (`show my github orgs`, `list my organizations`)
@@ -1592,6 +1627,9 @@ class Translator:
 
             groups = tuple((g or "").strip() for g in match.groups())
             if any(self._has_unsafe_local_chars(g) for g in groups if g):
+                continue
+            is_commit_msg = pattern.startswith("(?:commit")
+            if not is_commit_msg and any(g.startswith("-") for g in groups if g):
                 continue
 
             try:
@@ -1682,7 +1720,6 @@ class Translator:
     def _try_grounded_workflow_intent(self, user_input: str) -> TranslationResult | None:
         from pathlib import Path
         dialect = self._shell()
-        is_windows = platform.system() == "Windows" or dialect in {"powershell", "pwsh", "cmd"}
         cwd = getattr(self.context, "working_directory", None)
 
         def ok(cmd: str, expl: str, conf: float = 0.96) -> TranslationResult:
@@ -1700,14 +1737,33 @@ class Translator:
                 ),
             )
 
-        # 1. Exact Top-N largest files (never drop explicit count)
+        # Math expression fast path: convert caret `^` to Python exponent `**` (so 2^10 == 1024, not XOR 8)
+        math_m = re.fullmatch(r"(?:calculate|calc|math)\s+([\d\s+\-*/().%^]+)", user_input, re.I)
+        if math_m:
+            expr = math_m.group(1).strip().replace("^", "**")
+            if re.fullmatch(r"[\d\s+\-*/().%]+", expr):
+                return ok(f'python -c "print({expr})"', f"Calculate {math_m.group(1).strip()}")
+
+        # PowerShell database restore using pipeline instead of reserved `<` redirection
+        if dialect in {"powershell", "pwsh"}:
+            pg_rest = re.fullmatch(r"restore\s+(?:database\s+)?([A-Za-z0-9_.-]+)\s+(?:from\s+)?([A-Za-z0-9_.:\\/\"'-]+)", user_input, re.I)
+            if pg_rest:
+                db, src = pg_rest.group(1), pg_rest.group(2).strip("\"'")
+                return ok(f"Get-Content -Raw -LiteralPath {quote_argument(src, dialect)} | psql {db}", f"Restore database {db} from {src}")
+            if re.fullmatch(r"(?:activate|enable)\s+(?:the\s+)?(?:python\s+)?(?:venv|virtual\s*env(?:ironment)?)", user_input, re.I):
+                return ok(
+                    "if (Test-Path .venv\\Scripts\\Activate.ps1) { . .venv\\Scripts\\Activate.ps1 } elseif (Test-Path venv\\Scripts\\Activate.ps1) { . venv\\Scripts\\Activate.ps1 } else { Write-Host 'No .venv/venv found' }",
+                    "Activate local Python virtual environment",
+                )
+
+        # 1. Exact Top-N largest files (accept both "top 5 largest files" and "5 largest files")
         top_m = re.fullmatch(
-            r"(?:show|find|list|get)\s+(?:the\s+)?(?:top|largest|biggest)\s+(\d+)\s+(?:largest\s+|biggest\s+)?files?",
+            r"(?:show|find|list|get)\s+(?:the\s+)?(?:(?:top|largest|biggest)\s+(\d+)(?:\s+(?:largest|biggest))?|(\d+)\s+(?:largest|biggest))\s+files?",
             user_input,
             re.I,
         )
         if top_m:
-            n = max(1, min(200, int(top_m.group(1))))
+            n = max(1, min(200, int(top_m.group(1) or top_m.group(2))))
             if dialect in {"powershell", "pwsh"}:
                 cmd = (
                     f"Get-ChildItem -Recurse -File -ErrorAction SilentlyContinue | "
@@ -1745,7 +1801,7 @@ class Translator:
             owner = raw_owner
             try:
                 from operations.github_access import GitHubIdentityResolver
-                gh_id = GitHubIdentityResolver.resolve(getattr(self.context, "working_directory", None))
+                gh_id = GitHubIdentityResolver.resolve_nonblocking(getattr(self.context, "working_directory", None))
                 resolved_owner = GitHubIdentityResolver.resolve_owner(raw_owner, identity=gh_id)
                 if resolved_owner:
                     owner = resolved_owner
@@ -2281,7 +2337,10 @@ Return JSON:
 
         if self.swarm is None:
             try:
-                from neuroshell.intelligence.swarm import SwarmOrchestrator
+                try:
+                    from intelligence.swarm import SwarmOrchestrator
+                except ImportError:
+                    from neuroshell.intelligence.swarm import SwarmOrchestrator
                 self.swarm = SwarmOrchestrator(self.llm, self.context)
             except Exception:
                 pass
@@ -2349,8 +2408,8 @@ Return JSON:
             directory = getattr(self.context, "working_directory", None) or os.getcwd()
             shell = getattr(getattr(self.context, "config", None), "default_shell", "")
             records = self.history.search_commands(user_input, limit=5)
-            # Fall back to recent scan if FTS5 query syntax rejected punctuation/operators
-            if not any(r.original_nl == user_input for r in records):
+            # Only fall back to recent scan when FTS5 punctuation/operators could miss an exact match
+            if not any(r.original_nl == user_input for r in records) and re.search(r"[^A-Za-z0-9\s]", user_input):
                 records = self.history.get_recent(limit=30)
             for record in records:
                 if (record.original_nl == user_input and record.cwd == directory and record.shell == shell):

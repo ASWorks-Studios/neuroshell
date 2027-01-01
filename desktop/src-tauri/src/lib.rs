@@ -16,19 +16,21 @@ use tauri::{AppHandle, Manager, RunEvent, State};
 use telemetry::{kill_process_by_pid, read_git_branch, TelemetryMonitor, TelemetrySnapshot};
 
 struct AppState {
-    pty: PtyManager,
+    pty: Arc<PtyManager>,
     telemetry: TelemetryMonitor,
-    builtins: BuiltinEngine,
+    builtins: Arc<BuiltinEngine>,
     bootstrap: Arc<ModelBootstrapManager>,
 }
 
 #[tauri::command]
-fn list_shell_profiles() -> Vec<ShellProfile> {
-    available_profiles()
+async fn list_shell_profiles() -> Vec<ShellProfile> {
+    tauri::async_runtime::spawn_blocking(available_profiles)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-fn spawn_pty(
+async fn spawn_pty(
     app: AppHandle,
     state: State<'_, AppState>,
     shell_id: String,
@@ -37,7 +39,10 @@ fn spawn_pty(
     rows: u16,
     session_id: Option<String>,
 ) -> Result<SpawnedPtyInfo, String> {
-    state.pty.spawn(app, shell_id, cwd, cols, rows, session_id)
+    let pty = Arc::clone(&state.pty);
+    tauri::async_runtime::spawn_blocking(move || pty.spawn(app, shell_id, cwd, cols, rows, session_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -46,13 +51,16 @@ fn write_pty(state: State<'_, AppState>, session_id: String, data: String) -> Re
 }
 
 #[tauri::command]
-fn resize_pty(
+async fn resize_pty(
     state: State<'_, AppState>,
     session_id: String,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    state.pty.resize(&session_id, cols, rows)
+    let pty = Arc::clone(&state.pty);
+    tauri::async_runtime::spawn_blocking(move || pty.resize(&session_id, cols, rows))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -76,13 +84,17 @@ fn get_telemetry_snapshot(state: State<'_, AppState>) -> TelemetrySnapshot {
 }
 
 #[tauri::command]
-fn kill_process(pid: u32) -> Result<(), String> {
-    kill_process_by_pid(pid)
+async fn kill_process(pid: u32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || kill_process_by_pid(pid))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_git_branch(cwd: String) -> String {
-    read_git_branch(&cwd)
+async fn get_git_branch(cwd: String) -> String {
+    tauri::async_runtime::spawn_blocking(move || read_git_branch(&cwd))
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -193,28 +205,38 @@ async fn ipc_record_translation(
 }
 
 #[tauri::command]
-async fn ipc_slash(command: String, cwd: String) -> Result<SlashResponseDto, String> {
-    tauri::async_runtime::spawn_blocking(move || ipc_bridge::execute_slash(&command, &cwd))
+async fn ipc_slash(command: String, cwd: String, shell: Option<String>) -> Result<SlashResponseDto, String> {
+    let sh = shell.unwrap_or_else(|| "powershell".into());
+    tauri::async_runtime::spawn_blocking(move || ipc_bridge::execute_slash(&command, &cwd, &sh))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn execute_builtin(
+async fn execute_builtin(
     state: State<'_, AppState>,
     input: String,
     cwd: String,
     shell_id: String,
     session_id: Option<String>,
-) -> BuiltinExecResult {
+) -> Result<BuiltinExecResult, String> {
     let snapshot = state.telemetry.latest();
-    state
-        .builtins
-        .execute(&input, &cwd, &shell_id, session_id.as_deref(), &snapshot)
+    let builtins = Arc::clone(&state.builtins);
+    tauri::async_runtime::spawn_blocking(move || {
+        builtins.execute(&input, &cwd, &shell_id, session_id.as_deref(), &snapshot)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn read_clipboard() -> Result<String, String> {
+async fn read_clipboard() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(read_clipboard_sync)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn read_clipboard_sync() -> Result<String, String> {
     #[cfg(windows)]
     {
         use std::ptr::null_mut;
@@ -224,9 +246,6 @@ fn read_clipboard() -> Result<String, String> {
         use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
         const CF_UNICODETEXT: u32 = 13;
-        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
-            return Ok(String::new());
-        }
 
         struct ClipboardGuard;
         impl Drop for ClipboardGuard {
@@ -250,6 +269,9 @@ fn read_clipboard() -> Result<String, String> {
         }
         let _guard = ClipboardGuard;
 
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
+            return Ok(String::new());
+        }
         let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
         if handle.is_null() {
             return Ok(String::new());
@@ -268,18 +290,62 @@ fn read_clipboard() -> Result<String, String> {
             String::new()
         };
         unsafe {
-            GlobalUnlock(handle);
+            let _ = GlobalUnlock(handle);
         }
         Ok(text)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/bin/pbpaste")
+            .output()
+            .map_err(|e| format!("pbpaste failed: {e}"))?;
+        if !out.status.success() {
+            return Err("pbpaste returned non-zero status".into());
+        }
+        return String::from_utf8(out.stdout)
+            .map_err(|e| format!("Clipboard UTF-8 decode failed: {e}"));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let has_wayland = std::env::var("WAYLAND_DISPLAY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let candidates: &[(&str, &[&str])] = if has_wayland {
+            &[
+                ("wl-paste", &["--no-newline"]),
+                ("xclip", &["-selection", "clipboard", "-o"]),
+                ("xsel", &["--clipboard", "--output"]),
+            ]
+        } else {
+            &[
+                ("xclip", &["-selection", "clipboard", "-o"]),
+                ("xsel", &["--clipboard", "--output"]),
+                ("wl-paste", &["--no-newline"]),
+            ]
+        };
+        for (bin, args) in candidates {
+            if let Ok(out) = std::process::Command::new(bin).args(*args).output() {
+                if out.status.success() {
+                    return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+                }
+            }
+        }
+        Err("Install wl-clipboard, xclip, or xsel for native Linux clipboard support".into())
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         Err("Native clipboard unavailable on this platform".into())
     }
 }
 
 #[tauri::command]
-fn write_clipboard(text: String) -> Result<(), String> {
+async fn write_clipboard(text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || write_clipboard_sync(&text))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn write_clipboard_sync(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::ptr::null_mut;
@@ -311,7 +377,7 @@ fn write_clipboard(text: String) -> Result<(), String> {
         }
         unsafe {
             std::ptr::copy_nonoverlapping(wide.as_ptr(), dst as *mut u16, wide.len());
-            GlobalUnlock(hmem);
+            let _ = GlobalUnlock(hmem);
         }
 
         struct ClipboardGuard;
@@ -340,7 +406,10 @@ fn write_clipboard(text: String) -> Result<(), String> {
         let _guard = ClipboardGuard;
 
         unsafe {
-            EmptyClipboard();
+            if EmptyClipboard() == 0 {
+                GlobalFree(hmem);
+                return Err("EmptyClipboard failed".into());
+            }
             let set_res = SetClipboardData(CF_UNICODETEXT, hmem);
             if set_res.is_null() {
                 GlobalFree(hmem);
@@ -349,7 +418,66 @@ fn write_clipboard(text: String) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/usr/bin/pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("pbcopy failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("pbcopy stdin write failed: {e}"))?;
+        }
+        let status = child.wait().map_err(|e| format!("pbcopy wait failed: {e}"))?;
+        if !status.success() {
+            return Err("pbcopy returned non-zero status".into());
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let has_wayland = std::env::var("WAYLAND_DISPLAY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let candidates: &[(&str, &[&str])] = if has_wayland {
+            &[
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard", "-i"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        } else {
+            &[
+                ("xclip", &["-selection", "clipboard", "-i"]),
+                ("xsel", &["--clipboard", "--input"]),
+                ("wl-copy", &[]),
+            ]
+        };
+        for (bin, args) in candidates {
+            if let Ok(mut child) = Command::new(bin)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if let Ok(status) = child.wait() {
+                    if status.success() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err("Install wl-clipboard, xclip, or xsel for native Linux clipboard support".into())
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = text;
         Err("Native clipboard unavailable on this platform".into())
@@ -377,9 +505,9 @@ fn get_maximized_frame_inset() -> u32 {
 
 pub fn run() {
     let state = AppState {
-        pty: PtyManager::default(),
+        pty: Arc::new(PtyManager::default()),
         telemetry: TelemetryMonitor::default(),
-        builtins: BuiltinEngine::default(),
+        builtins: Arc::new(BuiltinEngine::default()),
         bootstrap: Arc::new(ModelBootstrapManager::default()),
     };
 
@@ -428,6 +556,7 @@ pub fn run() {
             let state = app_handle.state::<AppState>();
             state.bootstrap.cancel_active_download();
             state.pty.kill_all();
+            ipc_bridge::shutdown_daemon();
         }
     });
 }

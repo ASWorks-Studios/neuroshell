@@ -38,6 +38,15 @@ def _windows_cmd_to_powershell(cmd: str) -> str:
     if stripped.startswith("del /f /q "):
         target = stripped[len("del /f /q "):].strip().strip('"')
         return f"Remove-Item -LiteralPath '{target}' -Recurse -Force"
+    if stripped.lower().startswith("rmdir /s /q "):
+        target = stripped[len("rmdir /s /q "):].strip().strip('"')
+        return f"Remove-Item -LiteralPath '{target}' -Recurse -Force"
+    m_tk = re.fullmatch(r"taskkill\s+/IM\s+([^\s/]+)\s+/F", stripped, flags=re.I)
+    if m_tk:
+        proc = m_tk.group(1)
+        if "." not in proc:
+            proc = f"{proc}.exe"
+        return f"taskkill /IM {proc} /F"
     if stripped.startswith("wmic logicaldisk"):
         return (
             "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | "
@@ -60,8 +69,6 @@ def _resolve_platform_cmd(entry: tuple, shell: str | None = None) -> tuple[str, 
     if shell:
         if dialect in {"powershell", "pwsh", "cmd"}:
             sys_name = "Windows"
-        elif dialect == "zsh":
-            sys_name = "Darwin"
         elif sys_name == "Windows":
             sys_name = "Linux"
     if sys_name == "Windows":
@@ -109,6 +116,7 @@ class PhraseDictionary:
         self._idf: list[float] = []
         self._postings: dict[int, list[tuple[int, float]]] = {}
         self._exact: dict[str, int] = {}
+        self._exact_built = False
         self._built = False
         self._lock = threading.Lock()
 
@@ -116,12 +124,24 @@ class PhraseDictionary:
     def _key(text: str) -> str:
         return " ".join(text.casefold().split())
 
-    def load(self):
+    def _load_exact(self):
         with self._lock:
-            if self._built:
+            if self._exact_built:
                 return
             from intelligence._phrase_data import PHRASES
             self._phrases = PHRASES
+            exact: dict[str, int] = {}
+            for index, entry in enumerate(self._phrases):
+                if "{}" not in entry[0]:
+                    exact.setdefault(self._key(entry[0]), index)
+            self._exact = exact
+            self._exact_built = True
+
+    def load(self):
+        self._load_exact()
+        with self._lock:
+            if self._built:
+                return
             self._build_index()
 
     def _build_index(self):
@@ -164,7 +184,10 @@ class PhraseDictionary:
 
     def translate(self, query: str, threshold: float = 0.35, *, exact_only: bool = False,
                   shell: str | None = None) -> dict | None:
-        if not self._built:
+        if exact_only:
+            if not self._exact_built:
+                self._load_exact()
+        elif not self._built:
             self.load()
         exact_index = self._exact.get(self._key(query))
         if exact_index is not None:
@@ -181,6 +204,9 @@ class PhraseDictionary:
             if len(query_words) > 1 and len(query_words & matched_words) / len(query_words) < .5:
                 return None
         english, command = _resolve_platform_cmd(self._phrases[index], shell)
+        # Never leak bare internal REPL stubs into raw shells.
+        if command.strip() in {"repos", "audit", "read README.md"}:
+            return None
         return {"command": command, "english": english, "confidence": round(min(1.0, score), 3),
                 "source": "offline-dictionary"}
 

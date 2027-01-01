@@ -90,21 +90,114 @@ public:
 
     // ── shell-syntax helpers (public: unit-tested directly) ──
 
-    // Split a command line into pipeline/sequence segments on | ; && ||
-    // (quote- and escape-aware; redirection stays inside its segment).
-    static std::vector<std::string> SplitSegments(const std::string& cmd) {
+    // Split a command line into pipeline/sequence segments on | ; && || & \r \n
+    // plus embedded command substitutions $(...) and `...`
+    // (quote- and consecutive-backslash escape-aware; redirections like 2>&1 / &>
+    // stay inside their segment).
+    static std::vector<std::string> SplitSegments(const std::string& cmd, int depth = 0) {
         std::vector<std::string> out;
+        std::vector<std::string> subsegments;
         std::string cur;
         char quote = 0;
+        bool escaped_in_dq = false;
+
+        auto extract_dollar_subst = [&](size_t& idx) {
+            // idx points at '$', idx + 1 is '('.
+            size_t start = idx + 2;
+            int paren_depth = 1;
+            char sub_q = 0;
+            bool sub_esc = false;
+            size_t j = start;
+            for (; j < cmd.size(); ++j) {
+                char sc = cmd[j];
+                if (sub_q == '\'') {
+                    if (sc == '\'') sub_q = 0;
+                    continue;
+                }
+                if (sub_q == '"') {
+                    if (sub_esc) { sub_esc = false; continue; }
+                    if (sc == '\\') { sub_esc = true; continue; }
+                    if (sc == '"') { sub_q = 0; }
+                    continue;
+                }
+                if (sub_esc) { sub_esc = false; continue; }
+                if (sc == '\\') { sub_esc = true; continue; }
+                if (sc == '\'' || sc == '"') { sub_q = sc; continue; }
+                if (sc == '(') { ++paren_depth; continue; }
+                if (sc == ')') {
+                    --paren_depth;
+                    if (paren_depth == 0) break;
+                }
+            }
+            std::string inner = cmd.substr(start, j - start);
+            size_t end_idx = (j < cmd.size()) ? j : (cmd.size() - 1);
+            cur.append(cmd, idx, end_idx - idx + 1);
+            idx = end_idx;
+            if (depth < 8 && !Trim(inner).empty()) {
+                auto nested = SplitSegments(inner, depth + 1);
+                for (auto& seg : nested) subsegments.push_back(std::move(seg));
+            }
+        };
+
+        auto extract_backtick_subst = [&](size_t& idx) {
+            // idx points at opening '`'.
+            size_t start = idx + 1;
+            bool sub_esc = false;
+            size_t j = start;
+            for (; j < cmd.size(); ++j) {
+                char sc = cmd[j];
+                if (sub_esc) { sub_esc = false; continue; }
+                if (sc == '\\') { sub_esc = true; continue; }
+                if (sc == '`') break;
+            }
+            std::string inner = cmd.substr(start, j - start);
+            size_t end_idx = (j < cmd.size()) ? j : (cmd.size() - 1);
+            cur.append(cmd, idx, end_idx - idx + 1);
+            idx = end_idx;
+            if (depth < 8 && !Trim(inner).empty()) {
+                auto nested = SplitSegments(inner, depth + 1);
+                for (auto& seg : nested) subsegments.push_back(std::move(seg));
+            }
+        };
+
         for (size_t i = 0; i < cmd.size(); ++i) {
             char c = cmd[i];
-            if (quote) {
+            if (quote == '\'') {
+                // Single-quoted strings are strictly literal in POSIX sh/bash/zsh.
                 cur += c;
-                if (c == quote && (quote != '"' || i == 0 || cmd[i - 1] != '\\')) quote = 0;
+                if (c == '\'') quote = 0;
+                continue;
+            }
+            if (quote == '"') {
+                if (escaped_in_dq) {
+                    cur += c;
+                    escaped_in_dq = false;
+                    continue;
+                }
+                if (c == '\\') {
+                    cur += c;
+                    escaped_in_dq = true;
+                    continue;
+                }
+                if (c == '"') {
+                    cur += c;
+                    quote = 0;
+                    continue;
+                }
+                if (c == '$' && i + 1 < cmd.size() && cmd[i + 1] == '(') {
+                    extract_dollar_subst(i);
+                    continue;
+                }
+                if (c == '`') {
+                    extract_backtick_subst(i);
+                    continue;
+                }
+                cur += c;
                 continue;
             }
             if (c == '\'' || c == '"') {
                 quote = c;
+                escaped_in_dq = false;
                 cur += c;
                 continue;
             }
@@ -113,14 +206,27 @@ public:
                 cur += cmd[++i];
                 continue;
             }
+            if (c == '$' && i + 1 < cmd.size() && cmd[i + 1] == '(') {
+                extract_dollar_subst(i);
+                continue;
+            }
+            if (c == '`') {
+                extract_backtick_subst(i);
+                continue;
+            }
             bool split = false;
-            if (c == ';') split = true;
-            else if (c == '|') {
+            if (c == ';' || c == '\n' || c == '\r') {
+                split = true;
+            } else if (c == '|') {
                 split = true;
                 if (i + 1 < cmd.size() && cmd[i + 1] == '|') ++i;
-            } else if (c == '&' && i + 1 < cmd.size() && cmd[i + 1] == '&') {
-                split = true;
-                ++i;
+            } else if (c == '&') {
+                bool prev_redir = (i > 0 && (cmd[i - 1] == '>' || cmd[i - 1] == '<'));
+                bool next_redir = (i + 1 < cmd.size() && cmd[i + 1] == '>');
+                if (!prev_redir && !next_redir) {
+                    split = true;
+                    if (i + 1 < cmd.size() && cmd[i + 1] == '&') ++i;
+                }
             }
             if (split) {
                 if (!Trim(cur).empty()) out.push_back(Trim(cur));
@@ -130,6 +236,9 @@ public:
             }
         }
         if (!Trim(cur).empty()) out.push_back(Trim(cur));
+        for (auto& seg : subsegments) {
+            if (!Trim(seg).empty()) out.push_back(std::move(seg));
+        }
         return out;
     }
 

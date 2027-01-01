@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from __version__ import __version__ as CURRENT_VERSION
 from scripts import build_windows_msi as msi
 from scripts.install_runtime import verify_bundle
 from tests.test_release_integrity import bundle as bundle
@@ -16,10 +17,10 @@ from tests.test_release_integrity import bundle as bundle
 
 def test_render_wxs_contains_exact_inventory_and_escaped_paths(bundle, tmp_path):
     host = bundle / ('NeuroShell.exe' if os.name == 'nt' else 'neuroshell-host')
-    wxs = msi.render_wxs(host, tmp_path / 'installer.wxs', '5.18.0')
+    wxs = msi.render_wxs(host, tmp_path / 'installer.wxs', CURRENT_VERSION)
     xml = ET.parse(wxs)
     package = xml.find('{*}Package')
-    assert package.attrib['Version'] == '5.18.0'
+    assert package.attrib['Version'] == CURRENT_VERSION
     sources = {Path(node.attrib['Source']) for node in xml.findall('.//{*}File')}
     expected = {bundle / name for name in verify_bundle(bundle)} | {bundle / 'bundle-files.json'}
     assert sources == expected
@@ -36,7 +37,7 @@ def test_msi_rejects_invalid_or_mismatched_version(bundle, tmp_path, version):
 def test_msi_never_harvests_its_output_directory(bundle):
     host = bundle / ('NeuroShell.exe' if os.name == 'nt' else 'neuroshell-host')
     with pytest.raises(ValueError, match='outside'):
-        msi.render_wxs(host, bundle / 'out.wxs', '5.18.0')
+        msi.render_wxs(host, bundle / 'out.wxs', CURRENT_VERSION)
 
 
 def test_rtf_unicode_and_control_characters_are_encoded():
@@ -64,7 +65,7 @@ def test_existing_msi_is_preserved(bundle, tmp_path, monkeypatch):
     monkeypatch.setattr(msi.shutil, 'which', lambda _: 'wix')
     out = tmp_path / 'msi'
     out.mkdir()
-    previous = out / 'NeuroShell-windows-x64-5.18.0.msi'
+    previous = out / f'NeuroShell-windows-x64-{CURRENT_VERSION}.msi'
     previous.write_bytes(b'previous')
     run = Mock()
     monkeypatch.setattr(msi.subprocess, 'run', run)
@@ -113,7 +114,7 @@ def test_wix_concurrent_publication_is_not_overwritten(bundle, tmp_path, monkeyp
     monkeypatch.setattr(msi.shutil, 'which', lambda _: 'wix')
     host = bundle / ('NeuroShell.exe' if os.name == 'nt' else 'neuroshell-host')
     out = tmp_path / 'msi'
-    winner = out / 'NeuroShell-windows-x64-5.18.0.msi'
+    winner = out / f'NeuroShell-windows-x64-{CURRENT_VERSION}.msi'
 
     def compile_and_publish_other(command, **kwargs):
         Path(command[command.index('-o') + 1]).write_bytes(b'losing candidate')

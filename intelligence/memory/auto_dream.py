@@ -129,13 +129,26 @@ class AutoDreamDaemon:
             + "\n".join(transcript)
         )
 
+        def _requeue_turns() -> None:
+            try:
+                with open(self.queue_file, "a", encoding="utf-8") as f:
+                    for item in queue:
+                        f.write(json.dumps(item) + "\n")
+            except Exception:
+                pass
+
         try:
             summary = self.llm.generate(prompt, "You are a data compression AI.")
+            summary_text = ""
+            if summary is not None:
+                raw_text = getattr(summary, "text", summary)
+                if isinstance(raw_text, str):
+                    summary_text = raw_text.strip()
 
-            if summary and summary.text:
+            if summary_text:
                 with open(self.long_term_file, "a", encoding="utf-8") as f:
                     f.write(f"\n### AutoDream Consolidation - {time.ctime()}\n")
-                    f.write(summary.text.strip() + "\n")
+                    f.write(summary_text + "\n")
 
                 if self.ui_callback:
                     self.ui_callback("AutoDream active: 🧠 Memory compressed.")
@@ -144,17 +157,15 @@ class AutoDreamDaemon:
                     if self.ui_callback:
                         self.ui_callback("AutoDream delegating to MagicDocs structural scan...")
                     self.magic_docs.update_magic_doc("\n".join(transcript), ui_callback=self.ui_callback)
+            else:
+                # Preserve queued turns when LLM returns empty/None output
+                _requeue_turns()
 
         except Exception as e:
             if self.ui_callback:
                 self.ui_callback(f"AutoDream processing error: {e}")
             # Requeue turns to prevent permanent data loss
-            try:
-                with open(self.queue_file, "a", encoding="utf-8") as f:
-                    for item in queue:
-                        f.write(json.dumps(item) + "\n")
-            except Exception:
-                pass
+            _requeue_turns()
         finally:
             if proc_file:
                 try:

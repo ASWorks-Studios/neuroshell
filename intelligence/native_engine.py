@@ -859,6 +859,21 @@ class NativeEngine:
             if file_match.group(3) is None or file_val.lower() not in _SLOT_STOPWORDS:
                 slots["file"] = file_val
         if "file" not in slots:
+            # Capture multi-word filenames containing spaces (e.g. "count lines in my file.txt" -> "my file.txt")
+            multi_m = re.search(
+                r"\b(?:in|of|read|open|view|show|display|delete|remove|cat|type|head|tail|count\s+lines?\s+in)\s+"
+                r"(?:the\s+)?(?:file\s+)?([A-Za-z0-9_.\- ]+\.[A-Za-z0-9]{1,8})(?=$|[\s,;:?])",
+                text,
+                re.I,
+            )
+            if multi_m:
+                cand = multi_m.group(1).strip()
+                # Drop leading filler words like "my " only when the token isn't itself a multi-word path phrase
+                # Wait: preserve "my file.txt" cleanly while trimming preposition residue like "the report.pdf" -> "report.pdf"
+                cand = re.sub(r"^(?:the|this|a|an)\s+", "", cand, flags=re.I).strip()
+                if cand.lower().endswith(_NON_DOMAIN_EXTS):
+                    slots["file"] = cand
+        if "file" not in slots:
             for raw_tok in text.split():
                 tok = raw_tok.strip("\"'()[]{},;:")
                 if not tok or tok.lower().startswith(("http://", "https://")):

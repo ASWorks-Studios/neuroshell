@@ -23,7 +23,10 @@
     #define WIN32_LEAN_AND_MEAN
     #endif
     #include <windows.h>
+    #include <aclapi.h>
+    #pragma comment(lib, "advapi32.lib")
 #else
+    #include <sys/types.h>
     #include <sys/socket.h>
     #include <sys/stat.h>
     #include <sys/un.h>
@@ -343,6 +346,53 @@ private:
         isConnected = false;
     }
 
+#if defined(_WIN32)
+    static bool VerifyPipeOwner(HANDLE pipe) {
+        PSID pipeOwnerSid = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                            &pipeOwnerSid, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS ||
+            !pipeOwnerSid) {
+            if (sd) LocalFree(sd);
+            return false;
+        }
+
+        bool matched = false;
+        HANDLE hToken = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+            DWORD needed = 0;
+            GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+            if (needed > 0) {
+                std::vector<BYTE> userBuf(needed);
+                if (GetTokenInformation(hToken, TokenUser, userBuf.data(), needed, &needed)) {
+                    auto* tu = reinterpret_cast<TOKEN_USER*>(userBuf.data());
+                    if (tu->User.Sid && EqualSid(pipeOwnerSid, tu->User.Sid)) {
+                        matched = true;
+                    }
+                }
+            }
+            if (!matched) {
+                // When both client and server run elevated under UAC, newly created
+                // kernel objects default to the token's TokenOwner (Administrators).
+                DWORD ownerNeeded = 0;
+                GetTokenInformation(hToken, TokenOwner, nullptr, 0, &ownerNeeded);
+                if (ownerNeeded > 0) {
+                    std::vector<BYTE> ownerBuf(ownerNeeded);
+                    if (GetTokenInformation(hToken, TokenOwner, ownerBuf.data(), ownerNeeded, &ownerNeeded)) {
+                        auto* to = reinterpret_cast<TOKEN_OWNER*>(ownerBuf.data());
+                        if (to->Owner && EqualSid(pipeOwnerSid, to->Owner)) {
+                            matched = true;
+                        }
+                    }
+                }
+            }
+            CloseHandle(hToken);
+        }
+        if (sd) LocalFree(sd);
+        return matched;
+    }
+#endif
+
     bool ConnectInternal(int timeoutMs = 1000) {
 #if defined(_WIN32)
         if (WaitNamedPipeW(pipeName.c_str(), static_cast<DWORD>(std::max(1, timeoutMs)))) {
@@ -354,6 +404,10 @@ private:
                 FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, NULL
             );
             if (hPipe != INVALID_HANDLE_VALUE) {
+                if (!VerifyPipeOwner(hPipe)) {
+                    DisconnectLocked();
+                    return false;
+                }
                 DWORD mode = PIPE_READMODE_MESSAGE;
                 if (!SetNamedPipeHandleState(hPipe, &mode, NULL, NULL)) {
                     DisconnectLocked();
@@ -389,6 +443,24 @@ private:
                 if (getsockopt(sockFd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0) rc = 0;
             }
             if (rc == 0) {
+                // Verify connected peer UID directly on the socket to eliminate
+                // any lstat()-then-connect() TOCTOU race.
+#if defined(__linux__)
+                struct ucred cred{};
+                socklen_t credLen = sizeof(cred);
+                if (getsockopt(sockFd, SOL_SOCKET, SO_PEERCRED, &cred, &credLen) != 0 ||
+                    credLen != sizeof(cred) || cred.uid != geteuid()) {
+                    DisconnectLocked();
+                    return false;
+                }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+                uid_t peerUid = static_cast<uid_t>(-1);
+                gid_t peerGid = static_cast<gid_t>(-1);
+                if (getpeereid(sockFd, &peerUid, &peerGid) != 0 || peerUid != geteuid()) {
+                    DisconnectLocked();
+                    return false;
+                }
+#endif
                 isConnected = true;
                 return true;
             }

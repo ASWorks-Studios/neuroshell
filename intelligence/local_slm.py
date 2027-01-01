@@ -283,6 +283,10 @@ def validate_generated_command(command: str, shell: str) -> tuple[bool, str]:
         unquoted = re.sub(r"'[^']*'|\"[^\"]*\"", "", cmd)
         if "&&" in unquoted and not low_cmd.startswith(("cmd ", "cmd.exe ")):
             return False, "POSIX '&&' chain operator is unsupported in PowerShell 5.1"
+        if "||" in unquoted and not low_cmd.startswith(("cmd ", "cmd.exe ")):
+            return False, "POSIX '||' chain operator is unsupported in PowerShell 5.1"
+        if re.search(r"(?<![<>=-])<(?![<=-])", unquoted) and not low_cmd.startswith(("cmd ", "cmd.exe ")):
+            return False, "POSIX '<' input redirection is reserved in PowerShell"
         if re.search(r"\bdir\s+/(?:s|b|a)\b", unquoted, re.I):
             return False, "CMD 'dir /s /b' syntax is unsupported in PowerShell"
         if _POSIX_ONLY_IN_WINDOWS.search(cmd):
@@ -314,7 +318,25 @@ _FIDELITY_COUNT_RE = re.compile(
 )
 _FIDELITY_HOURS_RE = re.compile(r"\b(\d+)\s+hours?\b", re.I)
 _FIDELITY_PORT_RE = re.compile(r"\bport\s+(\d{1,5})\b", re.I)
-_FIDELITY_SIZE_RE = re.compile(r"\b(\d+)\s*(?:kb|mb|gb|tb|kilobytes?|megabytes?|gigabytes?)\b", re.I)
+_FIDELITY_SIZE_RE = re.compile(r"\b(\d+)\s*(kb|mb|gb|tb|kilobytes?|megabytes?|gigabytes?|terabytes?)\b", re.I)
+_SIZE_UNIT_ALIASES = {
+    "kb": ("kb", "kib", "k", "kilobyte", "kilobytes"),
+    "kilobyte": ("kb", "kib", "k", "kilobyte", "kilobytes"),
+    "kilobytes": ("kb", "kib", "k", "kilobyte", "kilobytes"),
+    "mb": ("mb", "mib", "m", "megabyte", "megabytes"),
+    "megabyte": ("mb", "mib", "m", "megabyte", "megabytes"),
+    "megabytes": ("mb", "mib", "m", "megabyte", "megabytes"),
+    "gb": ("gb", "gib", "g", "gigabyte", "gigabytes"),
+    "gigabyte": ("gb", "gib", "g", "gigabyte", "gigabytes"),
+    "gigabytes": ("gb", "gib", "g", "gigabyte", "gigabytes"),
+    "tb": ("tb", "tib", "t", "terabyte", "terabytes"),
+    "terabyte": ("tb", "tib", "t", "terabyte", "terabytes"),
+    "terabytes": ("tb", "tib", "t", "terabyte", "terabytes"),
+}
+_FRAMEWORK_NAMES = frozenset({
+    "node.js", "next.js", "vue.js", "react.js", "nuxt.js", "express.js",
+    "three.js", "d3.js", "alpine.js", "chart.js", "socket.io", "asp.net",
+})
 _FIDELITY_DOT_EXT_RE = re.compile(r"(?:^|\s|\*)\.([a-z0-9]{1,6})\b", re.I)
 _FIDELITY_PAIRED_EXT_RE = re.compile(
     r"\b(pdf|png|jpg|jpeg|webp|mp3|mp4|csv|json|xml|yaml|yml|zip|txt|log|md|python|rust|go|golang|typescript|javascript|java|cpp)\s+(?:files?|images?|videos?|archives?|audio)\b",
@@ -362,8 +384,19 @@ def verify_argument_fidelity(query: str, command: str) -> tuple[bool, str]:
 
     for m in _FIDELITY_SIZE_RE.finditer(q):
         sz = m.group(1)
-        if not _has_number([sz]):
-            missing.append(sz)
+        unit = m.group(2).lower()
+        unit_opts = _SIZE_UNIT_ALIASES.get(unit, (unit,))
+        # Match `<num><unit>` or `<num>*1<unit>` (PowerShell `50MB`) or bare bytes conversion.
+        unit_pat = "|".join(re.escape(u) for u in unit_opts)
+        has_exact_size = bool(re.search(rf"(?<!\d){re.escape(sz)}\s*(?:{unit_pat})\b", low_cmd))
+        has_num_only = _has_number([sz])
+        if not has_exact_size:
+            if has_num_only and any(re.search(rf"\b(?:1024|1000|{unit_pat})\b", low_cmd) for _ in (0,)):
+                # Allow e.g. PowerShell `$_.Length -gt 50MB` or arithmetic scaling
+                if not re.search(rf"(?<!\d){re.escape(sz)}\s*\*?\s*(?:1\s*)?(?:{unit_pat}|1024|1000)\b", low_cmd):
+                    missing.append(f"{sz}{unit[:2].upper()}")
+            else:
+                missing.append(f"{sz}{unit[:2].upper()}")
 
     for m in _FIDELITY_DOT_EXT_RE.finditer(q):
         ext = m.group(1).lower()
@@ -385,9 +418,14 @@ def verify_argument_fidelity(query: str, command: str) -> tuple[bool, str]:
 
     for m in _FIDELITY_FILENAME_RE.finditer(q):
         fname = m.group(1)
-        if fname.lower().endswith((".com", ".org", ".net", ".io", ".dev")) or re.fullmatch(r"\d+\.\d+", fname):
+        low_f = fname.lower()
+        if (
+            low_f in _FRAMEWORK_NAMES
+            or low_f.endswith((".com", ".org", ".net", ".io", ".dev"))
+            or re.fullmatch(r"\d+\.\d+", fname)
+        ):
             continue
-        if fname.lower() not in low_cmd:
+        if low_f not in low_cmd:
             missing.append(fname)
 
     if missing:
@@ -495,7 +533,40 @@ class LocalSLMEngine:
     def _pid_file(self) -> Path:
         data_dir = Path(os.environ.get("NEUROSHELL_DATA_DIR", str(Path.home() / ".neuroshell"))).expanduser()
         data_dir.mkdir(parents=True, exist_ok=True)
-        return data_dir / "slm-server.pid"
+        return data_dir / f"slm-server-{os.getpid()}.pid"
+
+    @staticmethod
+    def _sanitize_chatml(text: str) -> str:
+        """Neutralize ChatML special tokens in untrusted user input."""
+        if not text:
+            return ""
+        return (
+            text.replace("<|im_start|>", "<| im_start |>")
+            .replace("<|im_end|>", "<| im_end |>")
+            .replace("<|endoftext|>", "<| endoftext |>")
+        )
+
+    def _is_expected_posix_server_pid(self, pid: int) -> bool:
+        """Verify that a POSIX PID belongs to our llama-server process before signaling."""
+        expected_name = self.server_bin.name.lower() if self.server_bin else "llama-server"
+        cmdline = ""
+        proc_cmdline = Path(f"/proc/{pid}/cmdline")
+        if proc_cmdline.is_file():
+            try:
+                cmdline = proc_cmdline.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
+            except OSError:
+                cmdline = ""
+        if not cmdline:
+            try:
+                cp = subprocess.run(
+                    ["ps", "-p", str(pid), "-o", "args="],
+                    capture_output=True, text=True, timeout=3,
+                )
+                if cp.returncode == 0:
+                    cmdline = (cp.stdout or "").lower()
+            except Exception:
+                cmdline = ""
+        return "llama-server" in cmdline or (bool(expected_name) and expected_name in cmdline)
 
     def _reap_orphan(self) -> None:
         pid_path = self._pid_file()
@@ -508,14 +579,16 @@ class LocalSLMEngine:
             if pid <= 0 or pid == os.getpid():
                 return
             if sys.platform == "win32":
+                nw = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 out = subprocess.run(
                     ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                    capture_output=True, text=True, timeout=5,
+                    capture_output=True, text=True, timeout=5, creationflags=nw,
                 ).stdout.lower()
                 if "llama-server.exe" in out:
-                    subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=5)
+                    subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=5, creationflags=nw)
             else:
-                os.kill(pid, 15)
+                if self._is_expected_posix_server_pid(pid):
+                    os.kill(pid, 15)
         except Exception:
             pass
 
@@ -573,7 +646,8 @@ class LocalSLMEngine:
         if data is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def _start_watchdog(self) -> None:
@@ -671,7 +745,11 @@ class LocalSLMEngine:
             "-m", str(self.base_gguf),
         ]
         if hotswap:
-            cmd.extend(["--lora", f"{self.fixer_gguf},{self.explain_gguf}", "--lora-init-without-apply"])
+            cmd.extend([
+                "--lora", str(self.fixer_gguf),
+                "--lora", str(self.explain_gguf),
+                "--lora-init-without-apply",
+            ])
         elif mode == "fixer" and self.fixer_gguf.is_file():
             cmd.extend(["--lora", str(self.fixer_gguf)])
         elif mode == "explain" and self.explain_gguf.is_file():
@@ -695,9 +773,17 @@ class LocalSLMEngine:
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
             "stdin": subprocess.DEVNULL,
+            "cwd": str(self.server_bin.parent),
         }
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            env = os.environ.copy()
+            lib_dir = str(self.server_bin.parent)
+            lib_var = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+            existing = env.get(lib_var, "")
+            env[lib_var] = f"{lib_dir}:{existing}" if existing else lib_dir
+            kwargs["env"] = env
 
         proc = subprocess.Popen(cmd, **kwargs)
         self._proc = proc
@@ -723,7 +809,13 @@ class LocalSLMEngine:
                     self._last_used = time.monotonic()
                     self._start_watchdog()
                     if self._hotswap_active:
-                        self._apply_lora_mode_locked(mode)
+                        if not self._apply_lora_mode_locked(mode):
+                            _log.warning("LoRA hot-swap failed for mode '%s'; disabling hot-swap fallback", mode)
+                            self._hotswap_active = False
+                            if mode != "base":
+                                self._stop_locked()
+                                self._load_error = f"LoRA adapter swap failed for mode {mode}"
+                                return False
                     return True
             except Exception:
                 time.sleep(0.1)
@@ -743,9 +835,10 @@ class LocalSLMEngine:
     ) -> tuple[str, float]:
         if not self._ensure_started_locked(mode):
             return "", 0.0
+        safe_user = self._sanitize_chatml(user)
         prompt = (
             f"<|im_start|>system\n{system}<|im_end|>\n"
-            f"<|im_start|>user\n{user}<|im_end|>\n"
+            f"<|im_start|>user\n{safe_user}<|im_end|>\n"
             "<|im_start|>assistant\n"
         )
         payload: dict[str, Any] = {
@@ -759,7 +852,14 @@ class LocalSLMEngine:
         if grammar:
             payload["grammar"] = grammar
         started = time.perf_counter()
-        res = self._http_json("/completion", payload, timeout=25.0)
+        try:
+            res = self._http_json("/completion", payload, timeout=25.0)
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+            _log.debug("Local SLM completion request failed: %s", exc)
+            # Recycle a hung/5xx llama-server so subsequent calls start fresh instead of stalling.
+            if isinstance(exc, (TimeoutError, urllib.error.HTTPError)) and getattr(exc, "code", 500) >= 500:
+                self._stop_locked()
+            return "", (time.perf_counter() - started) * 1000.0
         self._last_used = time.monotonic()
         ms = (time.perf_counter() - started) * 1000.0
         return str(res.get("content") or "").strip(), ms

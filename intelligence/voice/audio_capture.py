@@ -11,12 +11,16 @@ import wave
 
 
 class AudioCapture:
-    def __init__(self, sample_rate=16000):
+    MAX_BUFFER_BYTES = 50 * 1024 * 1024  # 50 MiB cap (~26 min @ 16kHz mono PCM)
+
+    def __init__(self, sample_rate=16000, max_buffer_bytes: int = MAX_BUFFER_BYTES):
         self.sample_rate = sample_rate
+        self.max_buffer_bytes = max(1024, int(max_buffer_bytes))
         self.process = None
         self.is_recording = False
         self._buffer = bytearray()
         self._lock = threading.Lock()
+        self._reader_thread = None
 
     def start_recording(self):
         """Starts recording audio from default mic using SoX/rec."""
@@ -24,7 +28,8 @@ class AudioCapture:
             return
 
         self.is_recording = True
-        self._buffer.clear()
+        with self._lock:
+            self._buffer.clear()
 
         args = [
             'rec', '-q', '-t', 'raw', '-r', str(self.sample_rate),
@@ -37,28 +42,55 @@ class AudioCapture:
             if sys.platform == "win32":
                 kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
             self.process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **kwargs)
-            threading.Thread(target=self._read_loop, daemon=True).start()
+            self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
+            self._reader_thread.start()
         except FileNotFoundError as e:
             self.is_recording = False
             raise RuntimeError("SoX (rec) not installed. Please install SoX to enable voice input.") from e
 
     def _read_loop(self):
+        proc = self.process
+        stdout = proc.stdout if proc else None
+        if stdout is None:
+            return
         try:
-            while self.is_recording and self.process:
-                chunk = self.process.stdout.read(1024)
+            while self.is_recording and proc:
+                chunk = stdout.read(1024)
                 if not chunk:
                     break
                 with self._lock:
-                    self._buffer.extend(chunk)
+                    remaining = self.max_buffer_bytes - len(self._buffer)
+                    if remaining <= 0:
+                        self.is_recording = False
+                        break
+                    self._buffer.extend(chunk[:remaining])
         except Exception:
             pass
 
     def stop_recording(self) -> bytes:
-        """Stops recording and returns the raw PCM data."""
+        """Stops recording, reaps the subprocess, and returns the raw PCM data."""
         self.is_recording = False
-        if self.process:
-            self.process.terminate()
-            self.process = None
+        proc = self.process
+        self.process = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+            except OSError:
+                pass
+            finally:
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+        if self._reader_thread is not None and self._reader_thread.is_alive():
+            self._reader_thread.join(timeout=1.0)
+        self._reader_thread = None
 
         with self._lock:
             data = bytes(self._buffer)

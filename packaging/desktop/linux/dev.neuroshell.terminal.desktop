@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=NeuroShell Terminal
+GenericName=Terminal Emulator
+Comment=Local-first AI-assisted developer terminal with offline Dual-Engine v2 models
+Exec=neuroshell-terminal %F
+Icon=dev.neuroshell.terminal
+Terminal=false
+Type=Application
+Categories=System;TerminalEmulator;Development;
+Keywords=terminal;shell;console;ai;offline;bash;zsh;fish;
+StartupWMClass=neuroshell-terminal
+StartupNotify=true

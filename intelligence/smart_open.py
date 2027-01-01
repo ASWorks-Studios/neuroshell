@@ -305,6 +305,9 @@ class SmartOpenEngine:
     _FILE_SUFFIX = re.compile(
         r"^(?:the\s+)?(?:file\s+)?(.+?)\s+(?:file)$", re.IGNORECASE
     )
+    _FILE_PREFIX = re.compile(
+        r"^(?:the\s+)?file\s+(.+)$", re.IGNORECASE
+    )
     _IN_EXPLORER = re.compile(
         r"^(.+?)\s+in\s+(?:file\s+)?explorer$", re.IGNORECASE
     )
@@ -522,8 +525,8 @@ class SmartOpenEngine:
         if latest:
             return latest
 
-        # 8. "file X" pattern
-        file_match = self._FILE_SUFFIX.match(target)
+        # 8. "X file" or "file X" pattern
+        file_match = self._FILE_SUFFIX.match(target) or self._FILE_PREFIX.match(target)
         if file_match:
             file_name = file_match.group(1).strip()
             return self._open_file(file_name)
@@ -636,10 +639,19 @@ class SmartOpenEngine:
             flags=re.IGNORECASE,
         ).strip()
 
+    _REG_APP_PATHS_CACHE: dict[str, tuple[float, str | None]] = {}
+    _REG_CACHE_TTL_S: float = 60.0
+
     def _query_windows_app_paths(self, app_name: str) -> str | None:
-        """Dynamically inspect Windows Registry App Paths (HKLM & HKCU)."""
+        """Dynamically inspect Windows Registry App Paths (HKLM & HKCU) with 60s TTL cache."""
         if not self._is_windows:
             return None
+        cache_key = app_name.lower()
+        now = time.monotonic()
+        cached = self._REG_APP_PATHS_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < self._REG_CACHE_TTL_S:
+            return cached[1]
+        resolved: str | None = None
         try:
             import winreg
             keys_to_check = [
@@ -659,12 +671,18 @@ class SmartOpenEngine:
                                     if isinstance(val, str):
                                         cleaned = os.path.expandvars(val.strip().strip('"'))
                                         if cleaned and os.path.exists(cleaned):
-                                            return cleaned
+                                            resolved = cleaned
+                                            break
+                    if resolved:
+                        break
                 except (OSError, PermissionError):
                     continue
         except (ImportError, Exception):
             pass
-        return None
+        if len(self._REG_APP_PATHS_CACHE) > 256:
+            self._REG_APP_PATHS_CACHE.clear()
+        self._REG_APP_PATHS_CACHE[cache_key] = (now, resolved)
+        return resolved
 
     def _try_app_registry(self, target_lower: str) -> OpenResult | None:
         """
@@ -1554,9 +1572,14 @@ class SmartOpenTool(BaseTool):
             cfg = load_config()
             safety = SafetyChecker(cfg)
             policy = PolicyEngine(UserRole.DEVELOPER)
-            shell_name = "cmd" if sys.platform == "win32" else "sh"
+            if sys.platform == "win32":
+                shell_name = "powershell"
+                exec_cmd = result.command
+            else:
+                shell_name = "sh"
+                exec_cmd = result.command
             decision = assess_execution(
-                CommandPlan(result.command, os.getcwd(), shell_name, source="smart_open_tool"),
+                CommandPlan(exec_cmd, os.getcwd(), shell_name, source="smart_open_tool"),
                 safety,
                 policy,
             )
@@ -1574,7 +1597,16 @@ class SmartOpenTool(BaseTool):
                     si = subprocess.STARTUPINFO()
                     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                     si.wShowWindow = 0
-                    cmd_args = ["cmd.exe", "/c", result.command]
+                    # Avoid cmd.exe /c metacharacter re-interpretation and support
+                    # PowerShell cmdlets emitted by SmartOpenEngine.
+                    stripped = exec_cmd.strip()
+                    lower_cmd = stripped.lower()
+                    if lower_cmd.startswith("powershell -noprofile -encodedcommand "):
+                        encoded_part = stripped.split(None, 3)[3].strip()
+                        cmd_args = ["powershell.exe", "-NoProfile", "-EncodedCommand", encoded_part]
+                    else:
+                        encoded = base64.b64encode(stripped.encode("utf-16-le")).decode("ascii")
+                        cmd_args = ["powershell.exe", "-NoProfile", "-EncodedCommand", encoded]
                     subprocess.Popen(
                         cmd_args,
                         shell=False,
@@ -1587,7 +1619,7 @@ class SmartOpenTool(BaseTool):
                     )
                 else:
                     subprocess.Popen(
-                        ["sh", "-c", result.command],
+                        ["sh", "-c", exec_cmd],
                         shell=False,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,

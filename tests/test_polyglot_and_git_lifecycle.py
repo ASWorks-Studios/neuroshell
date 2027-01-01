@@ -143,7 +143,13 @@ class TestGitHubAccessManagerEnhancements:
         mgr = GitHubAccessManager(workspace_root=Path.cwd())
 
         with patch.object(mgr, "_gh_path", return_value="gh"):
-            res = mgr.repo_delete("testowner/testrepo")
+            # Safe default: force=False refuses deletion without calling gh
+            refused = mgr.repo_delete("testowner/testrepo")
+            assert not mock_run.called
+            assert "force=True" in refused or "refused" in refused.lower() or "confirmation" in refused.lower()
+
+            # Explicit force=True executes deletion
+            res = mgr.repo_delete("testowner/testrepo", force=True)
             assert "Successfully deleted" in res
             assert mock_run.called
 

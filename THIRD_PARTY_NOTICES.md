@@ -132,6 +132,32 @@ conditions. The installed Visual Studio catalog points to the
 [Build Tools agreement](https://go.microsoft.com/fwlink/?LinkId=2179911); recording
 that link or copying the RTF does not establish compliance with that agreement.
 
+## Desktop UI and Rust shell dependencies
+
+NeuroShell Terminal (`desktop/`) bundles a native Tauri v2 host and React/xterm.js
+frontend. Key third-party desktop components include:
+
+| Component | Version / scope | License |
+| --- | --- | --- |
+| Tauri (`tauri`, `tauri-build`) | `^2.5.0` / `2` | Apache-2.0 OR MIT |
+| xterm.js (`@xterm/xterm`, addons: fit, search, unicode11, web-links, webgl) | `^5.5.0` | MIT |
+| React & ReactDOM (`react`, `react-dom`) | `^18.3.1` | MIT |
+| Lucide Icons (`lucide-react`) | `^0.460.0` | ISC |
+| `portable-pty` | `0.8` | MIT |
+| `sysinfo` | `0.33` | MIT |
+| `serde` / `serde_json` | `1` | Apache-2.0 OR MIT |
+| `uuid` | `1` | Apache-2.0 OR MIT |
+| `windows-sys` (Windows target only) | `0.59` | Apache-2.0 OR MIT |
+
+## Unsigned distribution disclosure
+
+Release builds of NeuroShell Terminal are published **unsigned** (no commercial
+Windows Authenticode certificate and no paid Apple Developer ID / notarization;
+macOS bundles use ad-hoc signing `-`). Release integrity is provided via
+published `SHA256SUMS.txt` digests. See
+[Unsigned Install & Verification Guide](docs/UNSIGNED_INSTALL_GUIDE.md) and
+[Privacy Policy](PRIVACY.md).
+
 ## Binary release checklist
 
 Before publishing any installer or model-containing archive:

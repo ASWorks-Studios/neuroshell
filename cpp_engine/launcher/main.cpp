@@ -86,6 +86,7 @@
 #include "test_orchestrator.hpp"
 #include "version.hpp"
 #include "safe_exec.hpp"
+#include "json_mini.hpp"
 #include "update_installer.hpp"
 #include "stream_reader.hpp"
 #include "history_engine.hpp"
@@ -935,9 +936,10 @@ public:
             if (!lastCmd.empty() && lastCmd[0] == '"') {
                 rep.detail = "PowerShell treats quoted command paths as string literals. Prefix with '&' to invoke.";
                 rep.autoFixCmd = "& " + lastCmd;
-            } else if (!alreadyCmdWrapped && looksLikeCmdSyntax && !hasPowerShellConstructs) {
+            } else if (!alreadyCmdWrapped && looksLikeCmdSyntax && !hasPowerShellConstructs &&
+                       lastCmd.find_first_of("\r\n") == std::string::npos) {
                 rep.detail = "CMD-style command syntax failed inside PowerShell. Run directly via cmd.exe instead.";
-                rep.autoFixCmd = "cmd.exe /d /s /c " + lastCmd;
+                rep.autoFixCmd = "cmd.exe /d /s /c \"" + lastCmd + "\"";
             } else {
                 rep.detail = "PowerShell syntax or variable-quoting error — inspect quotes, parentheses, and '$' variables.";
                 rep.autoFixCmd = "";
@@ -1508,6 +1510,113 @@ public:
         std::string output;
     };
 
+#if defined(NEUROSHELL_PLATFORM_WINDOWS)
+    static std::wstring Utf8ToWide(const std::string& s) {
+        if (s.empty()) return L"";
+        int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(),
+                                      static_cast<int>(s.size()), nullptr, 0);
+        if (len <= 0) return L"";
+        std::wstring out(static_cast<size_t>(len), L'\0');
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(),
+                                 static_cast<int>(s.size()), out.data(), len)) {
+            return L"";
+        }
+        return out;
+    }
+
+    static std::string WideToUtf8(const std::wstring& ws) {
+        if (ws.empty()) return "";
+        int len = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(),
+                                      static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+        if (len <= 0) return "";
+        std::string out(static_cast<size_t>(len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, ws.c_str(),
+                            static_cast<int>(ws.size()), out.data(), len, nullptr, nullptr);
+        return out;
+    }
+
+    static std::wstring ResolveSystem32Executable(const wchar_t* relPath) {
+        wchar_t sysDir[MAX_PATH + 1] = {};
+        UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) return L"";
+        std::wstring full(sysDir, n);
+        if (!full.empty() && full.back() != L'\\') full.push_back(L'\\');
+        full += relPath;
+        return full;
+    }
+
+    // Resolves a Windows executable to an explicit path for CreateProcessW's
+    // lpApplicationName without ever searching the current working directory.
+    static std::wstring ResolveExecutablePath(const std::string& nameOrPath) {
+        if (nameOrPath.empty()) return L"";
+        std::string lower = nameOrPath;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower == "cmd" || lower == "cmd.exe") {
+            return ResolveSystem32Executable(L"cmd.exe");
+        }
+        if (lower == "powershell" || lower == "powershell.exe") {
+            return ResolveSystem32Executable(L"WindowsPowerShell\\v1.0\\powershell.exe");
+        }
+        if (lower == "wsl" || lower == "wsl.exe") {
+            return ResolveSystem32Executable(L"wsl.exe");
+        }
+        if (nameOrPath.find('\\') != std::string::npos ||
+            nameOrPath.find('/') != std::string::npos ||
+            nameOrPath.find(':') != std::string::npos) {
+            return Utf8ToWide(nameOrPath);
+        }
+
+        // Bare executable name: search ONLY %PATH% entries (skipping empty / ".").
+        std::wstring wname = Utf8ToWide(nameOrPath);
+        if (wname.empty()) return L"";
+        const bool hasExt = wname.find(L'.') != std::wstring::npos;
+        DWORD need = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+        if (need == 0) return L"";
+        std::wstring pathEnv(need, L'\0');
+        DWORD got = GetEnvironmentVariableW(L"PATH", pathEnv.data(), need);
+        if (got == 0) return L"";
+        pathEnv.resize(got);
+
+        auto isExistingFile = [](const std::wstring& p) -> bool {
+            DWORD attr = GetFileAttributesW(p.c_str());
+            return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+        };
+
+        size_t pos = 0;
+        while (pos <= pathEnv.size()) {
+            size_t sep = pathEnv.find(L';', pos);
+            std::wstring dir = (sep == std::wstring::npos)
+                                   ? pathEnv.substr(pos)
+                                   : pathEnv.substr(pos, sep - pos);
+            while (!dir.empty() && (dir.front() == L' ' || dir.front() == L'"')) dir.erase(dir.begin());
+            while (!dir.empty() && (dir.back() == L' ' || dir.back() == L'"')) dir.pop_back();
+            if (!dir.empty() && dir != L"." && dir != L".\\" && dir != L"./") {
+                if (dir.back() != L'\\' && dir.back() != L'/') dir.push_back(L'\\');
+                std::wstring cand = dir + wname;
+                if (isExistingFile(cand)) return cand;
+                if (!hasExt) {
+                    std::wstring candExe = cand + L".exe";
+                    if (isExistingFile(candExe)) return candExe;
+                }
+            }
+            if (sep == std::wstring::npos) break;
+            pos = sep + 1;
+        }
+        return L"";
+    }
+
+    static std::string EscapeCmdPercent(const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            if (c == '%') out += "%%";
+            else out.push_back(c);
+        }
+        return out;
+    }
+#endif
+
     static bool IsInteractiveTUI(const std::string& cmd) {
         std::string lower = cmd;
         std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -1653,11 +1762,6 @@ public:
             return {2, "Command and shell must not contain NUL bytes"};
         }
 #if defined(NEUROSHELL_PLATFORM_WINDOWS)
-        if (sandbox && sandbox->enabled && sandbox->fail_closed) {
-            res.exitCode = 90 + neuroshell::SBX_ERR_UNSUPPORTED;
-            res.output = "Kernel sandbox is not supported on Windows (fail-closed)";
-            return res;
-        }
         const std::string dialect = ShellName(requestedShell);
         if (!requestedShell.empty() && dialect != "powershell" && dialect != "pwsh" && dialect != "cmd" &&
             dialect != "bash" && dialect != "sh" && dialect != "zsh") {
@@ -1802,11 +1906,28 @@ public:
             auto utf8Path = batchFile.path.u8string();
             scriptCommand = "\"" + std::string(utf8Path.begin(), utf8Path.end()) + "\"";
         }
-        HANDLE hJob = CreateJobObjectW(NULL, NULL);
-        if (hJob != NULL) {
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = { 0 };
-            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        neuroshell::PreparedSandbox::WindowsConfinement sbxConf;
+        if (sandbox && sandbox->enabled) {
+            int sbrc = sandbox->CreateConfinement(sbxConf);
+            if (sbrc != neuroshell::SBX_OK) {
+                if (sandbox->fail_closed) {
+                    res.exitCode = 90 + sbrc;
+                    res.output = std::string("Kernel sandbox setup failed: ") +
+                                 neuroshell::SandboxStepName(sbrc);
+                    return res;
+                }
+                sbxConf.Close();
+            }
+        }
+
+        HANDLE hJob = nullptr;
+        if (!sbxConf.hJob) {
+            hJob = CreateJobObjectW(NULL, NULL);
+            if (hJob != NULL) {
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = { 0 };
+                jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+            }
         }
 
         SECURITY_ATTRIBUTES sa;
@@ -1844,15 +1965,28 @@ public:
         si.dwFlags |= STARTF_USESTDHANDLES;
         ZeroMemory(&pi, sizeof(pi));
 
+        std::wstring appPath;
         std::string cmdLine;
         std::string trimmedCmd = scriptCommand;
         size_t firstChar = trimmedCmd.find_first_not_of(" \t\r\n");
-        if (firstChar != std::string::npos) trimmedCmd = trimmedCmd.substr(firstChar);
+        if (firstChar != std::string::npos) {
+            size_t lastChar = trimmedCmd.find_last_not_of(" \t\r\n");
+            trimmedCmd = trimmedCmd.substr(firstChar, lastChar - firstChar + 1);
+        } else {
+            trimmedCmd.clear();
+        }
 
         // Windows URL & start command sanitization:
-        // In cmd.exe, `&` is a command separator. If `start` opens a URL containing `&` without quotes,
-        // cmd.exe splits it into multiple commands. Furthermore, `start "url"` treats url as window title!
-        // Normalize any `start <url>` to `start "" "<url>"`.
+        // In cmd.exe, `&` is a command separator. Normalize well-formed single-token
+        // `start <url>` to `start "" "<url>"`, strictly rejecting quotes, `%`, `!`,
+        // whitespace, and control characters so URLs cannot break out of quotes.
+        auto isSafeStartUrl = [](const std::string& u) -> bool {
+            if (u.size() < 8 || u.size() > 2048) return false;
+            for (unsigned char c : u) {
+                if (c <= 0x20 || c >= 0x7f || c == '"' || c == '%' || c == '!') return false;
+            }
+            return true;
+        };
         std::string lowerCmd = trimmedCmd;
         std::transform(lowerCmd.begin(), lowerCmd.end(), lowerCmd.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (requestedShell.empty() && lowerCmd.rfind("start ", 0) == 0) {
@@ -1862,58 +1996,129 @@ public:
             std::string lowerArg = arg;
             std::transform(lowerArg.begin(), lowerArg.end(), lowerArg.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
-            // Case A: start http://... or start https://... (unquoted)
-            if (lowerArg.rfind("http://", 0) == 0 || lowerArg.rfind("https://", 0) == 0) {
+            // Case A: start http://... or start https://... (unquoted single URL)
+            if ((lowerArg.rfind("http://", 0) == 0 || lowerArg.rfind("https://", 0) == 0) &&
+                isSafeStartUrl(arg)) {
                 trimmedCmd = "start \"\" \"" + arg + "\"";
             }
-            // Case B: start "http://..." (missing empty title; cmd.exe treats quoted target as title)
-            else if (lowerArg.rfind("\"http://", 0) == 0 || lowerArg.rfind("\"https://", 0) == 0) {
+            // Case B: start "http://..." (strictly enclosed single URL, missing empty title)
+            else if ((lowerArg.rfind("\"http://", 0) == 0 || lowerArg.rfind("\"https://", 0) == 0) &&
+                     arg.size() >= 10 && arg.back() == '"' &&
+                     isSafeStartUrl(arg.substr(1, arg.size() - 2))) {
                 trimmedCmd = "start \"\" " + arg;
             }
         }
 
         if (arguments) {
-            for (const auto& arg : *arguments) {
+            appPath = ResolveExecutablePath(arguments->front());
+            for (size_t i = 0; i < arguments->size(); ++i) {
                 if (!cmdLine.empty()) cmdLine += ' ';
-                cmdLine += neuroshell::safe_exec::QuoteWin(arg);
+                if (i == 0 && !appPath.empty()) {
+                    cmdLine += neuroshell::safe_exec::QuoteWin(WideToUtf8(appPath));
+                } else {
+                    cmdLine += neuroshell::safe_exec::QuoteWin((*arguments)[i]);
+                }
             }
         } else if (!requestedShell.empty() && (dialect == "bash" || dialect == "sh" || dialect == "zsh")) {
-            cmdLine = neuroshell::safe_exec::QuoteWin(requestedShell) + " -c " + neuroshell::safe_exec::QuoteWin(command);
-        } else if (requestedShell.empty() && (trimmedCmd.rfind("wsl ", 0) == 0 || trimmedCmd.rfind("wsl.exe ", 0) == 0)) {
-            cmdLine = trimmedCmd;
+            appPath = ResolveExecutablePath(requestedShell);
+            std::string exeUtf8 = appPath.empty() ? requestedShell : WideToUtf8(appPath);
+            cmdLine = neuroshell::safe_exec::QuoteWin(exeUtf8) + " -c " + neuroshell::safe_exec::QuoteWin(command);
+        } else if (requestedShell.empty() && (lowerCmd.rfind("wsl ", 0) == 0 || lowerCmd.rfind("wsl.exe ", 0) == 0)) {
+            appPath = ResolveSystem32Executable(L"wsl.exe");
+            size_t sp = trimmedCmd.find(' ');
+            cmdLine = neuroshell::safe_exec::QuoteWin(WideToUtf8(appPath)) +
+                      (sp != std::string::npos ? trimmedCmd.substr(sp) : "");
         } else if (dialect == "powershell" || dialect == "pwsh" ||
                    (requestedShell.empty() && ShouldUsePowerShell(trimmedCmd))) {
             const bool alreadyPs =
-                lowerCmd.rfind("powershell ", 0) == 0 || lowerCmd.rfind("powershell.exe ", 0) == 0 ||
-                lowerCmd.rfind("pwsh ", 0) == 0 || lowerCmd.rfind("pwsh.exe ", 0) == 0;
+                requestedShell.empty() && (
+                    lowerCmd.rfind("powershell ", 0) == 0 || lowerCmd.rfind("powershell.exe ", 0) == 0 ||
+                    lowerCmd.rfind("pwsh ", 0) == 0 || lowerCmd.rfind("pwsh.exe ", 0) == 0);
             if (alreadyPs) {
-                cmdLine = trimmedCmd;
+                size_t sp = trimmedCmd.find(' ');
+                std::string head = (sp != std::string::npos) ? trimmedCmd.substr(0, sp) : trimmedCmd;
+                std::string rest = (sp != std::string::npos) ? trimmedCmd.substr(sp) : "";
+                appPath = ResolveExecutablePath(head);
+                cmdLine = neuroshell::safe_exec::QuoteWin(WideToUtf8(appPath)) + rest;
             } else {
-                cmdLine = neuroshell::safe_exec::QuoteWin(requestedShell.empty() ? "powershell.exe" : requestedShell) +
+                appPath = ResolveExecutablePath(requestedShell.empty() ? "powershell.exe" : requestedShell);
+                std::string exeUtf8 = appPath.empty() ? (requestedShell.empty() ? "powershell.exe" : requestedShell) : WideToUtf8(appPath);
+                cmdLine = neuroshell::safe_exec::QuoteWin(exeUtf8) +
                     " -NoProfile -NonInteractive -Command " + neuroshell::safe_exec::QuoteWin(PowerShellScript(command));
             }
         } else {
-            cmdLine = neuroshell::safe_exec::QuoteWin(requestedShell.empty() ? "cmd.exe" : requestedShell) +
-                " /d /s /c \"chcp 65001>nul & " + trimmedCmd + "\"";
+            appPath = ResolveExecutablePath(requestedShell.empty() ? "cmd.exe" : requestedShell);
+            std::string exeUtf8 = appPath.empty() ? (requestedShell.empty() ? "cmd.exe" : requestedShell) : WideToUtf8(appPath);
+            if (!batchFile.path.empty()) {
+                auto utf8Path = batchFile.path.u8string();
+                std::string safeBatchPath = EscapeCmdPercent(std::string(utf8Path.begin(), utf8Path.end()));
+                cmdLine = neuroshell::safe_exec::QuoteWin(exeUtf8) +
+                    " /d /s /c \"call \"" + safeBatchPath + "\"\"";
+            } else if (trimmedCmd.empty()) {
+                cmdLine = neuroshell::safe_exec::QuoteWin(exeUtf8) + " /d /c rem";
+            } else if (trimmedCmd.find_first_of("\r\n") != std::string::npos) {
+                CloseHandle(hOutWrite);
+                CloseHandle(hErrWrite);
+                CloseHandle(hOutRead);
+                CloseHandle(hErrRead);
+                if (hJob) CloseHandle(hJob);
+                return {2, "CMD single-line invocation rejected embedded newline"};
+            } else {
+                // With /d /s /c "...", cmd.exe strips strictly the first and last quote
+                // on the command line (guaranteed to be our outer delimiters because
+                // trimmedCmd has no leading/trailing whitespace or CR/LF).
+                cmdLine = neuroshell::safe_exec::QuoteWin(exeUtf8) +
+                    " /d /s /c \"chcp 65001>nul 2>nul & " + trimmedCmd + "\"";
+            }
         }
 
         int wideLength = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cmdLine.c_str(), -1, nullptr, 0);
         std::vector<wchar_t> cmdBuf(static_cast<size_t>(std::max(1, wideLength)));
         if (wideLength > 0) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, cmdLine.c_str(), -1, cmdBuf.data(), wideLength);
-        BOOL success = wideLength > 0 && CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+
+        BOOL success = FALSE;
+        if (!appPath.empty() && wideLength > 0) {
+            if (sbxConf.hToken) {
+                success = CreateProcessAsUserW(
+                    sbxConf.hToken, appPath.c_str(), cmdBuf.data(),
+                    NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+                sbxConf.CloseToken();
+            } else {
+                success = CreateProcessW(
+                    appPath.c_str(), cmdBuf.data(),
+                    NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+            }
+        }
         CloseHandle(hOutWrite);
         CloseHandle(hErrWrite);
 
         if (!success) {
+            DWORD err = appPath.empty() ? ERROR_FILE_NOT_FOUND : GetLastError();
             CloseHandle(hOutRead);
             CloseHandle(hErrRead);
             if (hJob) CloseHandle(hJob);
             res.exitCode = 127;
-            res.output = "Unable to launch selected program (Windows error " + std::to_string(GetLastError()) + ")";
+            res.output = "Unable to launch selected program (Windows error " + std::to_string(err) + ")";
             return res;
         }
 
-        if (hJob != NULL) AssignProcessToJobObject(hJob, pi.hProcess);
+        if (sbxConf.hJob) {
+            int assignRc = neuroshell::PreparedSandbox::AttachProcessToJob(sbxConf.hJob, pi.hProcess);
+            if (assignRc != neuroshell::SBX_OK && sandbox && sandbox->fail_closed) {
+                TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(hOutRead);
+                CloseHandle(hErrRead);
+                sbxConf.Close();
+                res.exitCode = 90 + assignRc;
+                res.output = std::string("Kernel sandbox enforcement failed: ") +
+                             neuroshell::SandboxStepName(assignRc);
+                return res;
+            }
+        } else if (hJob != NULL) {
+            AssignProcessToJobObject(hJob, pi.hProcess);
+        }
         ResumeThread(pi.hThread);
 
         std::string rollingOutput = "";
@@ -2240,28 +2445,51 @@ private:
     void CheckForUpdatesAsync() {
         std::thread([]() {
             try {
+                auto escapeJsonString = [](const std::string& in) -> std::string {
+                    std::string out;
+                    out.reserve(in.size() + 8);
+                    for (unsigned char c : in) {
+                        switch (c) {
+                            case '"':  out += "\\\""; break;
+                            case '\\': out += "\\\\"; break;
+                            case '\b': out += "\\b"; break;
+                            case '\f': out += "\\f"; break;
+                            case '\n': out += "\\n"; break;
+                            case '\r': out += "\\r"; break;
+                            case '\t': out += "\\t"; break;
+                            default:
+                                if (c < 0x20) {
+                                    char hex[7];
+                                    std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned int>(c));
+                                    out += hex;
+                                } else {
+                                    out.push_back(static_cast<char>(c));
+                                }
+                                break;
+                        }
+                    }
+                    return out;
+                };
+
                 fs::path cachePath = PlatformFS::GetHomeDir() / ".neuroshell" / "update_cache.json";
                 bool shouldCheck = true;
 
                 if (fs::exists(cachePath)) {
                     std::ifstream f(cachePath);
                     std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-                    size_t tsPos = content.find("\"last_check\":");
-                    if (tsPos != std::string::npos) {
-                        long long lastCheck = std::stoll(content.substr(tsPos + 13));
-                        long long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-                        if (now - lastCheck < 86400) { // 24 hours
-                            shouldCheck = false;
-                            size_t verPos = content.find("\"latest_version\":\"");
-                            if (verPos != std::string::npos) {
-                                size_t endVer = content.find("\"", verPos + 18);
-                                if (endVer != std::string::npos) {
-                                    std::string cachedVer = content.substr(verPos + 18, endVer - verPos - 18);
-                                    if (!cachedVer.empty() && neuroshell::version::IsNewerRelease(cachedVer)) {
-                                        std::lock_guard<std::mutex> guard(g_update_mutex);
-                                        g_remote_version = cachedVer;
-                                        g_update_available.store(true);
-                                    }
+                    if (auto parsed = neuroshell::json::Parser::Parse(content, 16384)) {
+                        int64_t lastCheck = 0;
+                        if (parsed->GetInt64("last_check", lastCheck)) {
+                            long long now = std::chrono::duration_cast<std::chrono::seconds>(
+                                                std::chrono::system_clock::now().time_since_epoch())
+                                                .count();
+                            if (now - lastCheck < 86400) { // 24 hours
+                                shouldCheck = false;
+                                std::string cachedVer = parsed->GetString("latest_version");
+                                if (!cachedVer.empty() && neuroshell::version::IsNewerRelease(cachedVer)) {
+                                    std::lock_guard<std::mutex> guard(g_update_mutex);
+                                    g_remote_version = cachedVer;
+                                    g_update_available.store(true);
                                 }
                             }
                         }
@@ -2272,38 +2500,60 @@ private:
                     // This thread owns its IPC connection. Never start a daemon
                     // or inherit a stale grant for an automatic network probe.
                     if (!UpdateCheckAllowed()) return;
+                    std::string tag;
 #if defined(_WIN32)
-                    std::string apiCmd = "powershell -NoProfile -Command \"try { (Invoke-RestMethod -Uri 'https://api.github.com/repos/ASWorks-Studios/neuroshell/releases/latest' -TimeoutSec 3).tag_name } catch {}\"";
-                    FILE* pipe = _popen(apiCmd.c_str(), "r");
+                    std::wstring psWide = PlatformProcessRunner::ResolveSystem32Executable(
+                        L"WindowsPowerShell\\v1.0\\powershell.exe");
+                    std::string psExe = PlatformProcessRunner::WideToUtf8(psWide);
+                    if (!psExe.empty()) {
+                        auto r = neuroshell::safe_exec::RunCapture(
+                            {psExe, "-NoProfile", "-NonInteractive", "-Command",
+                             "try { [Net.ServicePointManager]::SecurityProtocol = "
+                             "[Net.SecurityProtocolType]::Tls12; "
+                             "(Invoke-RestMethod -Uri "
+                             "'https://api.github.com/repos/ASWorks-Studios/neuroshell/releases/latest' "
+                             "-TimeoutSec 3).tag_name } catch {}"},
+                            "", false, 256);
+                        if (r.exit_code == 0) tag = r.output;
+                    }
 #else
-                    std::string apiCmd = "curl -s -m 3 https://api.github.com/repos/ASWorks-Studios/neuroshell/releases/latest | grep '\"tag_name\":' | sed -E 's/.*\"([^\"]+)\".*/\\1/'";
-                    FILE* pipe = popen(apiCmd.c_str(), "r");
-#endif
-                    if (pipe) {
-                        char buf[128];
-                        std::string tag = "";
-                        if (fgets(buf, sizeof(buf), pipe)) {
-                            tag = buf;
-                            while (!tag.empty() && (tag.back() == '\r' || tag.back() == '\n' || tag.back() == ' ')) tag.pop_back();
-                            if (tag.rfind("v", 0) == 0) tag = tag.substr(1);
+                    auto r = neuroshell::safe_exec::RunCapture(
+                        {"curl", "-fsSL", "--proto", "=https", "--max-time", "3",
+                         "-H", "Accept: application/vnd.github+json",
+                         "https://api.github.com/repos/ASWorks-Studios/neuroshell/releases/latest"},
+                        "", false, 262144);
+                    if (r.exit_code == 0 && !r.output.empty()) {
+                        if (auto body = neuroshell::json::Parser::Parse(r.output, 262144)) {
+                            tag = body->GetString("tag_name");
                         }
-#if defined(_WIN32)
-                        _pclose(pipe);
-#else
-                        pclose(pipe);
+                    }
 #endif
-                        if (!tag.empty()) {
-                            // Planning/scope may have changed during the lookup.
-                            if (!UpdateCheckAllowed()) return;
-                            long long now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-                            fs::create_directories(cachePath.parent_path());
-                            std::ofstream out(cachePath);
-                            out << "{\"last_check\":" << now << ",\"latest_version\":\"" << tag << "\"}";
-                            if (neuroshell::version::IsNewerRelease(tag)) {
-                                std::lock_guard<std::mutex> guard(g_update_mutex);
-                                g_remote_version = tag;
-                                g_update_available.store(true);
-                            }
+                    while (!tag.empty() &&
+                           (tag.back() == '\r' || tag.back() == '\n' || tag.back() == ' ' || tag.back() == '\t')) {
+                        tag.pop_back();
+                    }
+                    size_t lead = tag.find_first_not_of(" \t\r\n");
+                    if (lead != std::string::npos) tag = tag.substr(lead);
+                    else tag.clear();
+                    if (!tag.empty() && (tag.front() == 'v' || tag.front() == 'V')) {
+                        tag = tag.substr(1);
+                    }
+                    // Guard against malformed / oversized version strings from untrusted responses
+                    if (tag.size() > 64) tag.clear();
+                    if (!tag.empty()) {
+                        // Planning/scope may have changed during the lookup.
+                        if (!UpdateCheckAllowed()) return;
+                        long long now = std::chrono::duration_cast<std::chrono::seconds>(
+                                            std::chrono::system_clock::now().time_since_epoch())
+                                            .count();
+                        fs::create_directories(cachePath.parent_path());
+                        std::ofstream out(cachePath);
+                        out << "{\"last_check\":" << now << ",\"latest_version\":\""
+                            << escapeJsonString(tag) << "\"}";
+                        if (neuroshell::version::IsNewerRelease(tag)) {
+                            std::lock_guard<std::mutex> guard(g_update_mutex);
+                            g_remote_version = tag;
+                            g_update_available.store(true);
                         }
                     }
                 }
@@ -2706,6 +2956,19 @@ public:
         std::cout << "\n  " << C_BOLD << C_CYAN << "⛨ Kernel Sandbox Status" << C_RESET << "\n";
         std::cout << "  " << C_MUTED << "Mode:      " << C_RESET << C_WHITE
                   << neuroshell::SandboxModeName(sandboxMode) << C_RESET << "\n";
+#if defined(_WIN32)
+        std::cout << "  " << C_MUTED << "Backend:   " << C_RESET
+                  << (sup.windows_job_token
+                          ? (std::string(C_GREEN) + "available (Job Object + Restricted Token)" + C_RESET)
+                          : (std::string(C_YELLOW) + "unavailable" + C_RESET))
+                  << "\n";
+#elif defined(__APPLE__)
+        std::cout << "  " << C_MUTED << "Backend:   " << C_RESET
+                  << (sup.macos_seatbelt
+                          ? (std::string(C_GREEN) + "available (Seatbelt + rlimit)" + C_RESET)
+                          : (std::string(C_YELLOW) + "unavailable" + C_RESET))
+                  << "\n";
+#else
         std::cout << "  " << C_MUTED << "Landlock:  " << C_RESET
                   << (sup.landlock
                           ? (std::string(C_GREEN) + "available (ABI " +
@@ -2716,6 +2979,7 @@ public:
                   << (sup.seccomp ? (std::string(C_GREEN) + "available" + C_RESET)
                                   : (std::string(C_YELLOW) + "unavailable" + C_RESET))
                   << "\n";
+#endif
         std::cout << "  " << C_MUTED
                   << "project = confine AI-translated commands · strict = confine all\n"
                   << "  '!cmd' runs one command unconfined · /sandbox off|project|strict"
@@ -4651,6 +4915,181 @@ public:
         }
     }
 
+    static bool IsBlockedExecutableExtension(const std::string& rawPath) {
+        if (rawPath.empty()) return false;
+        std::string s = rawPath;
+        // Windows strips trailing spaces and dots when resolving file extensions.
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '.')) {
+            s.pop_back();
+        }
+        size_t slash = s.find_last_of("/\\");
+        std::string fname = (slash == std::string::npos) ? s : s.substr(slash + 1);
+        // Reject NTFS alternate data streams (e.g. "benign.txt:evil.exe")
+        if (fname.find(':') != std::string::npos) return true;
+        size_t dot = fname.rfind('.');
+        if (dot == std::string::npos) return false;
+        std::string ext = fname.substr(dot);
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        static const char* kBlockedExts[] = {
+            ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".wsf", ".hta",
+            ".msi", ".scr", ".pif", ".lnk", ".reg", ".cpl", ".msc", ".com"
+        };
+        for (const char* b : kBlockedExts) {
+            if (ext == b) return true;
+        }
+        return false;
+    }
+
+    static bool IsWebUrlOrDomain(const std::string& raw, std::string& normalizedUrl) {
+        if (raw.empty() || raw.size() > 2048) return false;
+        for (unsigned char c : raw) {
+            if (c <= 0x20 || c >= 0x7f || c == '"' || c == '\'' || c == '\\' || c == '<' || c == '>') {
+                return false;
+            }
+        }
+        std::string lower = raw;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+        auto validHostLabels = [](const std::string& host, bool requireDot) -> bool {
+            if (host.empty() || host.size() > 253) return false;
+            if (host.front() == '.' || host.back() == '.' || host.front() == '-' || host.back() == '-') {
+                return false;
+            }
+            bool hasDot = false;
+            size_t labelLen = 0;
+            for (size_t i = 0; i < host.size(); ++i) {
+                char c = host[i];
+                if (c == '.') {
+                    if (labelLen == 0 || host[i - 1] == '-') return false;
+                    hasDot = true;
+                    labelLen = 0;
+                } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+                    if (labelLen == 0 && c == '-') return false;
+                    if (++labelLen > 63) return false;
+                } else {
+                    return false;
+                }
+            }
+            if (labelLen == 0) return false;
+            return !requireDot || hasDot;
+        };
+
+        auto splitHostPort = [](const std::string& authority, std::string& hostOut) -> bool {
+            if (authority.empty()) return false;
+            size_t colon = authority.find(':');
+            if (colon == std::string::npos) {
+                hostOut = authority;
+                return true;
+            }
+            if (authority.find(':', colon + 1) != std::string::npos) return false;
+            hostOut = authority.substr(0, colon);
+            std::string port = authority.substr(colon + 1);
+            if (port.empty() || port.size() > 5) return false;
+            for (char c : port) {
+                if (c < '0' || c > '9') return false;
+            }
+            int p = std::stoi(port);
+            return p >= 1 && p <= 65535;
+        };
+
+        if (lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0) {
+            size_t schemeEnd = lower.find("://") + 3;
+            size_t authEnd = lower.find_first_of("/?#", schemeEnd);
+            std::string authority = (authEnd == std::string::npos)
+                                        ? lower.substr(schemeEnd)
+                                        : lower.substr(schemeEnd, authEnd - schemeEnd);
+            std::string host;
+            if (!splitHostPort(authority, host)) return false;
+            if (host != "localhost" && !validHostLabels(host, false)) return false;
+            normalizedUrl = raw;
+            return true;
+        }
+
+        // Reject other explicit URI schemes (javascript:, file:, ms-msdt:, etc.)
+        if (lower.find("://") != std::string::npos) return false;
+
+        // An existing local file/directory must never be misclassified as a web domain
+        // (e.g. "app.config", "vite.dev.ts", "logo.ai").
+        std::error_code ec;
+        if (fs::exists(raw, ec)) return false;
+
+        size_t authEnd = lower.find_first_of("/?#");
+        std::string authority = (authEnd == std::string::npos) ? lower : lower.substr(0, authEnd);
+        std::string host;
+        if (!splitHostPort(authority, host)) return false;
+        if (host == "localhost") {
+            normalizedUrl = "http://" + raw;
+            return true;
+        }
+        if (!validHostLabels(host, true)) return false;
+        size_t lastDot = host.rfind('.');
+        std::string tld = host.substr(lastDot + 1);
+        static const char* kWebTlds[] = {
+            "com", "org", "io", "net", "dev", "ai", "co", "app",
+            "edu", "gov", "gg", "me", "uk", "de", "fr", "jp", "in"
+        };
+        for (const char* allowed : kWebTlds) {
+            if (tld == allowed) {
+                normalizedUrl = "https://" + raw;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool ShellOpenGated(const std::string& openTarget, bool isUrl) {
+        if (openTarget.empty()) return false;
+        for (unsigned char c : openTarget) {
+            if (c < 0x20) {
+                std::cout << "\n  " << C_RED << "✘ Open target rejected: contains control characters." << C_RESET << "\n\n";
+                return false;
+            }
+        }
+        if (isUrl) {
+            std::string lo = openTarget;
+            std::transform(lo.begin(), lo.end(), lo.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lo.rfind("http://", 0) != 0 && lo.rfind("https://", 0) != 0) {
+                std::cout << "\n  " << C_RED << "✘ Open target rejected: only http:// and https:// URLs are permitted." << C_RESET << "\n\n";
+                return false;
+            }
+        } else {
+            if (openTarget.rfind("\\\\", 0) == 0 || openTarget.rfind("//", 0) == 0) {
+                std::cout << "\n  " << C_RED << "✘ Open target rejected: remote UNC paths are not permitted." << C_RESET << "\n\n";
+                return false;
+            }
+            if (openTarget.find("://") != std::string::npos) {
+                std::cout << "\n  " << C_RED << "✘ Open target rejected: unsupported URI scheme." << C_RESET << "\n\n";
+                return false;
+            }
+            size_t colonPos = openTarget.find(':');
+            if (colonPos != std::string::npos &&
+                !(colonPos == 1 && std::isalpha(static_cast<unsigned char>(openTarget[0])) &&
+                  openTarget.find(':', 2) == std::string::npos)) {
+                std::cout << "\n  " << C_RED << "✘ Open target rejected: unsafe URI scheme or alternate data stream." << C_RESET << "\n\n";
+                return false;
+            }
+            if (IsBlockedExecutableExtension(openTarget)) {
+                std::cout << "\n  " << C_RED << "✘ Open target blocked: executable/script files cannot be launched via 'open'. Run explicitly instead." << C_RESET << "\n\n";
+                return false;
+            }
+        }
+        if (!BlastRadiusGate("open " + openTarget)) {
+            std::cout << "  " << C_YELLOW << "◼ Open command aborted — nothing was executed." << C_RESET << "\n\n";
+            return false;
+        }
+#if defined(_WIN32)
+        HINSTANCE hInst = ShellExecuteA(NULL, "open", openTarget.c_str(), NULL, NULL, SW_SHOWNORMAL);
+        return reinterpret_cast<INT_PTR>(hInst) > 32;
+#elif defined(__APPLE__)
+        return neuroshell::safe_exec::RunStatus({"open", openTarget}) == 0;
+#else
+        return neuroshell::safe_exec::RunStatus({"xdg-open", openTarget}) == 0;
+#endif
+    }
+
     void HandleUniversalOpenCommand(const std::string& rawInput) {
         if (!AllowOpaqueOperation("external applications and browsers")) return;
         std::string target = rawInput;
@@ -4664,13 +5103,7 @@ public:
         if (target.empty() || target == "." || target == "folder" || target == "explorer" || target == "here" || target == "cwd") {
             std::string cwd = fs::current_path().string();
             std::cout << "\n  " << C_GREEN << "📂 Opening File Explorer: " << C_BOLD << C_WHITE << cwd << C_RESET << "\n\n";
-#if defined(_WIN32)
-            ShellExecuteA(NULL, "open", cwd.c_str(), NULL, NULL, SW_SHOWNORMAL);
-#elif defined(__APPLE__)
-            neuroshell::safe_exec::RunStatus({"open", cwd});
-#else
-            neuroshell::safe_exec::RunStatus({"xdg-open", cwd});
-#endif
+            ShellOpenGated(cwd, false);
             return;
         }
 
@@ -4681,16 +5114,12 @@ public:
                 int idx = std::stoi(target);
                 if (idx >= 1 && idx <= (int)g_cached_repos.size()) {
                     std::string repoSlug = g_cached_repos[idx - 1].name;
-                    std::string url = "https://github.com/" + repoSlug;
-                    std::cout << "\n  " << C_GREEN << "🌐 Opening GitHub Repository: " << C_BOLD << C_WHITE << url << C_RESET << "\n\n";
-#if defined(_WIN32)
-                    ShellExecuteA(NULL, "open", url.c_str(), NULL, NULL, SW_SHOWNORMAL);
-#elif defined(__APPLE__)
-                    neuroshell::safe_exec::RunStatus({"open", url});
-#else
-                    neuroshell::safe_exec::RunStatus({"xdg-open", url});
-#endif
-                    return;
+                    if (neuroshell::safe_exec::IsValidRepoSlug(repoSlug)) {
+                        std::string url = "https://github.com/" + repoSlug;
+                        std::cout << "\n  " << C_GREEN << "🌐 Opening GitHub Repository: " << C_BOLD << C_WHITE << url << C_RESET << "\n\n";
+                        ShellOpenGated(url, true);
+                        return;
+                    }
                 }
             } catch (const std::exception&) {
                 // Out-of-range integer — fall through to normal resolution.
@@ -4701,49 +5130,26 @@ public:
         if (target.find('/') != std::string::npos && target.rfind("http", 0) != 0 && neuroshell::safe_exec::IsValidRepoSlug(target)) {
             std::string url = "https://github.com/" + target;
             std::cout << "\n  " << C_GREEN << "🌐 Opening GitHub Repository: " << C_BOLD << C_WHITE << url << C_RESET << "\n\n";
-#if defined(_WIN32)
-            ShellExecuteA(NULL, "open", url.c_str(), NULL, NULL, SW_SHOWNORMAL);
-#elif defined(__APPLE__)
-            neuroshell::safe_exec::RunStatus({"open", url});
-#else
-            neuroshell::safe_exec::RunStatus({"xdg-open", url});
-#endif
+            ShellOpenGated(url, true);
             return;
         }
 
-        // 4. URL or Web Domain (e.g. "open https://google.com" or "open google.com")
+        // 4. URL or Web Domain (strict scheme or exact final TLD label; never substring match)
         std::string lowerTarget = target;
         std::transform(lowerTarget.begin(), lowerTarget.end(), lowerTarget.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (lowerTarget.rfind("http://", 0) == 0 || lowerTarget.rfind("https://", 0) == 0 ||
-            lowerTarget.find(".com") != std::string::npos || lowerTarget.find(".org") != std::string::npos ||
-            lowerTarget.find(".io") != std::string::npos || lowerTarget.find(".net") != std::string::npos ||
-            lowerTarget.find(".dev") != std::string::npos || lowerTarget.find(".ai") != std::string::npos ||
-            lowerTarget.find(".co") != std::string::npos || lowerTarget.rfind("localhost", 0) == 0) {
-            std::string fullUrl = target;
-            if (fullUrl.rfind("http://", 0) != 0 && fullUrl.rfind("https://", 0) != 0) {
-                fullUrl = (fullUrl.rfind("localhost", 0) == 0) ? ("http://" + fullUrl) : ("https://" + fullUrl);
-            }
+        std::string fullUrl;
+        if (IsWebUrlOrDomain(target, fullUrl)) {
             std::cout << "\n  " << C_GREEN << "🌐 Opening Website: " << C_BOLD << C_WHITE << fullUrl << C_RESET << "\n\n";
-#if defined(_WIN32)
-            ShellExecuteA(NULL, "open", fullUrl.c_str(), NULL, NULL, SW_SHOWNORMAL);
-#elif defined(__APPLE__)
-            neuroshell::safe_exec::RunStatus({"open", fullUrl});
-#else
-            neuroshell::safe_exec::RunStatus({"xdg-open", fullUrl});
-#endif
+            ShellOpenGated(fullUrl, true);
             return;
         }
 
         // 5. Local File or Directory (e.g. "open README.md", "open src", "open C:\...")
-        if (fs::exists(target)) {
+        // Executable/script extensions are blocked inside ShellOpenGated.
+        std::error_code existsEc;
+        if (fs::exists(target, existsEc)) {
             std::cout << "\n  " << C_GREEN << "⚡ Opening Local Target: " << C_BOLD << C_WHITE << target << C_RESET << "\n\n";
-#if defined(_WIN32)
-            ShellExecuteA(NULL, "open", target.c_str(), NULL, NULL, SW_SHOWNORMAL);
-#elif defined(__APPLE__)
-            neuroshell::safe_exec::RunStatus({"open", target});
-#else
-            neuroshell::safe_exec::RunStatus({"xdg-open", target});
-#endif
+            ShellOpenGated(target, false);
             return;
         }
 
@@ -4753,15 +5159,9 @@ public:
         for (const auto& kf : knownFolders) {
             if (lowerTarget == kf || lowerTarget == kf + " folder" || lowerTarget == kf + " directory") {
                 fs::path folderPath = home / kf;
-                if (fs::exists(folderPath)) {
+                if (fs::exists(folderPath, existsEc)) {
                     std::cout << "\n  " << C_GREEN << "📁 Opening Folder: " << C_BOLD << C_WHITE << folderPath.string() << C_RESET << "\n\n";
-#if defined(_WIN32)
-                    ShellExecuteA(NULL, "open", folderPath.string().c_str(), NULL, NULL, SW_SHOWNORMAL);
-#elif defined(__APPLE__)
-                    neuroshell::safe_exec::RunStatus({"open", folderPath.string()});
-#else
-                    neuroshell::safe_exec::RunStatus({"xdg-open", folderPath.string()});
-#endif
+                    ShellOpenGated(folderPath.string(), false);
                     return;
                 }
             }
@@ -4775,16 +5175,42 @@ public:
                 break;
             }
         }
-        cleanApp.erase(0, cleanApp.find_first_not_of(" \t"));
-        cleanApp.erase(cleanApp.find_last_not_of(" \t") + 1);
+        size_t appStart = cleanApp.find_first_not_of(" \t");
+        if (appStart != std::string::npos) {
+            size_t appEnd = cleanApp.find_last_not_of(" \t");
+            cleanApp = cleanApp.substr(appStart, appEnd - appStart + 1);
+        } else {
+            cleanApp.clear();
+        }
 
 #if defined(_WIN32)
-        // Instant Win32 App Paths launch (Chrome, Edge, Notepad, VS Code, Calculator, Spotify, etc.)
-        if (!cleanApp.empty()) {
-            HINSTANCE hInst = ShellExecuteA(NULL, "open", cleanApp.c_str(), NULL, NULL, SW_SHOWNORMAL);
-            if ((INT_PTR)hInst > 32) {
-                std::cout << "\n  " << C_GREEN << "🚀 Launched: " << C_BOLD << C_WHITE << cleanApp << C_RESET << "\n\n";
-                return;
+        // Win32 App Paths launch (Chrome, Edge, Notepad, VS Code, Calculator, etc.):
+        // Block executable extensions, path/URI smuggling, and CWD binary planting,
+        // and require BlastRadiusGate approval before ShellExecuteA.
+        if (!cleanApp.empty() && !IsBlockedExecutableExtension(cleanApp)) {
+            bool safeAppName = cleanApp.size() <= 64 && cleanApp.front() != '-' && cleanApp.front() != '.' &&
+                               cleanApp.find("..") == std::string::npos &&
+                               std::all_of(cleanApp.begin(), cleanApp.end(), [](unsigned char c) {
+                                   return std::isalnum(c) || c == '_' || c == '-' || c == ' ';
+                               });
+            if (safeAppName) {
+                // Guard against CWD binary planting: never let ShellExecuteA resolve
+                // a planted executable/script in the current working directory.
+                bool plantedInCwd = false;
+                static const char* kCwdExts[] = {
+                    "", ".exe", ".bat", ".cmd", ".com", ".ps1", ".vbs", ".js", ".wsf", ".hta", ".msi", ".lnk"
+                };
+                for (const char* ext : kCwdExts) {
+                    std::error_code cwdEc;
+                    if (fs::exists(fs::current_path(cwdEc) / (cleanApp + ext), cwdEc)) {
+                        plantedInCwd = true;
+                        break;
+                    }
+                }
+                if (!plantedInCwd && ShellOpenGated(cleanApp, false)) {
+                    std::cout << "\n  " << C_GREEN << "🚀 Launched: " << C_BOLD << C_WHITE << cleanApp << C_RESET << "\n\n";
+                    return;
+                }
             }
         }
 #endif
@@ -6030,10 +6456,12 @@ public:
                 if (neuroshell::ShouldSandbox(sandboxMode, true, sandboxEscalated)) {
                     neuroshell::SandboxSpec spec;
                     spec.enabled = true;
+                    const char* lowIl = std::getenv("NEUROSHELL_SANDBOX_LOW_INTEGRITY");
+                    spec.low_integrity = lowIl && *lowIl && std::string(lowIl) != "0";
                     spec.project_dir = tabs[activeTabIdx].cwd;
                     spec.rw_paths.push_back("/tmp");
                     planSbx = neuroshell::PreparedSandbox::Prepare(spec);
-                    if (planSbx.landlock_available) {
+                    if (planSbx.IsAvailable()) {
                         planSbxPtr = &planSbx;
                     } else if (sandboxMode == neuroshell::SandboxMode::Strict) {
                         std::cout << "  " << C_RED << "✘ Kernel sandbox (strict mode) is unavailable — refusing multi-step plan." << C_RESET << "\n\n";
@@ -6139,27 +6567,37 @@ public:
         if (neuroshell::ShouldSandbox(sandboxMode, wasAiTranslated, sandboxEscalated)) {
             neuroshell::SandboxSpec spec;
             spec.enabled = true;
+            const char* lowIl = std::getenv("NEUROSHELL_SANDBOX_LOW_INTEGRITY");
+            spec.low_integrity = lowIl && *lowIl && std::string(lowIl) != "0";
             spec.project_dir = tabs[activeTabIdx].cwd;
             spec.rw_paths.push_back("/tmp");
             // Never grant sandboxed children write access to ~/.neuroshell (config/history/master key).
             preparedSbx = neuroshell::PreparedSandbox::Prepare(spec);
-            if (preparedSbx.landlock_available) {
+            if (preparedSbx.IsAvailable()) {
                 sbxPtr = &preparedSbx;
+#if defined(_WIN32)
+                std::cout << "  " << C_MUTED << "⛨ kernel sandbox: Job Object + Restricted Token"
+                          << (spec.low_integrity ? " (Low Integrity)" : "")
+                          << " — prefix '!' to escalate" << C_RESET << "\n";
+#elif defined(__APPLE__)
+                std::cout << "  " << C_MUTED << "⛨ kernel sandbox: writes confined to "
+                          << tabs[activeTabIdx].cwd << " (Seatbelt + rlimit) — prefix '!' to escalate"
+                          << C_RESET << "\n";
+#else
                 std::cout << "  " << C_MUTED << "⛨ kernel sandbox: writes confined to "
                           << tabs[activeTabIdx].cwd << " (Landlock ABI "
                           << preparedSbx.landlock_abi << ") — prefix '!' to escalate"
                           << C_RESET << "\n";
+#endif
             } else if (sandboxMode == neuroshell::SandboxMode::Strict) {
                 std::cout << "  " << C_RED << "✘ Kernel sandbox (strict mode) is unavailable on this "
                           << "platform — refusing to execute unconfined. Prefix '!' to escalate explicitly."
                           << C_RESET << "\n\n";
                 return;
             } else {
-#if !defined(_WIN32)
                 std::cout << "  " << C_YELLOW << "⛨ kernel sandbox unavailable on this "
                           << "system — running unconfined (blast-radius heuristics "
                           << "still active)." << C_RESET << "\n";
-#endif
             }
         }
 
@@ -6403,10 +6841,12 @@ static int RunBatchCommand(const std::string& input, const std::string& shell, b
     if (neuroshell::ShouldSandbox(mode, translated, false)) {
         neuroshell::SandboxSpec spec;
         spec.enabled = true;
+        const char* lowIl = std::getenv("NEUROSHELL_SANDBOX_LOW_INTEGRITY");
+        spec.low_integrity = lowIl && *lowIl && std::string(lowIl) != "0";
         spec.project_dir = fs::current_path().string();
         spec.rw_paths.push_back("/tmp");
         prepared = neuroshell::PreparedSandbox::Prepare(spec);
-        if (prepared.landlock_available) {
+        if (prepared.IsAvailable()) {
             sandbox = &prepared;
         } else if (mode == neuroshell::SandboxMode::Strict) {
             std::cerr << "Kernel sandbox (strict mode) is unavailable on this platform; nothing executed.\n";

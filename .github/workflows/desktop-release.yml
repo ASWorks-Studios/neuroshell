@@ -1,0 +1,193 @@
+name: Desktop Release (Unsigned 3-OS)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Platforms to build (all, linux, macos, windows)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - linux
+          - macos
+          - windows
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop-check:
+    name: Desktop Check (${{ matrix.os }})
+    if: github.event_name == 'push' || inputs.platforms == 'all'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+      - name: Install Linux WebKitGTK & build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libjavascriptcoregtk-4.1-dev
+      - name: TypeScript check
+        working-directory: desktop
+        run: |
+          npm ci
+          npx tsc --noEmit
+      - name: Rust unit tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+
+  build-windows:
+    name: Build Windows (Unsigned x64)
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'windows'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+      - name: TypeScript & Rust tests
+        run: |
+          cd desktop
+          npm ci
+          npx tsc --noEmit
+          cd src-tauri
+          cargo test --locked
+      - name: Build Tauri binary
+        working-directory: desktop
+        run: npm run tauri build -- --no-bundle
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          "ISCC_EXE=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Build Inno Setup installer & portable ZIP (unsigned)
+        run: python scripts/build_desktop_installer.py --skip-models
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows
+          path: |
+            dist/release_assets/NeuroShell-Terminal-Setup-*-x64.exe
+            dist/release_assets/NeuroShellTerminal-*-win-x64-portable.zip
+
+  build-linux:
+    name: Build Linux (AppImage / DEB / llama runtime)
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'linux'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+      - name: Install Linux packaging deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev libjavascriptcoregtk-4.1-dev libfuse2 file dpkg-dev curl
+      - name: Run Rust unit tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+      - name: Build self-contained AppImage, DEB & llama.cpp runtime ZIP
+        run: bash scripts/build_linux_packages.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux
+          path: dist/linux/*
+
+  build-macos:
+    name: Build macOS Ad-Hoc ARM64 (DMG & llama runtime)
+    if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == 'macos'
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+      - name: Run Rust unit tests
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+      - name: Build self-contained ad-hoc DMG & llama.cpp runtime ZIP
+        run: bash scripts/build_macos_dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-aarch64
+          path: dist/macos/*
+
+  draft-desktop-release:
+    name: Create Unsigned Draft Release
+    needs: [build-windows, build-linux, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect assets & generate unified SHA256SUMS.txt
+        run: |
+          mkdir -p release_out
+          find artifacts -type f \( -name '*.exe' -o -name '*.zip' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.dmg' \) -exec cp {} release_out/ \;
+          (cd release_out && sha256sum * | sort -k2 > SHA256SUMS.txt)
+          cat release_out/SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: release_out/*
+          body: |
+            ## Unsigned Open-Source Desktop Release
+
+            NeuroShell Terminal is distributed free and **unsigned** (no commercial Windows Authenticode cert and no Apple Developer ID / notarization; macOS builds use ad-hoc signing `-`). Verify every download against `SHA256SUMS.txt`.
+
+            - **Windows:** Run `NeuroShell-Terminal-Setup-*.exe` → SmartScreen **More info** → **Run anyway** (verify with `Get-FileHash <file> -Algorithm SHA256`).
+            - **macOS:** Drag `.app` to `/Applications` and run `xattr -cr "/Applications/NeuroShell Terminal.app"` once (or `brew install --cask --no-quarantine neuroshell-terminal`).
+            - **Linux:** `chmod +x *.AppImage && ./NeuroShell-Terminal-*-linux-x64.AppImage`, or install the `.deb`.
+
+            Full guide: [docs/UNSIGNED_INSTALL_GUIDE.md](https://github.com/ASWorks-Studios/neuroshell/blob/${{ github.ref_name }}/docs/UNSIGNED_INSTALL_GUIDE.md) · Privacy: [PRIVACY.md](https://github.com/ASWorks-Studios/neuroshell/blob/${{ github.ref_name }}/PRIVACY.md)

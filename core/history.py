@@ -13,10 +13,34 @@ import math
 import sqlite3
 import threading
 import time
+import weakref
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from config import DB_FILE
+
+
+class _ThreadConnHandle:
+    """Thread-local wrapper that closes its SQLite connection when its thread exits
+    or when HistoryStore.close() runs, preventing FD/memory leaks for ephemeral threads."""
+
+    __slots__ = ("conn", "generation", "__weakref__")
+
+    def __init__(self, conn: sqlite3.Connection, generation: int):
+        self.conn: sqlite3.Connection | None = conn
+        self.generation = generation
+
+    def close(self) -> None:
+        conn = self.conn
+        if conn is not None:
+            self.conn = None
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def __del__(self):
+        self.close()
 
 # ═══════════════════════════════════════════════════════════
 # Data Models
@@ -78,13 +102,15 @@ class HistoryStore:
     DEFAULT_RETENTION_DAYS = 90
     MAX_PREVIEW_LENGTH = 1000
     MAX_EXPORT_RECORDS = 100_000
+    MAX_IMPORT_BYTES = 50 * 1024 * 1024  # 50 MiB import_json cap
 
     def __init__(self, db_path: Path | None = None):
         self.db_path = db_path or DB_FILE
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
-        self._all_conns: set[sqlite3.Connection] = set()
+        self._all_conns: weakref.WeakSet[_ThreadConnHandle] = weakref.WeakSet()
         self._conns_lock = threading.Lock()
+        self._close_gen = 0
         self._write_lock = threading.RLock()
         self._init_db()
 
@@ -94,10 +120,21 @@ class HistoryStore:
 
     @_conn.setter
     def _conn(self, val: sqlite3.Connection | None):
-        self._local.conn = val
+        if val is None:
+            handle = getattr(self._local, "handle", None)
+            if handle is not None:
+                handle.conn = None
+            self._local.handle = None
+        else:
+            with self._conns_lock:
+                gen = self._close_gen
+                handle = _ThreadConnHandle(val, gen)
+                self._all_conns.add(handle)
+            self._local.handle = handle
 
     def _get_conn(self) -> sqlite3.Connection:
-        if not hasattr(self._local, "conn") or self._local.conn is None:
+        handle = getattr(self._local, "handle", None)
+        if handle is None or handle.conn is None or handle.generation != self._close_gen:
             # Queries remain thread-local. Permit the shutdown thread to close
             # connections after workers have stopped, including on Windows.
             conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
@@ -107,10 +144,11 @@ class HistoryStore:
             conn.execute("PRAGMA cache_size=-8000")    # 8MB cache
             conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA mmap_size=16777216")   # 16MB bounded mmap per connection
-            self._local.conn = conn
             with self._conns_lock:
-                self._all_conns.add(conn)
-        return self._local.conn
+                handle = _ThreadConnHandle(conn, self._close_gen)
+                self._all_conns.add(handle)
+            self._local.handle = handle
+        return handle.conn
 
     def _init_db(self):
         """Create tables, indexes, and FTS5 virtual table."""
@@ -306,30 +344,45 @@ class HistoryStore:
 
         return row_id
 
+    @staticmethod
+    def _sanitize_fts_query(query: str) -> str:
+        """Quote user tokens so FTS5 operators (NEAR, *, NOT, quotes, column filters) cannot inject syntax."""
+        tokens = [t.strip() for t in query.split() if t.strip()]
+        if not tokens:
+            return ""
+        return " ".join('"' + t.replace('"', '""') + '"' for t in tokens)
+
     def search_commands(self, query: str, limit: int = 20) -> list[CommandRecord]:
-        """Full-text search with FTS5, falling back to LIKE."""
+        """Full-text search with sanitized FTS5, falling back to escaped LIKE."""
+        if not isinstance(query, str) or not query.strip():
+            return []
         conn = self._get_conn()
 
-        # Try FTS5 first
-        try:
-            rows = conn.execute("""
-                SELECT c.* FROM commands c
-                JOIN commands_fts f ON c.id = f.rowid
-                WHERE commands_fts MATCH ?
-                ORDER BY rank
-                LIMIT ?
-            """, (query, limit)).fetchall()
-            if rows:
-                return [self._row_to_record(r) for r in rows]
-        except sqlite3.OperationalError:
-            pass
+        # Try FTS5 first with quoted literal tokens
+        fts_query = self._sanitize_fts_query(query)
+        if fts_query:
+            try:
+                rows = conn.execute("""
+                    SELECT c.* FROM commands c
+                    JOIN commands_fts f ON c.id = f.rowid
+                    WHERE commands_fts MATCH ?
+                    ORDER BY rank
+                    LIMIT ?
+                """, (fts_query, limit)).fetchall()
+                if rows:
+                    return [self._row_to_record(r) for r in rows]
+            except sqlite3.OperationalError:
+                pass
 
-        # Fallback to LIKE search
+        # Fallback to LIKE search with wildcard escaping
+        pattern = f"%{self._escape_like(query)}%"
         rows = conn.execute("""
             SELECT * FROM commands
-            WHERE command LIKE ? OR original_nl LIKE ? OR tags LIKE ?
+            WHERE command LIKE ? ESCAPE '\\'
+               OR original_nl LIKE ? ESCAPE '\\'
+               OR tags LIKE ? ESCAPE '\\'
             ORDER BY timestamp DESC LIMIT ?
-        """, (f"%{query}%", f"%{query}%", f"%{query}%", limit)).fetchall()
+        """, (pattern, pattern, pattern, limit)).fetchall()
 
         return [self._row_to_record(r) for r in rows]
 
@@ -603,20 +656,20 @@ class HistoryStore:
     def set_alias(self, name: str, expansion: str):
         """Set a command alias."""
         conn = self._get_conn()
-        conn.execute("""
-            INSERT OR REPLACE INTO aliases (name, expansion, created, use_count)
-            VALUES (?, ?, ?, COALESCE((SELECT use_count FROM aliases WHERE name = ?), 0))
-        """, (name, expansion, time.time(), name))
-        conn.commit()
+        with self._write_lock, conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO aliases (name, expansion, created, use_count)
+                VALUES (?, ?, ?, COALESCE((SELECT use_count FROM aliases WHERE name = ?), 0))
+            """, (name, expansion, time.time(), name))
 
     def get_alias(self, name: str) -> str | None:
         """Get alias expansion."""
         conn = self._get_conn()
-        row = conn.execute("SELECT expansion FROM aliases WHERE name = ?", (name,)).fetchone()
-        if row:
-            conn.execute("UPDATE aliases SET use_count = use_count + 1 WHERE name = ?", (name,))
-            conn.commit()
-            return row["expansion"]
+        with self._write_lock, conn:
+            row = conn.execute("SELECT expansion FROM aliases WHERE name = ?", (name,)).fetchone()
+            if row:
+                conn.execute("UPDATE aliases SET use_count = use_count + 1 WHERE name = ?", (name,))
+                return row["expansion"]
         return None
 
     def list_aliases(self) -> list[dict]:
@@ -628,9 +681,9 @@ class HistoryStore:
     def remove_alias(self, name: str) -> bool:
         """Remove an alias."""
         conn = self._get_conn()
-        cursor = conn.execute("DELETE FROM aliases WHERE name = ?", (name,))
-        conn.commit()
-        return cursor.rowcount > 0
+        with self._write_lock, conn:
+            cursor = conn.execute("DELETE FROM aliases WHERE name = ?", (name,))
+            return cursor.rowcount > 0
 
     # ═══════════════════════════════════════════════════════
     # Feedback
@@ -642,14 +695,14 @@ class HistoryStore:
                        source: str = "", confidence: float = 0):
         """Store user feedback on a suggestion."""
         conn = self._get_conn()
-        conn.execute("""
-            INSERT INTO feedback (
-                timestamp, suggestion_type, original_input,
-                suggested_output, user_correction, signal, source, confidence
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (time.time(), suggestion_type, original_input,
-              suggested_output, user_correction, signal, source, confidence))
-        conn.commit()
+        with self._write_lock, conn:
+            conn.execute("""
+                INSERT INTO feedback (
+                    timestamp, suggestion_type, original_input,
+                    suggested_output, user_correction, signal, source, confidence
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (time.time(), suggestion_type, original_input,
+                  suggested_output, user_correction, signal, source, confidence))
 
     def get_feedback_stats(self) -> dict:
         """Get comprehensive feedback statistics."""
@@ -690,29 +743,29 @@ class HistoryStore:
     def start_session(self, session_id: str, cwd: str, workspace_type: str = ""):
         """Start a new session."""
         conn = self._get_conn()
-        conn.execute("""
-            INSERT INTO sessions (id, start_time, cwd, workspace_type)
-            VALUES (?, ?, ?, ?)
-        """, (session_id, time.time(), cwd, workspace_type))
-        conn.commit()
+        with self._write_lock, conn:
+            conn.execute("""
+                INSERT INTO sessions (id, start_time, cwd, workspace_type)
+                VALUES (?, ?, ?, ?)
+            """, (session_id, time.time(), cwd, workspace_type))
 
     def end_session(self, session_id: str):
         """End a session with computed statistics."""
         conn = self._get_conn()
-        stats = conn.execute("""
-            SELECT
-                COUNT(*) as cnt,
-                SUM(CASE WHEN exit_code != 0 THEN 1 ELSE 0 END) as errors,
-                AVG(duration_ms) as avg_ms
-            FROM commands WHERE session_id = ?
-        """, (session_id,)).fetchone()
+        with self._write_lock, conn:
+            stats = conn.execute("""
+                SELECT
+                    COUNT(*) as cnt,
+                    SUM(CASE WHEN exit_code != 0 THEN 1 ELSE 0 END) as errors,
+                    AVG(duration_ms) as avg_ms
+                FROM commands WHERE session_id = ?
+            """, (session_id,)).fetchone()
 
-        conn.execute("""
-            UPDATE sessions SET end_time = ?, command_count = ?,
-                   error_count = ?, avg_duration_ms = ?
-            WHERE id = ?
-        """, (time.time(), stats["cnt"], stats["errors"], stats["avg_ms"] or 0, session_id))
-        conn.commit()
+            conn.execute("""
+                UPDATE sessions SET end_time = ?, command_count = ?,
+                       error_count = ?, avg_duration_ms = ?
+                WHERE id = ?
+            """, (time.time(), stats["cnt"], stats["errors"], stats["avg_ms"] or 0, session_id))
 
     def get_session_history(self, limit: int = 10) -> list[dict]:
         """Get recent session summaries."""
@@ -769,7 +822,12 @@ class HistoryStore:
 
     def import_json(self, filepath: Path) -> int:
         """Validate and import a whole history file atomically, retaining metadata."""
-        data = json.loads(Path(filepath).read_text(encoding="utf-8"))
+        path = Path(filepath)
+        if path.stat().st_size > self.MAX_IMPORT_BYTES:
+            raise ValueError(
+                f"History import file exceeds {self.MAX_IMPORT_BYTES // (1024 * 1024)} MiB limit"
+            )
+        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, list) or len(data) > self.MAX_EXPORT_RECORDS:
             raise ValueError(f"History must be an array of at most {self.MAX_EXPORT_RECORDS} records")
         records = []
@@ -793,7 +851,7 @@ class HistoryStore:
                     raise ValueError(f"Invalid {key} in history record {index + 1}")
             records.append(CommandRecord(**values))
         conn = self._get_conn()
-        with conn:
+        with self._write_lock, conn:
             for record in records:
                 self._insert_command(conn, record)
         return len(records)
@@ -938,11 +996,10 @@ class HistoryStore:
     def close(self):
         """Close all thread-local connections after the owner stops its workers."""
         with self._conns_lock:
-            for c in list(self._all_conns):
-                try:
-                    c.close()
-                except Exception:
-                    pass
+            self._close_gen += 1
+            handles = list(self._all_conns)
             self._all_conns.clear()
-        if hasattr(self._local, "conn"):
-            self._local.conn = None
+        for handle in handles:
+            handle.close()
+        if hasattr(self._local, "handle"):
+            self._local.handle = None

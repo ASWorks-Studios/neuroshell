@@ -9,6 +9,82 @@ use std::time::{SystemTime, UNIX_EPOCH};
 static REQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 static LAST_DAEMON_SPAWN_MS: AtomicU64 = AtomicU64::new(0);
 static DAEMON_MUTEX: Mutex<()> = Mutex::new(());
+static DAEMON_CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
+#[cfg(windows)]
+static DAEMON_JOB: Mutex<Option<isize>> = Mutex::new(None);
+
+#[cfg(windows)]
+fn attach_daemon_job_object(pid: u32) -> Option<isize> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            CloseHandle(job);
+            return None;
+        }
+        let proc: HANDLE = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if proc.is_null() {
+            CloseHandle(job);
+            return None;
+        }
+        let assigned = AssignProcessToJobObject(job, proc);
+        CloseHandle(proc);
+        if assigned == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as isize)
+    }
+}
+
+pub fn shutdown_daemon() {
+    if let Ok(mut guard) = DAEMON_CHILD.lock() {
+        if let Some(mut child) = guard.take() {
+            #[cfg(unix)]
+            {
+                let pid = child.id();
+                let _ = std::process::Command::new("kill")
+                    .args(["-TERM", &format!("-{pid}")])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(mut jguard) = DAEMON_JOB.lock() {
+        if let Some(handle) = jguard.take() {
+            if handle != 0 {
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(
+                        handle as windows_sys::Win32::Foundation::HANDLE,
+                    );
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuggestionDto {
@@ -62,6 +138,10 @@ pub struct DiagnoseResponseDto {
     pub root_cause: String,
     pub auto_fix: String,
     pub confidence: f64,
+    #[serde(default)]
+    pub risk_level: String,
+    #[serde(default)]
+    pub needs_confirmation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +160,19 @@ fn find_neuroshell_root() -> Option<PathBuf> {
         }
     }
     if let Ok(exe) = std::env::current_exe() {
+        // macOS .app bundle: Contents/MacOS/<bin> -> Contents/Resources[/neuroshell]
+        if let Some(macos_dir) = exe.parent() {
+            if let Some(contents_dir) = macos_dir.parent() {
+                let res_dir = contents_dir.join("Resources");
+                if res_dir.join("core").join("ipc_server.py").is_file() {
+                    return Some(res_dir);
+                }
+                let res_sub = res_dir.join("neuroshell");
+                if res_sub.join("core").join("ipc_server.py").is_file() {
+                    return Some(res_sub);
+                }
+            }
+        }
         for anc in exe.ancestors() {
             if anc.join("core").join("ipc_server.py").is_file() {
                 return Some(anc.to_path_buf());
@@ -88,6 +181,29 @@ fn find_neuroshell_root() -> Option<PathBuf> {
             if sub.join("core").join("ipc_server.py").is_file() {
                 return Some(sub);
             }
+        }
+    }
+    // AppImage runtime mount root ($APPDIR)
+    if let Ok(appdir) = std::env::var("APPDIR") {
+        let base = PathBuf::from(appdir);
+        for rel in ["usr/lib/neuroshell", "usr/share/neuroshell"] {
+            let cand = base.join(rel);
+            if cand.join("core").join("ipc_server.py").is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    // Standard Linux/Flatpak/Snap install locations
+    #[cfg(not(windows))]
+    for abs in [
+        "/app/share/neuroshell",
+        "/usr/lib/neuroshell",
+        "/usr/share/neuroshell",
+        "/opt/neuroshell",
+    ] {
+        let cand = PathBuf::from(abs);
+        if cand.join("core").join("ipc_server.py").is_file() {
+            return Some(cand);
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
@@ -116,7 +232,7 @@ fn find_python_executable(root: &Path) -> String {
             return venv.to_string_lossy().into_owned();
         }
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-            for ver in ["Python312", "Python311", "Python310"] {
+            for ver in ["Python314", "Python313", "Python312", "Python311", "Python310"] {
                 let p = Path::new(&local_app)
                     .join("Programs")
                     .join("Python")
@@ -127,13 +243,33 @@ fn find_python_executable(root: &Path) -> String {
                 }
             }
         }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            for ver in ["Python314", "Python313", "Python312", "Python311", "Python310"] {
+                let p = Path::new(&pf).join(ver).join("python.exe");
+                if p.is_file() {
+                    return p.to_string_lossy().into_owned();
+                }
+            }
+        }
         "python.exe".into()
     }
     #[cfg(not(windows))]
     {
+        let bundled = root.join("python_runtime").join("bin").join("python3");
+        if bundled.is_file() {
+            return bundled.to_string_lossy().into_owned();
+        }
         let venv = root.join(".venv").join("bin").join("python3");
         if venv.is_file() {
             return venv.to_string_lossy().into_owned();
+        }
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            for bin in ["python3.12", "python3.11", "python3"] {
+                let p = Path::new(dir).join(bin);
+                if p.is_file() {
+                    return p.to_string_lossy().into_owned();
+                }
+            }
         }
         "python3".into()
     }
@@ -147,8 +283,12 @@ fn send_pipe_message(payload: &str) -> Result<String, String> {
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING};
     use windows_sys::Win32::System::Pipes::{SetNamedPipeHandleState, WaitNamedPipeW, PIPE_READMODE_MESSAGE};
 
-    let pipe_name = r"\\.\pipe\neuroshell_ipc";
-    let wide: Vec<u16> = OsStr::new(pipe_name).encode_wide().chain(Some(0)).collect();
+    let pipe_name = std::env::var("NEUROSHELL_IPC_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| r"\\.\pipe\neuroshell_ipc".to_string());
+    let wide: Vec<u16> = OsStr::new(&pipe_name).encode_wide().chain(Some(0)).collect();
 
     unsafe {
         let mut h_pipe = CreateFileW(
@@ -188,10 +328,10 @@ fn send_pipe_message(payload: &str) -> Result<String, String> {
             &mut written,
             std::ptr::null_mut(),
         );
-        if ok_w == 0 {
+        if ok_w == 0 || (written as usize) != bytes.len() {
             let err = GetLastError();
             CloseHandle(h_pipe);
-            return Err(format!("IPC write failed (err {err})"));
+            return Err(format!("IPC write incomplete or failed (err {err}, {written}/{})", bytes.len()));
         }
 
         let mut out = Vec::<u8>::with_capacity(4096);
@@ -211,12 +351,17 @@ fn send_pipe_message(payload: &str) -> Result<String, String> {
             if ok_r != 0 {
                 break;
             }
-            if GetLastError() == ERROR_MORE_DATA {
+            let rerr = GetLastError();
+            if rerr == ERROR_MORE_DATA {
                 continue;
             }
-            break;
+            CloseHandle(h_pipe);
+            return Err(format!("IPC read failed (err {rerr})"));
         }
         CloseHandle(h_pipe);
+        if out.is_empty() {
+            return Err("IPC server closed without replying".into());
+        }
         String::from_utf8(out).map_err(|e| format!("Invalid UTF-8 from IPC: {e}"))
     }
 }
@@ -226,13 +371,22 @@ fn send_pipe_message(payload: &str) -> Result<String, String> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-    let sock = Path::new(&home).join(".neuroshell").join("ipc.sock");
+    let sock = std::env::var("NEUROSHELL_IPC_ENDPOINT")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new(&home).join(".neuroshell").join("ipc.sock"));
     let mut stream = UnixStream::connect(&sock).map_err(|e| format!("IPC socket error: {e}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     stream.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
     stream.write_all(b"\n").map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).map_err(|e| e.to_string())?;
+    let n = BufReader::new(stream).read_line(&mut line).map_err(|e| e.to_string())?;
+    if n == 0 || line.trim().is_empty() {
+        return Err("IPC socket closed without replying".into());
+    }
     Ok(line)
 }
 
@@ -252,15 +406,22 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return Err("Only http:// and https:// URLs are permitted".into());
     }
-    if trimmed.chars().any(|c| c.is_control() || matches!(c, '"' | '\'' | '`' | '&' | '|' | ';' | '<' | '>')) {
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '|' | ';' | '<' | '>')) {
         return Err("URL contains unsupported characters".into());
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd.exe")
-            .args(["/C", "start", "", trimmed])
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let rundll = Path::new(&sys_root).join("System32").join("rundll32.exe");
+        let exe = if rundll.is_file() {
+            rundll.to_string_lossy().into_owned()
+        } else {
+            "rundll32.exe".into()
+        };
+        std::process::Command::new(exe)
+            .args(["url.dll,FileProtocolHandler", trimmed])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Failed to open browser: {e}"))?;
@@ -336,7 +497,31 @@ pub fn ensure_daemon_started_async() {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let _ = cmd.spawn();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        if let Ok(child) = cmd.spawn() {
+            #[cfg(windows)]
+            {
+                let job = attach_daemon_job_object(child.id());
+                if let Ok(mut jg) = DAEMON_JOB.lock() {
+                    if let Some(old) = jg.replace(job.unwrap_or(0)) {
+                        if old != 0 {
+                            unsafe {
+                                windows_sys::Win32::Foundation::CloseHandle(
+                                    old as windows_sys::Win32::Foundation::HANDLE,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut cg) = DAEMON_CHILD.lock() {
+                *cg = Some(child);
+            }
+        }
     });
 }
 
@@ -536,6 +721,8 @@ pub fn diagnose_error(
         root_cause,
         auto_fix,
         confidence,
+        risk_level: val.get("risk_level").and_then(|v| v.as_str()).unwrap_or("CAUTION").into(),
+        needs_confirmation: val.get("needs_confirmation").and_then(|v| v.as_bool()).unwrap_or(true),
     })
 }
 
@@ -552,12 +739,13 @@ pub fn record_translation(query: &str, command: &str, cwd: &str, shell: &str, ex
     );
 }
 
-pub fn execute_slash(command: &str, cwd: &str) -> Result<SlashResponseDto, String> {
+pub fn execute_slash(command: &str, cwd: &str, shell: &str) -> Result<SlashResponseDto, String> {
     let val = rpc_call(
         "slash",
         json!({
             "command": command,
             "cwd": cwd,
+            "shell": shell,
         }),
     )?;
     Ok(SlashResponseDto {

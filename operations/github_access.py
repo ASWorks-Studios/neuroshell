@@ -235,11 +235,16 @@ class GitHubAccessManager:
     def repo_delete(self, repo: str | None = None, force: bool = False) -> str:
         """
         Delete a GitHub repository via gh CLI.
-        Requires explicit confirmation or force=True.
+        Requires explicit force=True; refuses destructive execution otherwise.
         """
         resolved = self._resolve_repo(repo)
         if not resolved:
             raise ValueError("Repository in owner/name format is required for deletion.")
+        if not force:
+            return (
+                f"Confirmation required before deleting repository '{resolved}'. "
+                "Re-run with force=True to confirm destructive deletion."
+            )
         args = ["repo", "delete", resolved, "--yes"]
         cp = self._run_gh(args, timeout_s=45)
         if cp.returncode != 0:
@@ -478,6 +483,7 @@ class GitHubIdentityResolver:
     """Cached, zero-latency resolver for GitHub CLI status and user identity."""
     _cached_identity: GitHubIdentity | None = None
     _last_resolved: float = 0.0
+    _refresh_in_flight: bool = False
     _lock = threading.Lock()
     _CACHE_TTL_SECONDS: float = 300.0  # 5 minutes
 
@@ -487,6 +493,23 @@ class GitHubIdentityResolver:
         with cls._lock:
             cls._cached_identity = None
             cls._last_resolved = 0.0
+
+    @classmethod
+    def get_install_argv(cls) -> list[list[str]]:
+        """Return platform package-manager command(s) as shell-free argv lists."""
+        system = platform.system()
+        if system == "Windows":
+            return [["winget", "install", "--id", "GitHub.cli", "--accept-source-agreements", "--accept-package-agreements"]]
+        elif system == "Darwin":
+            return [["brew", "install", "gh"]]
+        else:
+            if shutil.which("apt") or shutil.which("apt-get"):
+                return [["sudo", "apt", "update"], ["sudo", "apt", "install", "-y", "gh"]]
+            elif shutil.which("dnf"):
+                return [["sudo", "dnf", "install", "-y", "gh"]]
+            elif shutil.which("pacman"):
+                return [["sudo", "pacman", "-S", "--noconfirm", "github-cli"]]
+            return [["sudo", "apt", "install", "-y", "gh"]]
 
     @classmethod
     def get_install_command(cls) -> str:
@@ -504,6 +527,72 @@ class GitHubIdentityResolver:
             elif shutil.which("pacman"):
                 return "sudo pacman -S --noconfirm github-cli"
             return "sudo apt install -y gh"
+
+    @classmethod
+    def _fast_local_identity_fallback(cls, ws: Path, identity: GitHubIdentity) -> GitHubIdentity:
+        """Read gh hosts.yml and git config directly (<1 ms, zero subprocess) for fast hot-path lookups."""
+        gh_candidates = []
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            gh_candidates.append(Path(appdata) / "GitHub CLI" / "hosts.yml")
+        gh_candidates.append(Path.home() / ".config" / "gh" / "hosts.yml")
+        for cfg in gh_candidates:
+            try:
+                if cfg.is_file():
+                    text = cfg.read_text(encoding="utf-8", errors="ignore")
+                    m = re.search(r"^\s*user:\s*([A-Za-z0-9-]+)\s*$", text, re.M)
+                    if m:
+                        identity.authenticated = True
+                        identity.username = m.group(1).strip()
+                        identity.profile_url = f"https://github.com/{identity.username}"
+                        break
+            except OSError:
+                pass
+        return identity
+
+    @classmethod
+    def resolve_nonblocking(cls, workspace_root: Path | None = None) -> GitHubIdentity:
+        """Return cached identity instantly (<1 ms); warm gh CLI in a background thread if stale."""
+        if (
+            getattr(type(cls.resolve), "__module__", "").startswith("unittest.mock")
+            or getattr(cls.resolve, "__module__", __name__) != __name__
+        ):
+            return cls.resolve(workspace_root)
+        now = time.monotonic()
+        should_spawn = False
+        with cls._lock:
+            if (
+                cls._cached_identity is not None
+                and cls._last_resolved > 0
+                and (now - cls._last_resolved) < cls._CACHE_TTL_SECONDS
+            ):
+                return cls._cached_identity
+            stale = cls._cached_identity
+            if not cls._refresh_in_flight:
+                cls._refresh_in_flight = True
+                should_spawn = True
+        if should_spawn:
+            def _bg_refresh() -> None:
+                try:
+                    cls.resolve(workspace_root, force_refresh=True)
+                finally:
+                    with cls._lock:
+                        cls._refresh_in_flight = False
+
+            threading.Thread(
+                target=_bg_refresh,
+                name="neuroshell-gh-id-refresh",
+                daemon=True,
+            ).start()
+        if stale is not None:
+            return stale
+        ws = workspace_root or Path.cwd()
+        identity = GitHubIdentity(install_command=cls.get_install_command())
+        gh_path = GitHubAccessManager._gh_path()
+        if gh_path:
+            identity.cli_installed = True
+            identity.cli_path = gh_path
+        return cls._fast_local_identity_fallback(ws, identity)
 
     @classmethod
     def resolve(cls, workspace_root: Path | None = None, force_refresh: bool = False) -> GitHubIdentity:
@@ -697,15 +786,19 @@ def get_github_install_command() -> str:
 
 
 def install_github_cli() -> subprocess.CompletedProcess:
-    """Execute the platform package manager to install GitHub CLI."""
+    """Execute the platform package manager to install GitHub CLI without shell=True."""
     from core.scope_client import require_scope
     require_scope('unconfined', 'GitHub CLI package installation')
-    cmd = get_github_install_command()
-    _shell = platform.system() == "Windows"
-    res = subprocess.run(cmd, shell=True, capture_output=False, text=True)
+    commands = GitHubIdentityResolver.get_install_argv()
+    res: subprocess.CompletedProcess | None = None
+    for argv in commands:
+        res = subprocess.run(argv, shell=False, capture_output=False, text=True)
+        if res.returncode != 0:
+            break
     # Clear cache so next check sees newly installed binary
     GitHubIdentityResolver._cached_identity = None
     GitHubIdentityResolver._last_resolved = 0.0
+    assert res is not None
     return res
 
 

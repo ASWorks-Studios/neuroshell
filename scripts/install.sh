@@ -68,7 +68,7 @@ if [ -z "${EXPECTED_SHA256}" ]; then
         echo "${RED}❌ Failed to download SHA256SUMS.txt — refusing unverified install (set NEUROSHELL_SHA256 to verify out-of-band).${RESET}"
         exit 1
     }
-    EXPECTED_SHA256="$(awk -v asset="${ASSET}" '$2 == asset || $2 == ("*" asset) { print tolower($1); exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+    EXPECTED_SHA256="$(tr -d '\r' < "${TMP_DIR}/SHA256SUMS.txt" | awk -v asset="${ASSET}" '$2 == asset || $2 == ("*" asset) { print tolower($1); exit }')"
 fi
 
 if ! printf '%s' "${EXPECTED_SHA256}" | grep -Eq '^[a-fA-F0-9]{64}$'; then
@@ -91,8 +91,12 @@ if [ "${ACTUAL_SHA256}" != "$(printf '%s' "${EXPECTED_SHA256}" | tr '[:upper:]' 
 fi
 echo "✔ SHA-256 verified: ${ACTUAL_SHA256}"
 
-# 3. Extract & Install
+# 3. Extract & Install (verify archive contains no path traversal or absolute entries)
 echo "📦 Extracting release archive..."
+if tar -tzf "${TMP_DIR}/${ASSET}" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)'; then
+    echo "${RED}❌ Archive contains unsafe path traversal entries — aborting.${RESET}"
+    exit 1
+fi
 EXTRACT_DIR="${TMP_DIR}/extracted"
 mkdir -p "${EXTRACT_DIR}"
 tar -xzf "${TMP_DIR}/${ASSET}" -C "${EXTRACT_DIR}"

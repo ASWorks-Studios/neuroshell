@@ -64,6 +64,26 @@
     #include <linux/landlock.h>
     #define NEUROSHELL_HAS_LANDLOCK 1
   #endif
+#elif defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+  #include <sddl.h>
+  #ifdef _MSC_VER
+    #pragma comment(lib, "advapi32.lib")
+  #endif
+#elif defined(__APPLE__)
+  #include <climits>
+  #include <cstdlib>
+  #include <fcntl.h>
+  #include <sys/resource.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
+  #pragma clang diagnostic push
+  #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  #include <sandbox.h>
+  #pragma clang diagnostic pop
 #endif
 
 namespace neuroshell {
@@ -110,6 +130,9 @@ inline bool ShouldSandbox(SandboxMode mode, bool aiTranslated, bool escalated) {
 struct SandboxSpec {
     bool enabled = false;
     bool fail_closed = true;              // can't confine ⇒ don't exec
+    bool low_integrity = false;           // Windows: drop token to Low Integrity (S-1-16-4096)
+    size_t max_memory_bytes = 512ULL * 1024 * 1024; // Windows/macOS resource cap (512 MiB)
+    uint32_t max_processes = 32;          // Windows Job Object active-process cap
     std::string project_dir;              // primary read-write root
     std::vector<std::string> rw_paths;    // extra RW roots (/tmp, ~/.neuroshell, …)
 };
@@ -118,7 +141,13 @@ struct SandboxSupport {
     bool landlock = false;
     int  landlock_abi = 0;
     bool seccomp = false;
+    bool windows_job_token = false;
+    bool macos_seatbelt = false;
     std::string detail;
+
+    bool IsAvailable() const {
+        return landlock || windows_job_token || macos_seatbelt;
+    }
 };
 
 // Child-side failure step codes (distinct exit statuses for diagnosis).
@@ -380,6 +409,8 @@ struct PreparedSandbox {
     std::vector<std::string> rw_paths;    // resolved, deduplicated
     std::vector<sock_filter> bpf;
 
+    bool IsAvailable() const { return landlock_available; }
+
     static PreparedSandbox Prepare(const SandboxSpec& spec) {
         PreparedSandbox p;
         p.enabled = spec.enabled;
@@ -490,7 +521,387 @@ struct PreparedSandbox {
     }
 };
 
-#else  // ── non-Linux stubs ─────────────────────────────────
+#elif defined(_WIN32) // ── Windows Job Object + Restricted Token ──
+
+inline SandboxSupport ProbeSandboxSupport() {
+    SandboxSupport s;
+    bool job_ok = false;
+    bool tok_ok = false;
+
+    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+    if (hJob) {
+        job_ok = true;
+        CloseHandle(hJob);
+    }
+
+    HANDLE hTok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(),
+                         TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY,
+                         &hTok)) {
+        tok_ok = true;
+        CloseHandle(hTok);
+    }
+
+    s.windows_job_token = job_ok && tok_ok;
+    s.detail = std::string("windows_job_object=") + (job_ok ? "yes" : "no") +
+               " restricted_token=" + (tok_ok ? "yes" : "no");
+    return s;
+}
+
+struct PreparedSandbox {
+    bool enabled = false;
+    bool fail_closed = true;
+    bool landlock_available = false;
+    int  landlock_abi = 0;
+    bool windows_job_available = false;
+    bool windows_token_available = false;
+    bool low_integrity = false;
+    size_t max_memory_bytes = 512ULL * 1024 * 1024;
+    uint32_t max_processes = 32;
+    std::vector<std::string> rw_paths;
+
+    bool IsAvailable() const {
+        return windows_job_available && windows_token_available;
+    }
+
+    struct WindowsConfinement {
+        HANDLE hJob = nullptr;
+        HANDLE hToken = nullptr;
+
+        WindowsConfinement() = default;
+        WindowsConfinement(const WindowsConfinement&) = delete;
+        WindowsConfinement& operator=(const WindowsConfinement&) = delete;
+        WindowsConfinement(WindowsConfinement&& o) noexcept
+            : hJob(o.hJob), hToken(o.hToken) {
+            o.hJob = nullptr;
+            o.hToken = nullptr;
+        }
+        WindowsConfinement& operator=(WindowsConfinement&& o) noexcept {
+            if (this != &o) {
+                Close();
+                hJob = o.hJob;
+                hToken = o.hToken;
+                o.hJob = nullptr;
+                o.hToken = nullptr;
+            }
+            return *this;
+        }
+        void CloseToken() {
+            if (hToken) { CloseHandle(hToken); hToken = nullptr; }
+        }
+        void Close() {
+            CloseToken();
+            if (hJob) { CloseHandle(hJob); hJob = nullptr; }
+        }
+        ~WindowsConfinement() { Close(); }
+    };
+
+    static PreparedSandbox Prepare(const SandboxSpec& spec) {
+        PreparedSandbox p;
+        p.enabled = spec.enabled;
+        p.fail_closed = spec.fail_closed;
+        p.low_integrity = spec.low_integrity;
+        p.max_memory_bytes = spec.max_memory_bytes;
+        p.max_processes = spec.max_processes;
+        if (!spec.enabled) return p;
+
+        SandboxSupport sup = ProbeSandboxSupport();
+        p.windows_job_available = sup.windows_job_token;
+        p.windows_token_available = sup.windows_job_token;
+
+        auto add_unique = [&p](const std::string& path) {
+            if (path.empty()) return;
+            for (const auto& e : p.rw_paths)
+                if (e == path) return;
+            p.rw_paths.push_back(path);
+        };
+        add_unique(spec.project_dir);
+        for (const auto& e : spec.rw_paths) add_unique(e);
+        add_unique("/dev/null");
+        add_unique("/dev/zero");
+        add_unique("/dev/tty");
+        add_unique("/dev/full");
+        return p;
+    }
+
+    // Parent-side Windows confinement setup: creates a configured Job Object
+    // (KILL_ON_JOB_CLOSE, active-process cap, memory cap, UI restrictions) and
+    // a Restricted Token (DISABLE_MAX_PRIVILEGE | LUA_TOKEN, plus optional Low
+    // Integrity SID S-1-16-4096) for use with CreateProcessAsUserW +
+    // AssignProcessToJobObject.
+    int CreateConfinement(WindowsConfinement& out) const {
+        out.Close();
+        if (!enabled) return SBX_OK;
+        if (!IsAvailable()) {
+            return fail_closed ? SBX_ERR_UNSUPPORTED : SBX_OK;
+        }
+
+        // 1. Job Object with hard resource + UI restrictions
+        HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+        if (!hJob) return SBX_ERR_RULESET;
+
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION eli{};
+        eli.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+            JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
+            JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        eli.BasicLimitInformation.ActiveProcessLimit =
+            (max_processes > 0) ? max_processes : 32;
+
+        if (max_memory_bytes > 0) {
+            eli.BasicLimitInformation.LimitFlags |=
+                JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY;
+            eli.ProcessMemoryLimit = max_memory_bytes;
+            const size_t jobLimit = (max_memory_bytes <= (SIZE_MAX / 2))
+                                        ? (max_memory_bytes * 2)
+                                        : max_memory_bytes;
+            eli.JobMemoryLimit = jobLimit;
+        }
+
+        if (!SetInformationJobObject(
+                hJob, JobObjectExtendedLimitInformation, &eli, sizeof(eli))) {
+            CloseHandle(hJob);
+            return SBX_ERR_RULE;
+        }
+
+        JOBOBJECT_BASIC_UI_RESTRICTIONS ui{};
+        ui.UIRestrictionsClass =
+            JOB_OBJECT_UILIMIT_DESKTOP |
+            JOB_OBJECT_UILIMIT_DISPLAYSETTINGS |
+            JOB_OBJECT_UILIMIT_EXITWINDOWS |
+            JOB_OBJECT_UILIMIT_GLOBALATOMS |
+            JOB_OBJECT_UILIMIT_HANDLES |
+            JOB_OBJECT_UILIMIT_READCLIPBOARD |
+            JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS |
+            JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+        if (!SetInformationJobObject(
+                hJob, JobObjectBasicUIRestrictions, &ui, sizeof(ui))) {
+            CloseHandle(hJob);
+            return SBX_ERR_RULE;
+        }
+
+        // 2. Restricted primary token (strips privileges and admin elevation)
+        HANDLE hProcTok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(),
+                              TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY |
+                                  TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+                              &hProcTok)) {
+            CloseHandle(hJob);
+            return SBX_ERR_NNP;
+        }
+
+        HANDLE hRestricted = nullptr;
+        BOOL tokOk = CreateRestrictedToken(
+            hProcTok,
+            DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
+            0, nullptr,
+            0, nullptr,
+            0, nullptr,
+            &hRestricted);
+        CloseHandle(hProcTok);
+        if (!tokOk || !hRestricted) {
+            CloseHandle(hJob);
+            return SBX_ERR_NNP;
+        }
+
+        // 3. Optional Low Integrity Level (S-1-16-4096) — blocks writes to
+        //    Medium/High integrity files, registry keys, and processes.
+        if (low_integrity) {
+            PSID lowSid = nullptr;
+            if (!ConvertStringSidToSidW(L"S-1-16-4096", &lowSid) || !lowSid) {
+                CloseHandle(hRestricted);
+                CloseHandle(hJob);
+                return SBX_ERR_NNP;
+            }
+            TOKEN_MANDATORY_LABEL tml{};
+            tml.Label.Attributes = SE_GROUP_INTEGRITY;
+            tml.Label.Sid = lowSid;
+            BOOL ilOk = SetTokenInformation(
+                hRestricted,
+                TokenIntegrityLevel,
+                &tml,
+                static_cast<DWORD>(sizeof(TOKEN_MANDATORY_LABEL) + GetLengthSid(lowSid)));
+            LocalFree(lowSid);
+            if (!ilOk) {
+                CloseHandle(hRestricted);
+                CloseHandle(hJob);
+                return SBX_ERR_NNP;
+            }
+        }
+
+        out.hJob = hJob;
+        out.hToken = hRestricted;
+        return SBX_OK;
+    }
+
+    static int AttachProcessToJob(HANDLE hJob, HANDLE hProcess) {
+        if (!hJob || !hProcess) return SBX_ERR_RESTRICT;
+        return AssignProcessToJobObject(hJob, hProcess) ? SBX_OK : SBX_ERR_RESTRICT;
+    }
+
+    int ApplyInChild() const {
+        if (!enabled) return SBX_OK;
+        // On Windows, confinement is applied at process creation via
+        // CreateConfinement() + CreateProcessAsUserW() + AttachProcessToJob().
+        BOOL inJob = FALSE;
+        if (IsProcessInJob(GetCurrentProcess(), nullptr, &inJob) && inJob) {
+            return SBX_OK;
+        }
+        return fail_closed ? SBX_ERR_UNSUPPORTED : SBX_OK;
+    }
+};
+
+#elif defined(__APPLE__) // ── macOS Seatbelt + rlimit ────────
+
+inline SandboxSupport ProbeSandboxSupport() {
+    SandboxSupport s;
+    s.macos_seatbelt = true;
+    s.detail = "macos_seatbelt=yes rlimit=yes";
+    return s;
+}
+
+inline bool EscapeSbplPath(const std::string& path, std::string& out) {
+    if (path.empty()) return false;
+    out.clear();
+    out.reserve(path.size() + 8);
+    for (char c : path) {
+        if (c == '\0' || c == '\r' || c == '\n') return false;
+        if (c == '\\' || c == '"') out.push_back('\\');
+        out.push_back(c);
+    }
+    return true;
+}
+
+struct PreparedSandbox {
+    bool enabled = false;
+    bool fail_closed = true;
+    bool landlock_available = false;
+    int  landlock_abi = 0;
+    bool seatbelt_available = false;
+    size_t max_memory_bytes = 512ULL * 1024 * 1024;
+    std::vector<std::string> rw_paths;
+    std::string seatbelt_profile;
+
+    bool IsAvailable() const { return seatbelt_available; }
+
+    static PreparedSandbox Prepare(const SandboxSpec& spec) {
+        PreparedSandbox p;
+        p.enabled = spec.enabled;
+        p.fail_closed = spec.fail_closed;
+        p.max_memory_bytes = spec.max_memory_bytes;
+        if (!spec.enabled) return p;
+
+        p.seatbelt_available = true;
+
+        auto add_unique = [&p](const std::string& path) {
+            if (path.empty()) return;
+            for (const auto& e : p.rw_paths)
+                if (e == path) return;
+            p.rw_paths.push_back(path);
+        };
+        add_unique(spec.project_dir);
+        for (const auto& e : spec.rw_paths) add_unique(e);
+        add_unique("/dev/null");
+        add_unique("/dev/zero");
+        add_unique("/dev/tty");
+        add_unique("/dev/full");
+
+        // Build the SBPL profile in the parent before fork() so ApplyInChild()
+        // performs zero heap allocations.
+        std::string prof;
+        prof.reserve(2048);
+        prof += "(version 1)\n";
+        prof += "(allow default)\n";
+        prof += "(deny file-write*)\n";
+        prof += "(deny sysctl-write)\n";
+        prof += "(allow file-write*\n";
+        prof += "    (literal \"/dev/null\")\n";
+        prof += "    (literal \"/dev/zero\")\n";
+        prof += "    (literal \"/dev/tty\")\n";
+        prof += "    (literal \"/dev/full\")\n";
+        prof += "    (literal \"/dev/dtracehelper\")\n";
+
+        std::vector<std::string> emitted;
+        auto emit_path = [&](const std::string& rawPath) {
+            if (rawPath.empty()) return;
+            auto add_rule = [&](const std::string& cand) {
+                std::string esc;
+                if (!EscapeSbplPath(cand, esc)) return;
+                struct stat st{};
+                bool isDir = true;
+                if (stat(cand.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {
+                    isDir = false;
+                }
+                std::string rule = isDir ? ("    (subpath \"" + esc + "\")\n")
+                                         : ("    (literal \"" + esc + "\")\n");
+                for (const auto& prev : emitted) {
+                    if (prev == rule) return;
+                }
+                emitted.push_back(rule);
+                prof += rule;
+            };
+
+            add_rule(rawPath);
+            // Resolve symlinks (macOS /tmp -> /private/tmp, /var -> /private/var)
+            char resolved[PATH_MAX];
+            if (realpath(rawPath.c_str(), resolved) != nullptr) {
+                add_rule(std::string(resolved));
+            } else if (rawPath == "/tmp" || rawPath.rfind("/tmp/", 0) == 0) {
+                add_rule("/private" + rawPath);
+            } else if (rawPath == "/var" || rawPath.rfind("/var/", 0) == 0) {
+                add_rule("/private" + rawPath);
+            }
+        };
+
+        for (const auto& path : p.rw_paths) {
+            emit_path(path);
+        }
+        prof += ")\n";
+        p.seatbelt_profile = std::move(prof);
+        return p;
+    }
+
+    // CHILD side: fork-safe rlimit + Seatbelt sandbox_init.
+    int ApplyInChild() const {
+        if (!enabled) return SBX_OK;
+        if (!seatbelt_available || seatbelt_profile.empty()) {
+            return fail_closed ? SBX_ERR_UNSUPPORTED : SBX_OK;
+        }
+
+        // Clamp soft resource limits (never raise above rlim_max).
+        auto clamp_rlimit = [](int resource, rlim_t cap) {
+            struct rlimit rl{};
+            if (getrlimit(resource, &rl) != 0) return;
+            if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur > cap) {
+                rl.rlim_cur = (rl.rlim_max != RLIM_INFINITY && cap > rl.rlim_max)
+                                  ? rl.rlim_max
+                                  : cap;
+                (void)setrlimit(resource, &rl);
+            }
+        };
+        clamp_rlimit(RLIMIT_CORE, 0);
+        clamp_rlimit(RLIMIT_NOFILE, 1024);
+        clamp_rlimit(RLIMIT_FSIZE, static_cast<rlim_t>(512ULL * 1024 * 1024));
+        if (max_memory_bytes > 0) {
+            clamp_rlimit(RLIMIT_DATA, static_cast<rlim_t>(max_memory_bytes));
+        }
+
+        char* errbuf = nullptr;
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        int rc = sandbox_init(seatbelt_profile.c_str(), 0, &errbuf);
+        if (rc != 0) {
+            if (errbuf) sandbox_free_error(errbuf);
+            #pragma clang diagnostic pop
+            return SBX_ERR_RESTRICT;
+        }
+        if (errbuf) sandbox_free_error(errbuf);
+        #pragma clang diagnostic pop
+        return SBX_OK;
+    }
+};
+
+#else  // ── other unsupported platforms ──────────────────────
 
 inline SandboxSupport ProbeSandboxSupport() {
     SandboxSupport s;
@@ -504,6 +915,8 @@ struct PreparedSandbox {
     bool landlock_available = false;
     int  landlock_abi = 0;
     std::vector<std::string> rw_paths;
+
+    bool IsAvailable() const { return false; }
 
     static PreparedSandbox Prepare(const SandboxSpec& spec) {
         PreparedSandbox p;
@@ -531,16 +944,30 @@ struct PreparedSandbox {
     }
 };
 
-#endif // __linux__
+#endif // __linux__ / _WIN32 / __APPLE__
 
 inline const char* SandboxStepName(int step) {
     switch (step) {
         case SBX_OK:              return "ok";
+#if defined(_WIN32)
+        case SBX_ERR_NNP:         return "restricted token creation failed";
+        case SBX_ERR_RULESET:     return "job object creation failed";
+        case SBX_ERR_RULE:        return "job object limit configuration failed";
+        case SBX_ERR_RESTRICT:    return "job object process assignment failed";
+        case SBX_ERR_SECCOMP:     return "sandbox limit enforcement failed";
+#elif defined(__APPLE__)
+        case SBX_ERR_NNP:         return "privilege drop failed";
+        case SBX_ERR_RULESET:     return "seatbelt profile preparation failed";
+        case SBX_ERR_RULE:        return "seatbelt rule configuration failed";
+        case SBX_ERR_RESTRICT:    return "seatbelt sandbox_init failed";
+        case SBX_ERR_SECCOMP:     return "rlimit enforcement failed";
+#else
         case SBX_ERR_NNP:         return "no_new_privs failed";
         case SBX_ERR_RULESET:     return "landlock ruleset creation failed";
         case SBX_ERR_RULE:        return "landlock rule installation failed";
         case SBX_ERR_RESTRICT:    return "landlock restrict_self failed";
         case SBX_ERR_SECCOMP:     return "seccomp filter load failed";
+#endif
         case SBX_ERR_UNSUPPORTED: return "kernel sandboxing unavailable";
     }
     return "unknown";

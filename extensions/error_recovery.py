@@ -16,7 +16,8 @@ ERROR_FIXES = {
     r"command not found: ([A-Za-z0-9_.\-]+)": "which {0} || echo '{0} is not installed'",
     r"Permission denied": "sudo !!",
     r"EACCES: permission denied": "sudo !!",
-    r"port[^\n]{0,80}?already in use|Address already in use": "lsof -i :{port} | grep LISTEN",
+    r"port\s+(\d{1,5})\b[^\n]{0,80}?already in use|(?:Address already in use)[^\n]{0,40}?:(\d{1,5})\b": "lsof -i :{port} | grep LISTEN",
+    r"port[^\n]{0,80}?already in use|Address already in use": "lsof -i -P -n | grep LISTEN",
     r"No such file or directory: '([^'\r\n]{1,260})'": "mkdir -p {dirname0}",
     r"fatal: not a git repository": "git init",
     r"npm ERR! missing script: ([A-Za-z0-9_.:-]+)": "cat package.json | grep scripts",
@@ -29,17 +30,19 @@ ERROR_FIXES = {
     r"connection refused[^\n]{0,80}?3306": "sudo systemctl start mysql",
     r"connection refused[^\n]{0,80}?6379": "sudo systemctl start redis",
     r"error TS\d+": "npx tsc --noEmit 2>&1 | head -20",
-    r"SyntaxError": "python -m py_compile {file}",
+    r'File "([^"\r\n]{1,260}\.py)"[^\n]*\n[^\n]*SyntaxError': "python -m py_compile {file}",
     r"ENOMEM|Cannot allocate memory": "free -h && echo 'System is out of memory'",
     r"disk[^\n]{0,80}?full|No space left on device": "df -h && du -sh /tmp/* | sort -rh | head",
 }
 
 # Windows-specific error fixes
 WINDOWS_ERROR_FIXES = {
-    r"is not recognized as an internal or external command": 'where {0} 2>nul || echo "{0} not found in PATH"',
+    r"'([^'\r\n]{1,128})'\s+is not recognized as an internal or external command": 'where {0} 2>nul || echo "{0} not found in PATH"',
     r"Access is denied": "runas /user:Administrator {quoted_cmd}",
-    r"The process cannot access the file": "handle {file}",
-    r"port[^\n]{0,80}?already in use|actively refused": "netstat -ano | findstr :{port}",
+    r"The process cannot access the file\s+'([^'\r\n]{1,260})'": "handle {file}",
+    r"The process cannot access the file": "resmon",
+    r"(?:port\s+(\d{1,5})\b[^\n]{0,80}?already in use|actively refused[^\n]{0,40}?:(\d{1,5})\b)": "netstat -ano | findstr :{port}",
+    r"port[^\n]{0,80}?already in use|actively refused": "netstat -ano | findstr LISTENING",
     r"docker: error[^\n]{0,80}?Cannot connect": "net start com.docker.service",
 }
 
@@ -76,6 +79,17 @@ class SmartErrorRecovery:
                         if not token or token.startswith("-") or not _SAFE_IDENT_RE.fullmatch(token):
                             continue
                         fix = fix.replace("{0}", token)
+                    if "{port}" in fix:
+                        port_val = next((g for g in match.groups() if g and g.isdigit()), "")
+                        if not port_val or not (1 <= int(port_val) <= 65535):
+                            continue
+                        fix = fix.replace("{port}", port_val)
+                    if "{file}" in fix:
+                        raw_file = (match.group(1) or "").strip() if match.groups() else ""
+                        if not raw_file or _UNSAFE_SHELL_RE.search(raw_file):
+                            continue
+                        quoted_file = f'"{raw_file}"' if self.is_windows else shlex.quote(raw_file)
+                        fix = fix.replace("{file}", quoted_file)
                     if "{quoted_cmd}" in fix:
                         cleaned_cmd = (command or "").strip()
                         if not cleaned_cmd or _UNSAFE_SHELL_RE.search(cleaned_cmd):

@@ -124,7 +124,21 @@ class EmbeddingModel:
                 return True
             if _HAS_ST:
                 try:
-                    self._st_model = _SentenceTransformer(self._model_name)
+                    import os as _os
+                    offline = (
+                        _os.environ.get("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes")
+                        or _os.environ.get("TRANSFORMERS_OFFLINE", "").lower() in ("1", "true", "yes")
+                        or _os.environ.get("NEUROSHELL_AIRGAP", "").lower() in ("1", "true", "yes")
+                    )
+                    # Default to local_files_only=True to avoid unprompted outbound downloads
+                    kwargs = {"local_files_only": True} if offline or True else {}
+                    try:
+                        self._st_model = _SentenceTransformer(self._model_name, **kwargs)
+                    except TypeError:
+                        # Older SentenceTransformer versions may not accept local_files_only
+                        if offline:
+                            raise
+                        self._st_model = _SentenceTransformer(self._model_name)
                     self._backend = "sentence-transformers"
                     self._loaded = True
                     _log.info("EmbeddingModel loaded: %s (%s)", self._model_name, self._backend)

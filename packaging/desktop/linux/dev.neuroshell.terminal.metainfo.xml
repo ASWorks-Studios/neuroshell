@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.neuroshell.terminal</id>
+  <name>NeuroShell Terminal</name>
+  <summary>Local-first AI-assisted developer terminal with offline models</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="io.github.asworks-studios">
+    <name>ASWorks Studios</name>
+  </developer>
+  <description>
+    <p>
+      NeuroShell Terminal is a multi-pane developer terminal built with Tauri v2,
+      xterm.js, and Rust. It translates plain English into safe shell commands,
+      explains commands, and diagnoses errors locally with zero telemetry.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.neuroshell.terminal.desktop</launchable>
+  <url type="homepage">https://github.com/ASWorks-Studios/neuroshell</url>
+  <url type="bugtracker">https://github.com/ASWorks-Studios/neuroshell/issues</url>
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+    <category>Development</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="5.20.0" date="2027-01-01">
+      <description>
+        <p>Cross-platform unsigned open-source release supporting Windows, macOS, and Linux.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -28,7 +28,10 @@
 #endif
 #include <windows.h>
 #include <wincrypt.h>
+#include <sddl.h>
+#include <aclapi.h>
 #pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "advapi32.lib")
 #endif
 
 namespace neuroshell {
@@ -45,6 +48,56 @@ private:
 
     static std::filesystem::path VaultFile(const std::string& key) {
         return VaultDir() / (key + ".bin");
+    }
+
+    // Build a protected, owner-only security descriptor granting GENERIC_ALL
+    // strictly to the current process user SID (blocks inherited ACEs).
+    static bool BuildOwnerOnlySD(PSECURITY_DESCRIPTOR* outSd) {
+        *outSd = nullptr;
+        HANDLE hToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+            return false;
+        }
+        DWORD needed = 0;
+        GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+        if (needed == 0) {
+            CloseHandle(hToken);
+            return false;
+        }
+        std::vector<BYTE> buf(needed);
+        if (!GetTokenInformation(hToken, TokenUser, buf.data(), needed, &needed)) {
+            CloseHandle(hToken);
+            return false;
+        }
+        CloseHandle(hToken);
+
+        auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+        LPWSTR sidStr = nullptr;
+        if (!ConvertSidToStringSidW(tu->User.Sid, &sidStr) || !sidStr) {
+            return false;
+        }
+        std::wstring sddl = L"D:P(A;;GA;;;";
+        sddl += sidStr;
+        sddl += L")";
+        LocalFree(sidStr);
+
+        return ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                   sddl.c_str(), SDDL_REVISION_1, outSd, nullptr) != FALSE &&
+               *outSd != nullptr;
+    }
+
+    static bool ApplyOwnerOnlyDaclToHandle(HANDLE hObj, SE_OBJECT_TYPE objType, PSECURITY_DESCRIPTOR sd) {
+        BOOL daclPresent = FALSE;
+        BOOL daclDefaulted = FALSE;
+        PACL pDacl = nullptr;
+        if (!GetSecurityDescriptorDacl(sd, &daclPresent, &pDacl, &daclDefaulted) || !daclPresent || !pDacl) {
+            return false;
+        }
+        return SetSecurityInfo(
+                   hObj,
+                   objType,
+                   DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                   nullptr, nullptr, pDacl, nullptr) == ERROR_SUCCESS;
     }
 #endif
 
@@ -65,29 +118,81 @@ public:
         return rc == 0;
 
 #elif defined(_WIN32)
-        // Windows DPAPI — encrypt under the current user and persist ciphertext.
+        // Windows DPAPI — encrypt under the current user and persist ciphertext
+        // with an explicit protected owner-only DACL (no inherited ACEs).
         DATA_BLOB in;
         DATA_BLOB out;
         in.pbData = (BYTE*)secret.data();
         in.cbData = (DWORD)secret.size();
 
         if (!CryptProtectData(&in, L"NeuroShell Secret", nullptr, nullptr,
-                              nullptr, 0, &out)) {
+                              nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
             return false;
         }
 
         bool ok = false;
+        PSECURITY_DESCRIPTOR sd = nullptr;
         try {
-            std::error_code ec;
-            std::filesystem::create_directories(VaultDir(), ec);
-            std::ofstream f(VaultFile(key), std::ios::binary | std::ios::trunc);
-            if (f.is_open()) {
-                f.write(reinterpret_cast<const char*>(out.pbData), out.cbData);
-                ok = f.good();
+            if (BuildOwnerOnlySD(&sd)) {
+                SECURITY_ATTRIBUTES sa{};
+                sa.nLength = sizeof(sa);
+                sa.lpSecurityDescriptor = sd;
+                sa.bInheritHandle = FALSE;
+
+                const auto dir = VaultDir();
+                std::error_code ec;
+                std::filesystem::create_directories(dir.parent_path(), ec);
+                if (!CreateDirectoryW(dir.c_str(), &sa) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                    std::filesystem::create_directories(dir, ec);
+                }
+                // Ensure the vault directory itself has a protected owner-only DACL.
+                BOOL daclPresent = FALSE;
+                BOOL daclDefaulted = FALSE;
+                PACL pDacl = nullptr;
+                if (GetSecurityDescriptorDacl(sd, &daclPresent, &pDacl, &daclDefaulted) &&
+                    daclPresent && pDacl) {
+                    SetNamedSecurityInfoW(
+                        const_cast<LPWSTR>(dir.c_str()),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        nullptr, nullptr, pDacl, nullptr);
+                }
+
+                const auto filePath = VaultFile(key);
+                HANDLE hFile = CreateFileW(
+                    filePath.c_str(),
+                    GENERIC_WRITE | WRITE_DAC,
+                    0,
+                    &sa,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
+                    nullptr);
+                if (hFile != INVALID_HANDLE_VALUE) {
+                    // Enforce owner-only DACL even when truncating an existing file.
+                    bool aclOk = ApplyOwnerOnlyDaclToHandle(hFile, SE_FILE_OBJECT, sd);
+                    DWORD totalWritten = 0;
+                    bool writeOk = aclOk;
+                    while (writeOk && totalWritten < out.cbData) {
+                        DWORD chunk = 0;
+                        if (!WriteFile(hFile, out.pbData + totalWritten,
+                                       out.cbData - totalWritten, &chunk, nullptr) ||
+                            chunk == 0) {
+                            writeOk = false;
+                            break;
+                        }
+                        totalWritten += chunk;
+                    }
+                    if (writeOk) {
+                        FlushFileBuffers(hFile);
+                    }
+                    CloseHandle(hFile);
+                    ok = writeOk && (totalWritten == out.cbData);
+                }
             }
         } catch (...) {
             ok = false;
         }
+        if (sd) LocalFree(sd);
         LocalFree(out.pbData);
         return ok;
 

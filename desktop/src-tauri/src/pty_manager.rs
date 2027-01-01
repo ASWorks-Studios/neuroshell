@@ -55,7 +55,7 @@ fn prune_stale_out_files() {
 }
 
 struct PtySession {
-    master: Box<dyn MasterPty + Send>,
+    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     #[cfg(windows)]
@@ -163,51 +163,81 @@ impl Default for PtyManager {
     }
 }
 
-fn strip_ansi_for_diag(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    let mut run_start = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1B && i + 1 < bytes.len() {
-            if run_start < i {
-                out.push_str(&input[run_start..i]);
-            }
-            let next = bytes[i + 1];
-            if next == b'[' {
-                i += 2;
-                while i < bytes.len() {
-                    let b = bytes[i];
-                    i += 1;
-                    if (0x40..=0x7E).contains(&b) {
-                        break;
+/// Stateful VT/ANSI diagnostic stripper:
+/// - Never duplicates preceding text on non-CSI/OSC escapes (`ESC =`, `ESC ( B`, `ESC 7`, DCS, APC).
+/// - Handles sequences split across ConPTY read chunks cleanly.
+/// - Collapses `\r` progress-bar overwrites so stderr diagnostics remain concise.
+struct VtDiagStripper {
+    state: u8, // 0=ground, 1=esc, 2=csi, 3=osc, 4=osc_esc, 5=str_ignore(dcs/apc/pm), 6=str_esc
+}
+
+impl VtDiagStripper {
+    fn new() -> Self {
+        Self { state: 0 }
+    }
+
+    fn strip(&mut self, input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for ch in input.chars() {
+            match self.state {
+                0 => match ch {
+                    '\x1b' => self.state = 1,
+                    '\u{009b}' => self.state = 2, // 8-bit CSI
+                    '\u{009d}' => self.state = 3, // 8-bit OSC
+                    '\r' => out.push('\r'),
+                    c if c.is_control() && c != '\n' && c != '\t' => {}
+                    c => out.push(c),
+                },
+                1 => match ch {
+                    '[' => self.state = 2,
+                    ']' => self.state = 3,
+                    'P' | '_' | '^' | 'X' => self.state = 5, // DCS / APC / PM / SOS
+                    '(' | ')' | '*' | '+' | '#' | '%' | ' ' => self.state = 7, // 1 intermediate byte
+                    _ => self.state = 0, // Single-char ESC sequence (ESC =, ESC >, ESC 7, ESC 8, ESC M, etc.)
+                },
+                2 => {
+                    // CSI ends at final byte 0x40..=0x7E
+                    if ('@'..='~').contains(&ch) {
+                        self.state = 0;
                     }
                 }
-                run_start = i;
-                continue;
-            } else if next == b']' {
-                i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == 0x07 {
-                        i += 1;
-                        break;
+                3 => match ch {
+                    '\x07' | '\u{009c}' => self.state = 0,
+                    '\x1b' => self.state = 4,
+                    _ => {}
+                },
+                4 => {
+                    if ch == '\\' {
+                        self.state = 0;
+                    } else if ch != '\x1b' {
+                        self.state = 3;
                     }
-                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
                 }
-                run_start = i;
-                continue;
+                5 => match ch {
+                    '\u{009c}' => self.state = 0,
+                    '\x1b' => self.state = 6,
+                    _ => {}
+                },
+                6 => {
+                    if ch == '\\' {
+                        self.state = 0;
+                    } else if ch != '\x1b' {
+                        self.state = 5;
+                    }
+                }
+                7 => {
+                    self.state = 0;
+                }
+                _ => self.state = 0,
             }
         }
-        i += 1;
+        out
     }
-    if run_start < bytes.len() {
-        out.push_str(&input[run_start..]);
-    }
-    out
+}
+
+#[cfg(test)]
+fn strip_ansi_for_diag(input: &str) -> String {
+    VtDiagStripper::new().strip(input)
 }
 
 impl PtyManager {
@@ -245,7 +275,11 @@ impl PtyManager {
         let normalized_cwd = cwd.map(|raw| {
             let s = raw.trim();
             if cfg!(windows) {
-                let after = s.strip_prefix("/cygdrive/").or_else(|| s.strip_prefix('/')).unwrap_or("");
+                let after = s
+                    .strip_prefix("/cygdrive/")
+                    .or_else(|| s.strip_prefix("/mnt/"))
+                    .or_else(|| s.strip_prefix('/'))
+                    .unwrap_or("");
                 let ab = after.as_bytes();
                 if s.starts_with('/')
                     && !after.is_empty()
@@ -280,14 +314,23 @@ impl PtyManager {
         cmd.env("NEUROSHELL_OUT_FILE", &out_file_str);
 
         if profile.id == "cmd" {
-            let init_dir = std::env::temp_dir().join("neuroshell_term_init");
+            let init_dir = crate::shell_profiles::shell_init_dir();
             let cur_path = std::env::var("PATH").unwrap_or_default();
+            // APPEND (never prepend) helper dir so system binaries cannot be shadowed.
             let merged_path = if cur_path.is_empty() {
                 init_dir.to_string_lossy().into_owned()
             } else {
-                format!("{};{cur_path}", init_dir.to_string_lossy())
+                format!("{cur_path};{}", init_dir.to_string_lossy())
             };
             cmd.env("PATH", merged_path);
+        } else if profile.id == "zsh" {
+            let zdir = crate::shell_profiles::shell_init_dir().join("zsh");
+            if let Ok(orig_zdotdir) = std::env::var("ZDOTDIR") {
+                if !orig_zdotdir.trim().is_empty() {
+                    cmd.env("NEUROSHELL_ORIG_ZDOTDIR", orig_zdotdir);
+                }
+            }
+            cmd.env("ZDOTDIR", zdir.to_string_lossy().as_ref());
         } else if profile.id == "wsl" || profile.id.starts_with("wsl:") {
             let cur_wsl = std::env::var("WSLENV").unwrap_or_default();
             let merged_wsl = if cur_wsl.trim().is_empty() {
@@ -324,7 +367,7 @@ impl PtyManager {
             map.insert(
                 session_id.clone(),
                 PtySession {
-                    master: pair.master,
+                    master: Arc::new(Mutex::new(pair.master)),
                     writer: Arc::new(Mutex::new(writer)),
                     child,
                     #[cfg(windows)]
@@ -341,9 +384,9 @@ impl PtyManager {
         let cmd_thread = Arc::clone(&current_cmd);
         let sessions_ref = Arc::clone(&self.sessions);
 
-        // Decoupled reader -> coalescing emitter: 0ms latency on keystroke echoes,
-        // 12ms / 64KB coalescing during heavy burst floods so WebView2 stays 60fps.
-        let (chunk_tx, chunk_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        // Decoupled bounded reader -> coalescing emitter: applies natural backpressure
+        // so stdout floods cannot OOM heap, while keeping 0ms latency on keystroke echoes.
+        let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
@@ -363,97 +406,86 @@ impl PtyManager {
             let data_event = format!("pty:data:{sid_thread}");
             let exit_event = format!("pty:exit:{sid_thread}");
             let mut utf8_carry = Vec::<u8>::new();
+            let mut diag_stripper = VtDiagStripper::new();
 
             loop {
                 let Ok(first) = chunk_rx.recv() else {
                     break;
                 };
-                utf8_carry.extend_from_slice(&first);
 
-                // Coalesce rapid follow-up chunks without delaying interactive keystroke echoes
-                if first.len() > 256 || matches!(chunk_rx.try_recv(), Ok(_)) {
-                    // Note: drain any already queued + wait briefly up to 12ms / 64KB
-                    let deadline = std::time::Instant::now() + Duration::from_millis(12);
-                    while utf8_carry.len() < 65536 {
-                        while let Ok(more) = chunk_rx.try_recv() {
-                            utf8_carry.extend_from_slice(&more);
-                            if utf8_carry.len() >= 65536 {
-                                break;
-                            }
-                        }
-                        if utf8_carry.len() >= 65536 {
-                            break;
-                        }
-                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        match chunk_rx.recv_timeout(rem.min(Duration::from_millis(4))) {
-                            Ok(more) => utf8_carry.extend_from_slice(&more),
-                            Err(_) => break,
-                        }
-                    }
-                } else {
-                    while let Ok(more) = chunk_rx.try_recv() {
-                        utf8_carry.extend_from_slice(&more);
-                        if utf8_carry.len() >= 65536 {
-                            break;
-                        }
-                    }
-                }
+                // Coalesce only during burst throughput so interactive keystrokes stay 0ms
+                coalesce_chunks(first, &chunk_rx, &mut utf8_carry, Duration::from_millis(8), 65536);
 
-                let valid_up_to = match std::str::from_utf8(&utf8_carry) {
-                    Ok(_) => utf8_carry.len(),
-                    Err(err) => err.valid_up_to(),
-                };
-                let text = if valid_up_to > 0 {
-                    let s = String::from_utf8_lossy(&utf8_carry[..valid_up_to]).into_owned();
-                    utf8_carry.drain(..valid_up_to);
-                    if let Err(e) = std::str::from_utf8(&utf8_carry) {
-                        if e.error_len().is_some() {
-                            let lossy = String::from_utf8_lossy(&utf8_carry).into_owned();
-                            utf8_carry.clear();
-                            format!("{s}{lossy}")
-                        } else {
-                            s
-                        }
-                    } else {
+                let text = match std::str::from_utf8(&utf8_carry) {
+                    Ok(valid) => {
+                        let s = valid.to_owned();
+                        utf8_carry.clear();
                         s
                     }
-                } else if utf8_carry.len() > 8 {
-                    let lossy = String::from_utf8_lossy(&utf8_carry).into_owned();
-                    utf8_carry.clear();
-                    lossy
-                } else {
-                    continue;
+                    Err(err) => {
+                        let valid_up_to = err.valid_up_to();
+                        let mut s = if valid_up_to > 0 {
+                            let part = String::from_utf8_lossy(&utf8_carry[..valid_up_to]).into_owned();
+                            utf8_carry.drain(..valid_up_to);
+                            part
+                        } else {
+                            String::new()
+                        };
+                        // Advance ONLY past genuinely invalid bytes — preserve trailing partial UTF-8 sequence!
+                        if let Some(bad_len) = err.error_len() {
+                            let end = bad_len.min(utf8_carry.len());
+                            s.push('\u{fffd}');
+                            utf8_carry.drain(..end);
+                        }
+                        if s.is_empty() {
+                            continue;
+                        }
+                        s
+                    }
                 };
 
                 if !text.is_empty() {
-                    let clean = strip_ansi_for_diag(&text);
-                    append_bounded_clean(&rolling_thread, &clean, 24576, 16384);
-                    append_bounded_clean(&cmd_thread, &clean, 24576, 16384);
+                    // Inline OSC 133;C reset eliminates the async mark_command_start wipe race on fast errors.
+                    if let Some(pos) = text.rfind("\x1b]133;C") {
+                        let after = &text[pos + 7..];
+                        let body = after
+                            .split_once('\x07')
+                            .map(|(_, rest)| rest)
+                            .or_else(|| after.split_once("\x1b\\").map(|(_, rest)| rest))
+                            .unwrap_or("");
+                        if let Ok(mut g) = cmd_thread.lock() {
+                            g.clear();
+                        }
+                        let clean_tail = diag_stripper.strip(body);
+                        let clean_all = diag_stripper.strip(&text);
+                        append_bounded_clean(&rolling_thread, &clean_all, 24576, 16384);
+                        append_bounded_clean(&cmd_thread, &clean_tail, 24576, 16384);
+                    } else {
+                        let clean = diag_stripper.strip(&text);
+                        append_bounded_clean(&rolling_thread, &clean, 24576, 16384);
+                        append_bounded_clean(&cmd_thread, &clean, 24576, 16384);
+                    }
                     let _ = app_thread.emit(&data_event, text);
                 }
             }
 
             if !utf8_carry.is_empty() {
                 let tail = String::from_utf8_lossy(&utf8_carry).into_owned();
+                let clean = diag_stripper.strip(&tail);
+                append_bounded_clean(&rolling_thread, &clean, 24576, 16384);
+                append_bounded_clean(&cmd_thread, &clean, 24576, 16384);
                 let _ = app_thread.emit(&data_event, tail);
             }
 
-            let exit_code = {
-                if let Ok(mut map) = sessions_ref.lock() {
-                    if let Some(mut sess) = map.remove(&sid_thread) {
-                        sess.child
-                            .wait()
-                            .map(|st| st.exit_code() as i32)
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                }
+            // Release the global sessions lock BEFORE blocking on child.wait()!
+            let removed = sessions_ref.lock().ok().and_then(|mut map| map.remove(&sid_thread));
+            let exit_code = if let Some(mut sess) = removed {
+                sess.child
+                    .wait()
+                    .map(|st| st.exit_code() as i32)
+                    .unwrap_or(0)
+            } else {
+                0
             };
             let _ = app_thread.emit(&exit_event, exit_code);
         });
@@ -487,9 +519,13 @@ impl PtyManager {
     }
 
     pub fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
-        let map = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
-        if let Some(sess) = map.get(session_id) {
-            sess.master
+        let master_arc = {
+            let map = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
+            map.get(session_id).map(|sess| Arc::clone(&sess.master))
+        };
+        if let Some(master_arc) = master_arc {
+            let master = master_arc.lock().map_err(|_| "PTY master lock poisoned")?;
+            master
                 .resize(PtySize {
                     rows: rows.max(4),
                     cols: cols.max(20),
@@ -543,8 +579,13 @@ impl PtyManager {
     }
 
     pub fn kill(&self, session_id: &str) -> Result<(), String> {
-        let mut map = self.sessions.lock().map_err(|_| "PTY lock poisoned")?;
-        if let Some(mut sess) = map.remove(session_id) {
+        // Drop/kill session OUTSIDE the global sessions lock so teardown never stalls other panes.
+        let removed = self
+            .sessions
+            .lock()
+            .map_err(|_| "PTY lock poisoned")?
+            .remove(session_id);
+        if let Some(mut sess) = removed {
             let _ = sess.child.kill();
         }
         let _ = std::fs::remove_file(session_out_file(session_id));
@@ -552,10 +593,66 @@ impl PtyManager {
     }
 
     pub fn kill_all(&self) {
-        if let Ok(mut map) = self.sessions.lock() {
-            for (sid, mut sess) in map.drain() {
-                let _ = sess.child.kill();
-                let _ = std::fs::remove_file(session_out_file(&sid));
+        let drained: Vec<(String, PtySession)> = self
+            .sessions
+            .lock()
+            .map(|mut map| map.drain().collect())
+            .unwrap_or_default();
+        for (sid, mut sess) in drained {
+            let _ = sess.child.kill();
+            let _ = std::fs::remove_file(session_out_file(&sid));
+        }
+    }
+}
+
+fn coalesce_chunks(
+    first: Vec<u8>,
+    chunk_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    utf8_carry: &mut Vec<u8>,
+    coalesce_window: Duration,
+    max_batch_bytes: usize,
+) {
+    let first_len = first.len();
+    utf8_carry.extend_from_slice(&first);
+
+    // Coalesce ONLY during burst throughput (>= 1024 B or 2+ queued chunks);
+    // keep 0ms flush latency for normal 2-chunk interactive ConPTY keystroke echoes.
+    let should_coalesce = if first_len >= 1024 {
+        true
+    } else if let Ok(second) = chunk_rx.try_recv() {
+        utf8_carry.extend_from_slice(&second);
+        let mut extra = 0usize;
+        while let Ok(more) = chunk_rx.try_recv() {
+            utf8_carry.extend_from_slice(&more);
+            extra += 1;
+            if utf8_carry.len() >= max_batch_bytes || extra >= 3 {
+                break;
+            }
+        }
+        utf8_carry.len() >= 1024 || extra >= 2
+    } else {
+        false
+    };
+
+    if should_coalesce {
+        let deadline = std::time::Instant::now() + coalesce_window;
+        while utf8_carry.len() < max_batch_bytes {
+            while let Ok(more) = chunk_rx.try_recv() {
+                utf8_carry.extend_from_slice(&more);
+                if utf8_carry.len() >= max_batch_bytes {
+                    break;
+                }
+            }
+            if utf8_carry.len() >= max_batch_bytes {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match chunk_rx.recv_timeout(rem.min(Duration::from_millis(4))) {
+                Ok(more) => utf8_carry.extend_from_slice(&more),
+                Err(_) => break,
             }
         }
     }
@@ -563,7 +660,7 @@ impl PtyManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_bounded_clean, session_out_file, strip_ansi_for_diag};
+    use super::{append_bounded_clean, coalesce_chunks, session_out_file, strip_ansi_for_diag};
     use crate::shell_profiles::resolve_launch_spec;
     use std::io::{Read, Write};
     use std::sync::{mpsc, Arc, Mutex};
@@ -765,9 +862,9 @@ mod tests {
         cmd.cwd("C:\\Windows");
         cmd.env("TERM", "xterm-256color");
         cmd.env("NEUROSHELL_OUT_FILE", out_file.to_string_lossy().as_ref());
-        let init_dir = std::env::temp_dir().join("neuroshell_term_init");
+        let init_dir = crate::shell_profiles::shell_init_dir();
         let cur_path = std::env::var("PATH").unwrap_or_default();
-        cmd.env("PATH", format!("{};{cur_path}", init_dir.to_string_lossy()));
+        cmd.env("PATH", format!("{cur_path};{}", init_dir.to_string_lossy()));
 
         let child = pair.slave.spawn_command(cmd).unwrap();
         let _guard = ChildGuard(Some(child));
@@ -834,5 +931,50 @@ mod tests {
             "NEUROSHELL_OUT_FILE should be deleted by ns_out.cmd"
         );
         let _ = std::fs::remove_file(&out_file);
+    }
+
+    #[test]
+    fn coalesce_preserves_consecutive_small_chunks_without_drops() {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let chunks: Vec<Vec<u8>> = (0..10)
+            .map(|i| format!("chunk-{i:02}-payload;").into_bytes())
+            .collect();
+        let expected: Vec<u8> = chunks.iter().flatten().copied().collect();
+        for chunk in chunks {
+            assert!(chunk.len() <= 256);
+            tx.send(chunk).unwrap();
+        }
+        drop(tx);
+
+        let mut collected = Vec::new();
+        while let Ok(first) = rx.recv() {
+            coalesce_chunks(first, &rx, &mut collected, Duration::from_millis(12), 65536);
+        }
+        assert_eq!(
+            collected, expected,
+            "Coalescing dropped bytes from consecutive small chunks"
+        );
+    }
+
+    #[test]
+    fn coalesce_preserves_all_small_chunks_across_batch_limit() {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let mut expected = Vec::new();
+        for i in 0..80 {
+            let chunk = format!("line-{i:04}-abcdefghij\n").into_bytes();
+            assert!(chunk.len() <= 256);
+            expected.extend_from_slice(&chunk);
+            tx.send(chunk).unwrap();
+        }
+        drop(tx);
+
+        let mut out = Vec::new();
+        let mut batch = Vec::new();
+        while let Ok(first) = rx.recv() {
+            coalesce_chunks(first, &rx, &mut batch, Duration::from_millis(5), 256);
+            out.extend_from_slice(&batch);
+            batch.clear();
+        }
+        assert_eq!(out, expected);
     }
 }

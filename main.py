@@ -82,11 +82,16 @@ class NeuroShell:
         self._last_error_output = ""
         self._last_command = ""
         self._running = True
+        self._shutdown_requested = False
+        self._sigint_notice_pending = False
+        self._input_depth = 0
+        self._MAX_INPUT_RECURSION = 3
         self._command_count = 0
         self.mode = "Builder"
         # Cyber edition is retired; NeuroShell Standard is the single active edition.
         self.edition = "standard"
         self.cyber_scope: ScopeGuard | None = None
+        self.policy: Any = None
 
         # Conversation memory for follow-ups
         self._conversation_context: list[dict[str, Any]] = []
@@ -220,6 +225,8 @@ class NeuroShell:
 
             self.translator = Translator(self.llm, self.context, self.history)
             self.safety = SafetyChecker(self.config, self.llm)
+            from core.policy_engine import PolicyEngine
+            self.policy = PolicyEngine.load_active(NEUROSHELL_DIR)
             self.fixer = ErrorFixer(self.llm, self.history, self.context)
             self.explainer = Explainer(self.llm, self.context)
             self.autocomplete = Autocomplete(self.history, self.context)
@@ -273,7 +280,6 @@ class NeuroShell:
             self.model_manager = ModelManager(self.config, self.llm, self.runtime_settings)
             self.config_editor = ConfigEditor(self.config, self.runtime_settings)
             self.command_timer = CommandTimer(self.executor)
-            self.docs_generator = AutoDocsGenerator(self.history, None)
             self.smart_suggester = SmartSuggester(self.history, self.context)
             self.smart_open = SmartOpenEngine()
             self.ext_clipboard = ClipboardManager()
@@ -356,16 +362,11 @@ class NeuroShell:
                 self.logger.warn("extensions_load_failed", error=str(ext_err))
 
             # ── Resilience ───────────────────────────────
-            from resilience.resilience import (
-                GracefulDegradation,
-                HealthCheck,
-                NetworkAware,
-                ResilienceManager,
-            )
-            self.network = NetworkAware()
-            self.health = HealthCheck(self.config)
-            self.degradation = GracefulDegradation()
+            from resilience.resilience import ResilienceManager
             self.resilience_manager = ResilienceManager(self.config)
+            self.network = self.resilience_manager.network
+            self.health = self.resilience_manager.health
+            self.degradation = self.resilience_manager.degradation
 
             # ── Deployment operations ───────────────────
             from operations.browser_access import BrowserAccessManager
@@ -484,20 +485,19 @@ class NeuroShell:
         print()
 
     def _handle_signal(self, signum, frame):
-        """Handle SIGINT/SIGTERM for clean shutdown."""
+        """Async-signal-safe handler: set shutdown flags only (never perform I/O or shutdown here)."""
         if signum == signal.SIGINT:
-            now = time.time()
-            if hasattr(self, "_last_sigint_time") and (now - self._last_sigint_time) < 1.5:
-                print("\n\x1b[1;33m[!] Exiting NeuroShell...\x1b[0m")
+            now = time.monotonic()
+            last = getattr(self, "_last_sigint_time", 0.0)
+            if last and (now - last) < 1.5:
+                self._shutdown_requested = True
                 self._running = False
-                self.shutdown()
-                sys.exit(0)
+                return
             self._last_sigint_time = now
-            print("\n\x1b[38;5;240m(Press Ctrl+C again within 1.5s to exit)\x1b[0m")
+            self._sigint_notice_pending = True
             return
+        self._shutdown_requested = True
         self._running = False
-        self.shutdown()
-        sys.exit(0)
 
     def _stop_background_services(self):
         """Stop background services (executor jobs, IPC server, AutoDream daemon, SQLite store)."""
@@ -593,8 +593,12 @@ class NeuroShell:
         """Main REPL loop."""
         self.startup()
 
-        while self._running:
+        while self._running and not getattr(self, "_shutdown_requested", False):
             try:
+                if getattr(self, "_sigint_notice_pending", False):
+                    self._sigint_notice_pending = False
+                    print("\n\x1b[38;5;240m(Press Ctrl+C again within 1.5s to exit)\x1b[0m")
+
                 cwd = self._working_directory()
                 git_ctx = self.context._get_git_context(cwd)
 
@@ -618,6 +622,11 @@ class NeuroShell:
                 else:
                     raw_input = input(prompt)
 
+                if getattr(self, "_shutdown_requested", False) or not self._running:
+                    print("\n\x1b[1;33m[!] Exiting NeuroShell...\x1b[0m")
+                    self._running = False
+                    break
+
                 if raw_input is None:
                     self._running = False
                     break
@@ -633,7 +642,15 @@ class NeuroShell:
                 self.process_input(user_input)
 
             except KeyboardInterrupt:
-                print()
+                if getattr(self, "_shutdown_requested", False) or not self._running:
+                    print("\n\x1b[1;33m[!] Exiting NeuroShell...\x1b[0m")
+                    self._running = False
+                    break
+                if getattr(self, "_sigint_notice_pending", False):
+                    self._sigint_notice_pending = False
+                    print("\n\x1b[38;5;240m(Press Ctrl+C again within 1.5s to exit)\x1b[0m")
+                else:
+                    print()
                 continue
             except EOFError:
                 self._running = False
@@ -643,6 +660,13 @@ class NeuroShell:
 
     def process_input(self, user_input: str):
         """Close the request trace on every route, including handler failures."""
+        depth = getattr(self, "_input_depth", 0)
+        max_depth = getattr(self, "_MAX_INPUT_RECURSION", 3)
+        if depth >= max_depth:
+            if hasattr(self, "ui") and self.ui:
+                self.ui.print_error(f"  ❌ Input recursion limit ({max_depth}) exceeded — aborting nested dispatch")
+            return None
+        self._input_depth = depth + 1
         cid = self.tracer.start_trace()
         start_time = time.perf_counter()
         self.metrics.count("inputs")
@@ -650,6 +674,7 @@ class NeuroShell:
         try:
             return self._process_input(user_input, cid)
         finally:
+            self._input_depth = max(0, getattr(self, "_input_depth", 1) - 1)
             self.metrics.record_latency("total_pipeline", (time.perf_counter() - start_time) * 1000)
             self.tracer.end_trace(cid)
 
@@ -761,8 +786,16 @@ class NeuroShell:
         if lower.startswith("setenv "):
             parsed = self.env_manager.parse_set_command(user_input[7:])
             if parsed:
-                self.env_manager.set_var(*parsed)
-                self.ui.print_info(f"  ✅ Set {parsed[0]}={parsed[1]}")
+                key, value = parsed
+                if self.env_manager.set_var(key, value):
+                    display_val = (
+                        self.env_manager.mask_value(key, value)
+                        if hasattr(self.env_manager, "mask_value")
+                        else value
+                    )
+                    self.ui.print_info(f"  ✅ Set {key}={display_val}")
+                else:
+                    self.ui.print_error(f"  ❌ Cannot set protected or invalid variable '{key}'")
             else:
                 self.ui.print_info("  Usage: setenv KEY=VALUE or setenv KEY VALUE")
             return
@@ -770,6 +803,8 @@ class NeuroShell:
             name = user_input[9:].strip()
             if self.env_manager.unset_var(name):
                 self.ui.print_info(f"  ✅ Unset {name}")
+            elif hasattr(self.env_manager, "is_protected_var") and self.env_manager.is_protected_var(name):
+                self.ui.print_error(f"  ❌ Cannot unset protected variable '{name}'")
             else:
                 self.ui.print_info(f"  ❌ '{name}' not found")
             return
@@ -1099,7 +1134,26 @@ class NeuroShell:
         # ── Timer & Stats ──
         if lower.startswith("time "):
             cmd = user_input[5:].strip()
-            self._handle_shell_command(cmd, cid)
+            t0 = time.perf_counter()
+            exec_result = self._handle_shell_command(cmd, cid)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+            if exec_result is not None:
+                from core.timer import TimingResult
+                exit_code = getattr(exec_result, "exit_code", getattr(exec_result, "returncode", 0))
+                timing = TimingResult(
+                    command=cmd,
+                    wall_time_ms=elapsed_ms,
+                    exit_code=exit_code,
+                    stdout=str(getattr(exec_result, "stdout", "") or "")[:500],
+                    stderr=str(getattr(exec_result, "stderr", "") or "")[:500],
+                )
+                timer = getattr(self, "command_timer", None)
+                if timer is not None:
+                    if hasattr(timer, "_timed_results") and isinstance(timer._timed_results, list):
+                        timer._timed_results.append(timing)
+                    if hasattr(timer, "record_execution"):
+                        timer.record_execution(cmd, elapsed_ms, exit_code)
+                print(timing.display())
             return
         if lower == "stats":
             print(self.command_timer.get_formatted_stats(self.metrics))
@@ -1442,6 +1496,14 @@ class NeuroShell:
             self._handle_open_command(user_input)
             return
 
+        # ── Expand user aliases before NLP intent classification ──
+        if hasattr(self, "alias_manager") and self.alias_manager is not None:
+            expanded = self.alias_manager.expand(user_input)
+            if expanded != user_input:
+                user_input = expanded
+                lower = user_input.lower()
+                self.ui.print_info(f"  📎 Expanded alias → {user_input}")
+
         # NLP classification for everything else
         intent = self.intent_classifier.classify(user_input)
         entities = self.entity_extractor.extract(user_input)
@@ -1459,12 +1521,6 @@ class NeuroShell:
         if is_followup:
             self._handle_followup(user_input, cid)
             return
-
-        # ── Expand aliases before routing ──
-        expanded = self.alias_manager.expand(user_input)
-        if expanded != user_input:
-            user_input = expanded
-            self.ui.print_info(f"  📎 Expanded alias → {user_input}")
 
         # ── Step 2: Route by intent ──────────────────
         if intent.intent == "pipeline_request":
@@ -1520,38 +1576,42 @@ class NeuroShell:
             self.ui.print_error(f"  ❌ Invalid browser command syntax: {e}")
             return
 
-        if len(args) == 1 or args[1] == "status":
-            status = self.browser_access.status()
-            self.ui.print_info("  🌐 Browser access status:")
-            self.ui.print_info(f"  • Fetch ready: {status.get('fetch_ready')}")
-            self.ui.print_info(f"  • Playwright installed: {status.get('playwright_installed')}")
-            self.ui.print_info(f"  • Screenshot ready: {status.get('screenshot_ready')}")
-            if not status.get("playwright_installed"):
-                self.ui.print_info("  💡 For full automation: pip install playwright && playwright install chromium")
-            return
+        try:
+            if len(args) == 1 or args[1] == "status":
+                status = self.browser_access.status()
+                self.ui.print_info("  🌐 Browser access status:")
+                self.ui.print_info(f"  • Fetch ready: {status.get('fetch_ready')}")
+                self.ui.print_info(f"  • Playwright installed: {status.get('playwright_installed')}")
+                self.ui.print_info(f"  • Screenshot ready: {status.get('screenshot_ready')}")
+                if not status.get("playwright_installed"):
+                    self.ui.print_info("  💡 For full automation: pip install playwright && playwright install chromium")
+                return
 
-        sub = args[1]
-        if sub == "open" and len(args) >= 3:
-            msg = self.browser_access.open_url(args[2])
-            self.ui.print_info(f"  ✅ {msg}")
-            return
+            sub = args[1]
+            if sub == "open" and len(args) >= 3:
+                msg = self.browser_access.open_url(args[2])
+                self.ui.print_info(f"  ✅ {msg}")
+                return
 
-        if sub == "fetch" and len(args) >= 3:
-            html = self.browser_access.fetch_html(args[2])
-            self.ui.print_info(f"  ✅ Fetched HTML ({len(html)} chars)")
-            print(html[:2000] + ("..." if len(html) > 2000 else ""))
-            return
+            if sub == "fetch" and len(args) >= 3:
+                html = self.browser_access.fetch_html(args[2])
+                self.ui.print_info(f"  ✅ Fetched HTML ({len(html)} chars)")
+                print(html[:2000] + ("..." if len(html) > 2000 else ""))
+                return
 
-        if sub == "extract" and len(args) >= 3:
-            text = self.browser_access.extract_text(args[2])
-            self.ui.print_info(f"  ✅ Extracted text ({len(text)} chars)")
-            print(text)
-            return
+            if sub == "extract" and len(args) >= 3:
+                text = self.browser_access.extract_text(args[2])
+                self.ui.print_info(f"  ✅ Extracted text ({len(text)} chars)")
+                print(text)
+                return
 
-        if sub == "screenshot" and len(args) >= 3:
-            out = Path(args[3]) if len(args) >= 4 else Path("artifacts") / "browser_screenshot.png"
-            path = self.browser_access.screenshot(args[2], out)
-            self.ui.print_info(f"  ✅ Screenshot saved: {path}")
+            if sub == "screenshot" and len(args) >= 3:
+                out = Path(args[3]) if len(args) >= 4 else Path("artifacts") / "browser_screenshot.png"
+                path = self.browser_access.screenshot(args[2], out)
+                self.ui.print_info(f"  ✅ Screenshot saved: {path}")
+                return
+        except Exception as e:
+            self.ui.print_error(f"  ❌ Browser operation failed: {e}")
             return
 
         self.ui.print_info("  Usage:")
@@ -1642,8 +1702,38 @@ class NeuroShell:
         if not p.is_absolute():
             p = directory / p
         if p.exists() and p.is_file():
+            manager = getattr(self, "session_state", None)
+            if manager is not None and hasattr(manager, "validate"):
+                try:
+                    verdict = manager.validate("file", str(p))
+                    if isinstance(verdict, dict) and verdict.get("allowed") is False:
+                        self.ui.print_error(
+                            f"  ❌ Blocked from reading '{target}': {verdict.get('reason', 'access denied')}"
+                        )
+                        return
+                except Exception as exc:
+                    self.ui.print_error(f"  ❌ Blocked from reading '{target}': {exc}")
+                    return
+            else:
+                from core.session_state import SessionState
+                ok_path, path_reason = SessionState(self)._validate_path_target(str(p), active_scope=False)
+                if not ok_path:
+                    self.ui.print_error(f"  ❌ Blocked from reading '{target}': {path_reason}")
+                    return
             try:
-                content = p.read_text(encoding="utf-8", errors="ignore")
+                max_read_bytes = 5 * 1024 * 1024  # 5 MiB cap
+                file_size = p.stat().st_size
+                if file_size > max_read_bytes:
+                    self.ui.print_error(
+                        f"  ❌ File too large to display ({file_size / (1024 * 1024):.1f} MiB > 5.0 MiB limit)"
+                    )
+                    return
+                with p.open("rb") as fh:
+                    raw_bytes = fh.read(max_read_bytes + 1)
+                if len(raw_bytes) > max_read_bytes:
+                    self.ui.print_error("  ❌ File exceeds 5.0 MiB display limit")
+                    return
+                content = raw_bytes.decode("utf-8", errors="ignore")
                 if target.endswith(".md"):
                     console.print(Markdown(content))
                 else:
@@ -1986,9 +2076,10 @@ class NeuroShell:
                 self.ui.print_error(f"  ❌ Blocked from opening {candidate_path}: {exc}")
                 return
             _exec_exts = {
-                ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".jse",
-                ".msi", ".com", ".scr", ".hta", ".lnk", ".reg", ".jar",
-                ".py", ".sh", ".app", ".command",
+                ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse",
+                ".wsf", ".wsh", ".msi", ".msix", ".com", ".scr", ".pif", ".cpl",
+                ".msc", ".chm", ".hta", ".lnk", ".url", ".inf", ".scf", ".reg",
+                ".jar", ".py", ".pyw", ".sh", ".app", ".command", ".appref-ms",
             }
             if candidate_path.is_file() and candidate_path.suffix.lower() in _exec_exts:
                 if not self.ui.confirm(f"Launch executable/script '{candidate_path}'?"):
@@ -2009,14 +2100,38 @@ class NeuroShell:
             if trans and trans.command:
                 self.ui.print_translation(trans)
                 if self.ui.confirm("Execute?"):
-                    self._handle_shell_command(trans.command, self.tracer.start_trace())
+                    open_cid = self.tracer.start_trace()
+                    try:
+                        self._handle_shell_command(trans.command, open_cid)
+                    finally:
+                        self.tracer.end_trace(open_cid)
                 return
 
         # ── 3. Offline fallback: Try SmartOpenEngine ──
         result = self.smart_open.try_resolve(target)
         if result:
             self.ui.print_info(f"  💡 {result.explanation}")
-            self._handle_shell_command(result.command, self.tracer.start_trace())
+            res_cat = str(getattr(result, "category", "") or "").lower()
+            res_cmd_lower = str(getattr(result, "command", "") or "").lower()
+            target_lower = target.strip().lower()
+            _power_system_tokens = (
+                "shutdown", "restart", "reboot", "logoff", "sign out", "log out",
+                "lock", "sleep", "hibernate", "rundll32", "clear-recyclebin",
+                "empty recycle bin", "flush dns", "clear dns", "flushdns", "powercfg",
+            )
+            needs_power_confirm = (
+                res_cat in {"power", "system"}
+                or any(tok in res_cmd_lower or tok in target_lower for tok in _power_system_tokens)
+            )
+            if needs_power_confirm and hasattr(self, "ui") and self.ui:
+                if not self.ui.confirm(f"Execute system/power command: {result.command}?"):
+                    self.ui.print_info("  Cancelled.")
+                    return
+            open_cid = self.tracer.start_trace()
+            try:
+                self._handle_shell_command(result.command, open_cid)
+            finally:
+                self.tracer.end_trace(open_cid)
             return
 
         self.ui.print_error(f"  ❌ Could not resolve '{target}'.")
@@ -2060,7 +2175,7 @@ class NeuroShell:
         selected_shell = shell or self.config.default_shell
         plan = CommandPlan(command=command, cwd=self.executor.cwd, shell=selected_shell,
                            is_destructive=is_destructive, confidence=confidence)
-        decision = assess_command(plan, getattr(self, "safety", None))
+        decision = assess_command(plan, getattr(self, "safety", None), getattr(self, "policy", None))
         if not decision.allowed:
             if has_ui:
                 self.ui.print_error(decision.reason)
@@ -2465,8 +2580,54 @@ class NeuroShell:
     def _handle_agent(self, task_description: str, cid: str):
         self.ui.print_error("Agent and swarm features are retired. Use /help for local commands.")
 
+    def _inspect_script_content(self, content: str) -> tuple[bool, bool, str]:
+        """Inspect generated script body with SafetyChecker and PolicyEngine.
+
+        Returns (allowed, needs_warning, reason).
+        """
+        if not isinstance(content, str) or not content.strip():
+            return False, True, "Generated script is empty"
+
+        from intelligence.safety import RiskLevel
+
+        safety = getattr(self, "safety", None)
+        policy = getattr(self, "policy", None)
+        needs_warning = False
+        warning_reason = ""
+
+        # Check full script content plus every non-empty non-comment executable line.
+        candidates = [content]
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.lower().startswith("rem ") or line.startswith("::"):
+                continue
+            candidates.append(line)
+
+        for candidate in candidates:
+            if policy is not None and callable(getattr(policy, "evaluate", None)):
+                try:
+                    pdec = policy.evaluate(candidate)
+                    if not getattr(pdec, "allowed", False):
+                        return False, True, getattr(pdec, "reason", "Blocked by corporate policy")
+                    if getattr(pdec, "requires_confirmation", False):
+                        needs_warning = True
+                        warning_reason = warning_reason or getattr(pdec, "reason", "Policy requires confirmation")
+                except Exception as exc:
+                    return False, True, f"Policy check failed: {exc}"
+            if safety is not None and callable(getattr(safety, "check", None)):
+                try:
+                    sres = safety.check(candidate)
+                    if sres.risk_level == RiskLevel.BLOCKED:
+                        return False, True, sres.reason or "Blocked by safety checker"
+                    if sres.risk_level in (RiskLevel.DANGER, RiskLevel.CAUTION):
+                        needs_warning = True
+                        warning_reason = warning_reason or sres.reason or sres.risk_level.value
+                except Exception as exc:
+                    return False, True, f"Safety check failed: {exc}"
+        return True, needs_warning, warning_reason
+
     def _handle_script(self, description: str, cid: str):
-        """Handle script generation requests."""
+        """Handle script generation requests with full content safety & policy inspection."""
         self.tracer.add_event(cid, "script_start")
 
         import sys
@@ -2480,8 +2641,26 @@ class NeuroShell:
         # Display the generated script
         print(script.display())
 
+        # Inspect generated script content BEFORE saving or executing
+        script_body = getattr(script, "content", "") or ""
+        allowed, needs_warning, reason = self._inspect_script_content(script_body)
+        if not allowed:
+            self.ui.print_error(f"  🚫 Generated script blocked by security policy: {reason}")
+            self.tracer.add_event(cid, "script_blocked", reason=reason)
+            self.tracer.add_event(cid, "script_done")
+            return
+        if needs_warning and reason:
+            self.ui.print_info(f"  ⚠️ Security notice for generated script: {reason}")
+
         # Offer to save
         if self.ui.confirm("Save this script?"):
+            from core.scope_client import require_scope
+            try:
+                require_scope("local_write", f"Save generated script in {self.executor.cwd}")
+            except (PermissionError, OSError, ValueError) as exc:
+                self.ui.print_error(f"  ❌ Cannot save script: {exc}")
+                self.tracer.add_event(cid, "script_done")
+                return
             filepath = self.script_generator.save(script, directory=self.executor.cwd)
             self.ui.print_info(f"  💾 Saved to: {filepath}")
 
@@ -2880,7 +3059,9 @@ class NeuroShell:
             return True
 
         if cmd == "clear":
-            os.system('cls' if os.name == 'nt' else 'clear')
+            if hasattr(sys.stdout, "isatty") and sys.stdout.isatty():
+                sys.stdout.write("\x1b[2J\x1b[H")
+                sys.stdout.flush()
             return True
 
         if cmd in ("exit", "quit", "q"):
@@ -2898,14 +3079,12 @@ class NeuroShell:
   ║                       🧠 NEUROSHELL SLASH COMMAND DIRECTORY                 ║
   ╚═════════════════════════════════════════════════════════════════════════════╝
 
-  🤖 AI & Multi-Agent:
+  🤖 AI & Security:
     /model [name]            List available models or switch active LLM backend
     /plan [start|step|status] Safe architectural brainstorm & planning mode
     /dream [status|run]      AutoDream background memory consolidation engine
-
     /mode                    Inspect session restrictions (legacy cyber scope preserved)
     /scope [show|add|clear]  Engagement Scope Guard (CIDR range & target IP gate)
-    /rag <query>             Offline vector RAG search across GTFOBins & tooltips
     /learned                 Inspect AutoDream self-improving memory & delta fixes
     /native                  On-device BGE-Small INT8 + Qwen2.5-Coder-0.5B neural engine
 
@@ -3474,7 +3653,12 @@ class NeuroShell:
             return
         self._shutdown_complete = True
 
-        # Stop background services first (IPC server, AutoDream daemon)
+        # The background-service teardown closes the history store.
+        if getattr(self, "history", None) is not None:
+            try:
+                self.history.end_session(getattr(self, "session_id", ""))
+            except Exception:
+                pass
         self._stop_background_services()
 
         try:
@@ -3513,12 +3697,6 @@ class NeuroShell:
 
             if hasattr(self, "ui") and self.ui:
                 self.ui.print_info("👋 Goodbye from NeuroShell!")
-
-            if hasattr(self, "history") and self.history:
-                try:
-                    self.history.end_session(getattr(self, "session_id", ""))
-                except Exception:
-                    pass
 
             # Log performance stats
             if hasattr(self, "logger") and self.logger:

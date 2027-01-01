@@ -14,8 +14,11 @@ import logging
 import os
 import platform
 import re
+import shlex
+import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -164,13 +167,60 @@ class AuditTrail:
         "kubectl": frozenset({"get", "describe", "logs", "version", "cluster-info"}),
     }
 
-    def __init__(self, log_dir: Path | None = None):
-        self.log_dir = log_dir or Path.home() / ".neuroshell" / "audit"
+    def __init__(self, log_dir: Path | str | None = None):
+        self.log_dir = Path(log_dir) if log_dir is not None else (Path.home() / ".neuroshell" / "audit")
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._current_role = UserRole.ADMIN
         self._user = os.environ.get("USER", os.environ.get("USERNAME", "unknown"))
         self._lock = threading.Lock()
         self._last_hash = self._get_last_hash()
+
+    @contextmanager
+    def _file_lock(self):
+        """Acquire a cross-process advisory file lock for audit chain appends."""
+        lock_path = self.log_dir / ".audit.lock"
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"0")
+                deadline = time.monotonic() + 5.0
+                locked = False
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                            locked = True
+                            break
+                        time.sleep(0.01)
+                try:
+                    yield
+                finally:
+                    if locked:
+                        try:
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            os.close(fd)
 
     @staticmethod
     def _canonical_payload(
@@ -221,6 +271,76 @@ class AuditTrail:
         if role in (UserRole.ADMIN, UserRole.DEVELOPER, UserRole.VIEWER):
             self._current_role = role
 
+    _VIEWER_FORBIDDEN_SHELL_RE = re.compile(r"(?:;|&&|\|\||\||[<>]|\$\(|`|\r|\n)")
+    _VIEWER_GIT_BLOCKED_FLAGS = frozenset({
+        "--output", "-o", "--ext-diff", "--textconv", "--upload-pack",
+        "--receive-pack", "--exec", "-c", "--config-env", "--exec-path",
+    })
+    _VIEWER_GIT_BRANCH_MUTATION_FLAGS = frozenset({
+        "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy",
+        "-f", "--force", "-u", "--set-upstream-to", "--unset-upstream",
+        "--edit-description", "--create-reflog",
+    })
+    _VIEWER_GIT_BRANCH_LIST_VALUE_FLAGS = frozenset({
+        "-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged",
+        "--points-at", "--sort", "--format", "--column",
+    })
+    _VIEWER_GIT_TAG_MUTATION_FLAGS = frozenset({
+        "-d", "--delete", "-a", "--annotate", "-s", "--sign", "-u", "--local-user",
+        "-f", "--force", "-m", "--message", "-F", "--file", "--cleanup",
+    })
+    _VIEWER_GIT_TAG_READ_FLAGS = frozenset({
+        "-l", "--list", "-v", "--verify", "-n", "--contains", "--no-contains",
+        "--merged", "--no-merged", "--points-at", "--sort", "--format",
+    })
+
+    @classmethod
+    def _check_viewer_git(cls, tokens: list[str]) -> tuple[bool, str]:
+        if len(tokens) < 2:
+            return False, "Role 'viewer' requires a read-only git subcommand"
+        sub = tokens[1].lower()
+        if sub.startswith("-") or sub not in cls._VIEWER_SUBCOMMAND_ALLOWLIST["git"]:
+            return False, f"Role 'viewer' cannot run 'git {tokens[1]}'"
+        rest = tokens[2:]
+        for arg in rest:
+            low = arg.lower()
+            opt_name = low.split("=", 1)[0]
+            if opt_name in cls._VIEWER_GIT_BLOCKED_FLAGS or low.startswith("-o"):
+                return False, f"Role 'viewer' cannot pass '{arg}' to git"
+        if sub == "branch":
+            allow_positional = False
+            for arg in rest:
+                low = arg.lower()
+                opt_name = low.split("=", 1)[0]
+                if arg in cls._VIEWER_GIT_BRANCH_MUTATION_FLAGS or opt_name in cls._VIEWER_GIT_BRANCH_MUTATION_FLAGS:
+                    return False, f"Role 'viewer' cannot run mutating git branch flag '{arg}'"
+                if arg.startswith("-") and not arg.startswith("--") and any(c in "dDmMcCfFu" for c in arg[1:]):
+                    return False, f"Role 'viewer' cannot run mutating git branch flag '{arg}'"
+                if opt_name in cls._VIEWER_GIT_BRANCH_LIST_VALUE_FLAGS:
+                    allow_positional = True
+                    continue
+                if not arg.startswith("-") and not allow_positional:
+                    return False, "Role 'viewer' cannot create or modify git branches"
+        elif sub == "tag":
+            allow_positional = False
+            for arg in rest:
+                low = arg.lower()
+                opt_name = low.split("=", 1)[0]
+                if arg in cls._VIEWER_GIT_TAG_MUTATION_FLAGS or opt_name in cls._VIEWER_GIT_TAG_MUTATION_FLAGS:
+                    return False, f"Role 'viewer' cannot run mutating git tag flag '{arg}'"
+                if arg.startswith("-") and not arg.startswith("--") and any(c in "dasufmF" for c in arg[1:]):
+                    return False, f"Role 'viewer' cannot run mutating git tag flag '{arg}'"
+                if opt_name in cls._VIEWER_GIT_TAG_READ_FLAGS:
+                    allow_positional = True
+                    continue
+                if not arg.startswith("-") and not allow_positional:
+                    return False, "Role 'viewer' cannot create or modify git tags"
+        elif sub == "remote" and rest:
+            rsub = rest[0].lower()
+            if rsub not in {"-v", "--verbose", "show", "get-url"}:
+                return False, f"Role 'viewer' cannot run 'git remote {rest[0]}'"
+        return True, "OK"
+
     def check_permission(self, command: str, risk_score: int = 0) -> tuple[bool, str]:
         """Check if current role can execute this command (fail-closed for viewer)."""
         from core.shell_syntax import has_shell_operators
@@ -230,13 +350,28 @@ class AuditTrail:
         cmd_lower = cmd_stripped.lower()
 
         if self._current_role == UserRole.VIEWER:
-            if not cmd_stripped or has_shell_operators(cmd_stripped):
+            if (
+                not cmd_stripped
+                or has_shell_operators(cmd_stripped)
+                or self._VIEWER_FORBIDDEN_SHELL_RE.search(cmd_stripped)
+            ):
                 return False, "Role 'viewer' cannot execute shell operators or redirections"
-            tokens = cmd_stripped.split()
+            try:
+                tokens = shlex.split(cmd_stripped, posix=(sys.platform != "win32"))
+            except ValueError:
+                return False, "Role 'viewer' cannot execute commands with malformed quoting"
+            if not tokens:
+                return False, "Role 'viewer' cannot execute empty commands"
             base = os.path.basename(tokens[0]).lower().removesuffix(".exe")
             if base not in self._VIEWER_READONLY_TOOLS:
                 return False, f"Role 'viewer' is restricted to read-only commands ('{base}' not allowed)"
-            if base in self._VIEWER_SUBCOMMAND_ALLOWLIST:
+            if base == "env" and len(tokens) > 1:
+                return False, "Role 'viewer' cannot use 'env' as a command execution wrapper"
+            if base == "git":
+                ok, reason = self._check_viewer_git(tokens)
+                if not ok:
+                    return False, reason
+            elif base in self._VIEWER_SUBCOMMAND_ALLOWLIST:
                 sub = tokens[1].lower() if len(tokens) > 1 else ""
                 if sub not in self._VIEWER_SUBCOMMAND_ALLOWLIST[base]:
                     return False, f"Role 'viewer' cannot run '{base} {sub}'"
@@ -246,12 +381,18 @@ class AuditTrail:
 
         if risk_score >= 8 and "sudo" not in perms:
             return False, f"Role '{self._current_role}' cannot run critical-risk commands (score {risk_score}/10)"
-        if (
-            re.search(r"\b(?:rm\s+-[a-z]*[rf]|del\s+/[sqf]|rmdir\s+/s|format\s+[a-z]:|mkfs\.|drop\s+(?:database|table))\b", cmd_lower)
-            and "delete" not in perms
+        if "delete" not in perms and (
+            re.search(
+                r"(?:^|[;&|()\s`])(?:rm|unlink|shred|remove-item)(?:\.exe)?(?:\s|$)"
+                r"|\b(?:del\s+/[sqf]|erase\s+/[sqf]|rmdir\s+/s|rd\s+/s|format\s+[a-z]:|mkfs\.|drop\s+(?:database|table))\b",
+                cmd_lower,
+            )
         ):
             return False, f"Role '{self._current_role}' cannot run destructive commands"
-        if re.search(r"\b(?:sudo|doas|runas)\b", cmd_lower) and "sudo" not in perms:
+        if "sudo" not in perms and (
+            re.search(r"\b(?:sudo|doas|runas|pkexec|su)\b", cmd_lower)
+            or re.search(r"\bstart-process\b[^\n]*-verb\s+['\"]?runas\b", cmd_lower)
+        ):
             return False, f"Role '{self._current_role}' cannot use elevated privileges"
         if re.search(r"\b(?:shutdown|reboot|poweroff|halt)\b", cmd_lower) and "shutdown" not in perms:
             return False, f"Role '{self._current_role}' cannot shutdown/reboot"
@@ -259,16 +400,16 @@ class AuditTrail:
 
     def log(self, command: str, risk_score: int, action: str, cwd: str = ".",
             duration_ms: float = 0, exit_code: int = 0, hmac_key: bytes | None = None) -> AuditEntry:
-        """Log command execution with thread-safe, tamper-evident cryptographic hash chaining."""
+        """Log command execution with cross-process locked, tamper-evident cryptographic hash chaining."""
         try:
             from intelligence.pii_scrubber import scrub
             safe_command = scrub(command)
         except Exception:
             safe_command = command
 
-        with self._lock:
+        with self._lock, self._file_lock():
             ts = datetime.now().isoformat()
-            prev = self._last_hash
+            prev = self._get_last_hash()
             payload = self._canonical_payload(
                 prev, ts, self._user, self._current_role,
                 safe_command, risk_score, action, cwd, duration_ms, exit_code,
@@ -299,6 +440,10 @@ class AuditTrail:
                 with os.fdopen(fd, "a", encoding="utf-8") as f:
                     f.write(json.dumps(asdict(entry)) + "\n")
                     f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
                 self._last_hash = curr_hash
             except Exception as e:
                 logger.warning("Audit log write failed: %s", e)

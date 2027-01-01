@@ -1,0 +1,30 @@
+{
+  "version": "5.20.0",
+  "description": "Local-first AI-assisted developer terminal with offline Dual-Engine v2 models (unsigned open-source build)",
+  "homepage": "https://github.com/ASWorks-Studios/neuroshell",
+  "license": "Apache-2.0",
+  "notes": "Unsigned open-source release. Verify SHA-256 against SHA256SUMS.txt on GitHub Releases. First launch downloads offline Dual-Engine v2 AI weights into ~/.neuroshell/models/native_ai/.",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.20.0/NeuroShellTerminal-5.20.0-win-x64-portable.zip",
+      "hash": "4487cf33a60da6f1b0c9ab8074cf67551192eec98e319f333b4dd368249543a3"
+    }
+  },
+  "bin": "NeuroShellTerminal.exe",
+  "shortcuts": [
+    [
+      "NeuroShellTerminal.exe",
+      "NeuroShell Terminal"
+    ]
+  ],
+  "checkver": {
+    "github": "https://github.com/ASWorks-Studios/neuroshell"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/ASWorks-Studios/neuroshell/releases/download/v$version/NeuroShellTerminal-$version-win-x64-portable.zip"
+      }
+    }
+  }
+}

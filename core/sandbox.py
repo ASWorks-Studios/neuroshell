@@ -78,14 +78,14 @@ class GitSandbox:
         if not isinstance(command, str) or not command.strip():
             raise ValueError("Command must be a non-empty string.")
 
-        from config import load_config
+        from config import NEUROSHELL_DIR, load_config
         from core.command_policy import CommandPlan, assess_execution
-        from core.policy_engine import PolicyEngine, UserRole
+        from core.policy_engine import PolicyEngine
         from intelligence.safety import SafetyChecker
 
         cfg = load_config()
         safety = SafetyChecker(cfg)
-        policy = PolicyEngine(UserRole.DEVELOPER)
+        policy = PolicyEngine.load_active(NEUROSHELL_DIR)
         shell_name = "cmd" if sys.platform == "win32" else "sh"
         plan = CommandPlan(command.strip(), str(self.sandbox_dir), shell_name, source="sandbox")
         decision = assess_execution(plan, safety, policy)
@@ -95,21 +95,69 @@ class GitSandbox:
             raise PermissionError(f"Confirmation required before executing in sandbox ({decision.risk_level}): {decision.reason}")
 
         _log.info("Executing in Sandbox: %s", command)
-        cmd_args = ["cmd.exe", "/c", command] if sys.platform == "win32" else ["sh", "-c", command]
-        proc = subprocess.run(
+        if sys.platform == "win32":
+            sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+            cmd_exe = os.path.join(sys_root, "System32", "cmd.exe")
+            if not os.path.isfile(cmd_exe):
+                cmd_exe = shutil.which("cmd.exe") or "cmd.exe"
+            # Pass a raw command line with explicit executable=cmd_exe and /s
+            # so Python's list2cmdline does not backslash-escape quotes inside command.
+            cmd_args: str | list[str] = f'"{cmd_exe}" /d /s /c "{command}"'
+            popen_exe: str | None = cmd_exe
+        else:
+            cmd_args = ["/bin/sh", "-c", command]
+            popen_exe = "/bin/sh"
+        clamped_timeout = max(1, min(int(timeout), 600))
+        proc_popen = subprocess.Popen(
             cmd_args,
+            executable=popen_exe,
             cwd=str(self.sandbox_dir),
             shell=False,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=max(1, min(int(timeout), 600)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
-        if proc.stdout and len(proc.stdout) > _MAX_SANDBOX_OUTPUT_CHARS:
-            proc.stdout = proc.stdout[:_MAX_SANDBOX_OUTPUT_CHARS]
-        if proc.stderr and len(proc.stderr) > _MAX_SANDBOX_OUTPUT_CHARS:
-            proc.stderr = proc.stderr[:_MAX_SANDBOX_OUTPUT_CHARS]
-        return proc
+        max_bytes = _MAX_SANDBOX_OUTPUT_CHARS * 4
+        out_buf = bytearray()
+        err_buf = bytearray()
+
+        def _drain(stream, target: bytearray):
+            if stream is None:
+                return
+            try:
+                while True:
+                    chunk = stream.read(8192)
+                    if not chunk:
+                        break
+                    remaining = max_bytes - len(target)
+                    if remaining > 0:
+                        target.extend(chunk[:remaining])
+            except OSError:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        import threading
+        t_out = threading.Thread(target=_drain, args=(proc_popen.stdout, out_buf), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc_popen.stderr, err_buf), daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            returncode = proc_popen.wait(timeout=clamped_timeout)
+        except subprocess.TimeoutExpired:
+            proc_popen.kill()
+            proc_popen.wait(timeout=5)
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            raise
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+        stdout_text = out_buf.decode("utf-8", errors="replace")[:_MAX_SANDBOX_OUTPUT_CHARS]
+        stderr_text = err_buf.decode("utf-8", errors="replace")[:_MAX_SANDBOX_OUTPUT_CHARS]
+        return subprocess.CompletedProcess(cmd_args, returncode, stdout_text, stderr_text)
 
     def diff(self) -> str:
         """View the diff of what the command changed in the sandbox."""

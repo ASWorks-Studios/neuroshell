@@ -71,12 +71,206 @@ DEFAULT_FUEL = 50_000_000
 MAX_MEMORY_BYTES = 256 * 1024 * 1024
 DEFAULT_MEMORY_BYTES = 64 * 1024 * 1024
 MAX_OUTPUT_BYTES = 1_000_000      # stdout/stderr capture cap
+MAX_STDIN_BYTES = 10 * 1024 * 1024  # 10 MiB stdin temp-file cap
+MAX_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MiB manifest cap
 MAX_WASM_SIZE = 64 * 1024 * 1024  # refuse absurd module files
 MAX_PREOPENS = 8
 MAX_ENV_VARS = 16
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 _ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+_MANIFEST_TOP_KEYS = {
+    "schema", "name", "version", "description", "entry",
+    "permissions", "limits", "sha256", "fs_base",
+}
+_MANIFEST_PERM_KEYS = {"fs_read", "fs_write", "env"}
+_MANIFEST_LIMIT_KEYS = {"fuel", "memory_bytes"}
+
+_PROTECTED_SEGMENTS = {
+    ".ssh", ".aws", ".gnupg", ".kube", ".neuroshell", ".git", ".env",
+}
+
+_PROTECTED_POSIX_PREFIXES = (
+    Path("/etc"),
+    Path("/proc"),
+    Path("/sys"),
+    Path("/dev"),
+    Path("/boot"),
+    Path("/root"),
+    Path("/private/etc"),
+)
+
+_SENSITIVE_ENV_EXACT = {
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITLAB_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "HUGGING_FACE_HUB_TOKEN",
+    "HF_TOKEN",
+    "NPM_TOKEN",
+    "PYPI_TOKEN",
+    "DOCKER_PASSWORD",
+    "SSH_AUTH_SOCK",
+    "DATABASE_URL",
+    "REDIS_URL",
+}
+
+_SENSITIVE_ENV_PREFIXES = (
+    "AWS_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "NEUROSHELL_",
+    "AZURE_",
+    "GCP_",
+    "GOOGLE_APPLICATION_",
+)
+
+_SENSITIVE_ENV_SUFFIXES = (
+    "_KEY",
+    "_SECRET",
+    "_TOKEN",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_PRIVATE_KEY",
+    "_API_KEY",
+)
+
+
+def _is_sensitive_env(name: str) -> bool:
+    upper = name.upper()
+    if upper in _SENSITIVE_ENV_EXACT:
+        return True
+    if any(upper.startswith(p) for p in _SENSITIVE_ENV_PREFIXES):
+        return True
+    if any(upper.endswith(s) for s in _SENSITIVE_ENV_SUFFIXES):
+        return True
+    return False
+
+
+def _has_symlink_component(path: Path, *, stop_at: Path | None = None) -> bool:
+    """Return True if path or any ancestor component is a symbolic link.
+
+    If `stop_at` is given (an already-resolved anchor directory), checks every
+    component below `stop_at` down to `path`. Otherwise checks all components,
+    tolerating macOS's standard top-level /var, /tmp, /etc -> /private/* links
+    when not directly targeted.
+    """
+    if stop_at is not None:
+        anchor = stop_at.resolve()
+        try:
+            rel = path.relative_to(anchor)
+        except ValueError:
+            rel = None
+        if rel is not None:
+            cur = anchor
+            for part in rel.parts:
+                cur = cur / part
+                try:
+                    if cur.is_symlink():
+                        return True
+                except OSError:
+                    return True
+            return False
+
+    cur = Path(path.anchor) if path.anchor else Path(".")
+    for idx, part in enumerate(path.parts):
+        if idx == 0 and path.anchor and part == path.anchor:
+            continue
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                # Allow macOS top-level /var and /tmp symlinks when traversing into subdirs
+                if os.name == "posix" and str(cur) in ("/var", "/tmp") and cur != path:
+                    continue
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _is_protected_host_path(resolved: Path) -> str | None:
+    """Return a reason string if `resolved` targets a protected system or secret path."""
+    # Never allow granting a filesystem root or drive root
+    if resolved == resolved.parent:
+        return f"cannot grant filesystem root: {resolved}"
+
+    # Check protected directory segments anywhere in the path
+    for part in resolved.parts:
+        low = part.lower()
+        if low in _PROTECTED_SEGMENTS or low.startswith(".env."):
+            return f"cannot grant protected directory segment '{part}'"
+
+    # Check home-anchored sensitive directories
+    try:
+        home = Path.home().resolve()
+        for rel in (".ssh", ".aws", ".gnupg", ".kube", ".neuroshell"):
+            target = (home / rel).resolve()
+            if resolved == target or resolved.is_relative_to(target):
+                return f"cannot grant sensitive directory {target}"
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        win_roots = [
+            os.environ.get("SystemRoot", r"C:\Windows"),
+            os.environ.get("ProgramData", r"C:\ProgramData"),
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ]
+        for raw_root in win_roots:
+            if not raw_root:
+                continue
+            try:
+                p = Path(raw_root).resolve()
+                if resolved == p or resolved.is_relative_to(p):
+                    return f"cannot grant protected Windows system directory {p}"
+            except Exception:
+                continue
+    else:
+        for prefix in _PROTECTED_POSIX_PREFIXES:
+            try:
+                if resolved == prefix or resolved.is_relative_to(prefix):
+                    return f"cannot grant protected system directory {prefix}"
+            except Exception:
+                continue
+
+    return None
+
+
+def _validate_grant_path(spec_path: str, base_dir: Path | None) -> Path:
+    """Resolve and validate a manifest fs_read/fs_write path against symlinks & denylist."""
+    raw_grant = Path(spec_path).expanduser()
+    if not raw_grant.is_absolute():
+        if base_dir is None:
+            raise PluginError("relative filesystem grants need reinstall to bind their base directory")
+        base_resolved = base_dir.resolve()
+        candidate = base_resolved / raw_grant
+        if _has_symlink_component(candidate, stop_at=base_resolved):
+            raise PluginError(f"granted path must not traverse symbolic links: {spec_path}")
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(base_resolved):
+            raise PluginError(f"relative filesystem grant escapes manifest directory: {spec_path}")
+    else:
+        if _has_symlink_component(raw_grant):
+            raise PluginError(f"granted path must not traverse symbolic links: {spec_path}")
+        resolved = raw_grant.resolve()
+
+    protected_reason = _is_protected_host_path(resolved)
+    if protected_reason:
+        raise PluginError(f"filesystem grant denied ({protected_reason}): {spec_path}")
+    return resolved
 
 
 def wasmtime_available() -> bool:
@@ -113,9 +307,13 @@ class PluginManifest:
     def parse(cls, raw: dict) -> PluginManifest:
         if not isinstance(raw, dict):
             raise PluginError("manifest must be a JSON object")
-        if raw.get("schema") != MANIFEST_SCHEMA:
+        unknown_top = set(raw.keys()) - _MANIFEST_TOP_KEYS
+        if unknown_top:
+            raise PluginError(f"unknown manifest fields: {sorted(unknown_top)}")
+        schema = raw.get("schema")
+        if type(schema) is not int or schema != MANIFEST_SCHEMA:
             raise PluginError(
-                f"unsupported manifest schema {raw.get('schema')!r} "
+                f"unsupported manifest schema {schema!r} "
                 f"(expected {MANIFEST_SCHEMA})")
 
         name = raw.get("name", "")
@@ -128,16 +326,27 @@ class PluginManifest:
         if not isinstance(version, str) or not re.match(r"^\d+\.\d+\.\d+$", version):
             raise PluginError("version must be semver 'X.Y.Z'")
 
+        description = raw.get("description", "")
+        if not isinstance(description, str):
+            raise PluginError("description must be a string")
+
         entry = raw.get("entry", "_start")
         if not isinstance(entry, str) or not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$", entry):
             raise PluginError("invalid entry export name")
 
-        perms = raw.get("permissions") or {}
+        perms = raw.get("permissions")
+        if perms is None:
+            perms = {}
         if not isinstance(perms, dict):
             raise PluginError("permissions must be an object")
+        unknown_perms = set(perms.keys()) - _MANIFEST_PERM_KEYS
+        if unknown_perms:
+            raise PluginError(f"unknown permissions fields: {sorted(unknown_perms)}")
 
         def _path_list(key: str) -> list[str]:
-            vals = perms.get(key) or []
+            vals = perms.get(key)
+            if vals is None:
+                vals = []
             if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
                 raise PluginError(f"permissions.{key} must be a list of strings")
             if len(vals) > MAX_PREOPENS:
@@ -145,18 +354,25 @@ class PluginManifest:
             for v in vals:
                 if "\x00" in v or v.strip() == "":
                     raise PluginError(f"permissions.{key}: invalid path {v!r}")
-            return vals
+            return list(vals)
 
-        env_vars = perms.get("env") or []
+        env_vars = perms.get("env")
+        if env_vars is None:
+            env_vars = []
         if not isinstance(env_vars, list) or not all(
                 isinstance(v, str) and _ENV_RE.match(v) for v in env_vars):
             raise PluginError("permissions.env must be a list of env var names")
         if len(env_vars) > MAX_ENV_VARS:
             raise PluginError(f"permissions.env: at most {MAX_ENV_VARS} vars")
 
-        limits = raw.get("limits") or {}
+        limits = raw.get("limits")
+        if limits is None:
+            limits = {}
         if not isinstance(limits, dict):
             raise PluginError("limits must be an object")
+        unknown_limits = set(limits.keys()) - _MANIFEST_LIMIT_KEYS
+        if unknown_limits:
+            raise PluginError(f"unknown limits fields: {sorted(unknown_limits)}")
         fuel = limits.get("fuel", DEFAULT_FUEL)
         memory = limits.get("memory_bytes", DEFAULT_MEMORY_BYTES)
         if type(fuel) is not int or fuel <= 0:
@@ -167,18 +383,26 @@ class PluginManifest:
         fuel = min(fuel, MAX_FUEL)
         memory = min(memory, MAX_MEMORY_BYTES)
 
+        sha256_val = raw.get("sha256", "")
+        if not isinstance(sha256_val, str) or (sha256_val and not _SHA256_RE.match(sha256_val)):
+            raise PluginError("sha256 must be a 64-character hex digest")
+
+        fs_base_val = raw.get("fs_base", "")
+        if not isinstance(fs_base_val, str) or "\x00" in fs_base_val:
+            raise PluginError("fs_base must be a valid path string")
+
         return cls(
             name=name,
             version=version,
-            description=str(raw.get("description", ""))[:500],
+            description=description[:500],
             entry=entry,
             fs_read=_path_list("fs_read"),
             fs_write=_path_list("fs_write"),
             env=list(env_vars),
             fuel=fuel,
             memory_bytes=memory,
-            sha256=str(raw.get("sha256", "")),
-            fs_base=str(raw.get("fs_base", "")),
+            sha256=sha256_val.lower(),
+            fs_base=fs_base_val,
         )
 
     def permission_summary(self) -> str:
@@ -284,6 +508,8 @@ class PluginRuntime:
             raise PluginError("wasm module exceeds 64 MiB limit")
         if not manifest_path.is_file():
             raise PluginError(f"manifest not found: {manifest_path}")
+        if manifest_path.stat().st_size > MAX_MANIFEST_BYTES:
+            raise PluginError("manifest exceeds 1 MiB limit")
 
         try:
             raw = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -312,14 +538,7 @@ class PluginRuntime:
         base_dir = manifest_path.resolve().parent
         manifest.fs_base = str(base_dir)
         for spec_path in manifest.fs_read + manifest.fs_write:
-            raw_grant = Path(spec_path).expanduser()
-            candidate = raw_grant if raw_grant.is_absolute() else (base_dir / raw_grant)
-            if candidate.is_symlink():
-                raise PluginError(f"granted path must not be a symbolic link: {spec_path}")
-            if not raw_grant.is_absolute():
-                resolved_grant = candidate.resolve()
-                if not resolved_grant.is_relative_to(base_dir):
-                    raise PluginError(f"relative filesystem grant escapes manifest directory: {spec_path}")
+            _validate_grant_path(spec_path, base_dir)
 
         manifest.sha256 = hashlib.sha256(wasm_bytes).hexdigest()
 
@@ -336,8 +555,8 @@ class PluginRuntime:
         tmp_wasm.write_bytes(wasm_bytes)
         tmp_wasm.replace(dest / "plugin.wasm")
         tmp_json = dest / ".plugin.json.tmp"
-        tmp_json.write_text(json.dumps(manifest.to_dict(), indent=2),
-                            encoding="utf-8")
+        manifest_text = json.dumps(manifest.to_dict(), indent=2)
+        tmp_json.write_text(manifest_text, encoding="utf-8")
         tmp_json.replace(dest / "plugin.json")
 
         self._record({"event": "plugin_installed", "name": manifest.name,
@@ -373,13 +592,23 @@ class PluginRuntime:
     def get_manifest(self, name: str) -> PluginManifest:
         if not _NAME_RE.match(name):
             raise PluginError(f"invalid plugin name {name!r}")
-        mf = self.root / name / "plugin.json"
+        plugin_dir = self.root / name
+        mf = plugin_dir / "plugin.json"
+        if plugin_dir.is_symlink() or mf.is_symlink():
+            raise PluginError(f"plugin '{name}' manifest must not be a symbolic link")
         if not mf.is_file():
             raise PluginError(f"plugin '{name}' is not installed")
+        if mf.stat().st_size > MAX_MANIFEST_BYTES:
+            raise PluginError(f"plugin '{name}' manifest exceeds 1 MiB limit")
         try:
-            return PluginManifest.parse(json.loads(mf.read_text(encoding="utf-8")))
+            manifest = PluginManifest.parse(json.loads(mf.read_text(encoding="utf-8")))
         except (OSError, ValueError) as exc:
             raise PluginError(f"cannot read plugin manifest: {exc}") from exc
+        if manifest.name != name:
+            raise PluginError(
+                f"manifest name mismatch: directory '{name}' vs manifest '{manifest.name}'"
+            )
+        return manifest
 
     # ── run ────────────────────────────────────────────────
 
@@ -393,15 +622,25 @@ class PluginRuntime:
             result.error = "wasmtime is not installed — run: pip install wasmtime"
             return result
 
+        stdin_str = stdin_data or ""
+        if not isinstance(stdin_str, str):
+            result.error = "stdin_data must be a string"
+            return result
+        stdin_bytes = stdin_str.encode("utf-8")
+        if len(stdin_bytes) > MAX_STDIN_BYTES:
+            result.error = f"stdin_data exceeds {MAX_STDIN_BYTES // (1024 * 1024)} MiB limit"
+            return result
+
         try:
             manifest = self.get_manifest(name)
         except PluginError as exc:
             result.error = str(exc)
             return result
 
-        wasm_file = self.root / name / "plugin.wasm"
-        manifest_file = self.root / name / "plugin.json"
-        if wasm_file.is_symlink() or manifest_file.is_symlink():
+        plugin_dir = self.root / name
+        wasm_file = plugin_dir / "plugin.wasm"
+        manifest_file = plugin_dir / "plugin.json"
+        if plugin_dir.is_symlink() or wasm_file.is_symlink() or manifest_file.is_symlink():
             result.error = f"plugin '{name}' files must not be symbolic links"
             return result
         if not wasm_file.is_file():
@@ -463,31 +702,22 @@ class PluginRuntime:
                 try:
                     wasi = resources.enter_context(WasiConfig())
                     wasi.argv = [name] + [str(arg) for arg in (argv or [])]
-                    wasi.env = [(key, os.environ[key]) for key in manifest.env if key in os.environ]
+                    wasi.env = [
+                        (key, os.environ[key])
+                        for key in manifest.env
+                        if key in os.environ and not _is_sensitive_env(key)
+                    ]
                     stdin_path = Path(tmpdir.name) / "stdin"
-                    stdin_path.write_text(stdin_data or "", encoding="utf-8")
+                    stdin_path.write_bytes(stdin_bytes)
                     wasi.stdin_file = str(stdin_path)
                     wasi.stdout_custom = capture(stdout)
                     wasi.stderr_custom = capture(stderr)
 
+                    base_dir = Path(manifest.fs_base) if manifest.fs_base else None
                     for spec_path, mutable in (
                             [(p, False) for p in manifest.fs_read] +
                             [(p, True) for p in manifest.fs_write]):
-                        raw_grant = Path(spec_path).expanduser()
-                        if not raw_grant.is_absolute():
-                            if not manifest.fs_base:
-                                raise PluginError('relative filesystem grants need reinstall to bind their base directory')
-                            base_resolved = Path(manifest.fs_base).resolve()
-                            candidate = base_resolved / raw_grant
-                            if candidate.is_symlink():
-                                raise PluginError(f"granted path must not be a symbolic link: {spec_path}")
-                            host = candidate.resolve()
-                            if not host.is_relative_to(base_resolved):
-                                raise PluginError(f"relative filesystem grant escapes bound directory: {spec_path}")
-                        else:
-                            if raw_grant.is_symlink():
-                                raise PluginError(f"granted path must not be a symbolic link: {spec_path}")
-                            host = raw_grant.resolve()
+                        host = _validate_grant_path(spec_path, base_dir)
                         if not host.is_dir():
                             raise PluginError(f"granted path does not exist or is not a directory: {spec_path}")
                         wasi.preopen_dir(str(host), spec_path, fs_mutable=mutable)

@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: ASWorksStudios.NeuroShellTerminal
+PackageVersion: 5.20.0
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+ReleaseDate: 2027-01-01
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.20.0/NeuroShell-Terminal-Setup-5.20.0-x64.exe
+    InstallerSha256: 73805c8171f537da717993fb398d5984853a0a0b29fff993f17f7dcaaf6ae3e0
+    InstallerSwitches:
+      Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+      SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+ManifestType: installer
+ManifestVersion: 1.6.0

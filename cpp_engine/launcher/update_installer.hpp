@@ -174,53 +174,156 @@ public:
         return out;
     }
 
-    // ── network helpers (no shell; bounded output, HTTPS-only + TLS 1.2+) ──
-    static bool FetchSmall(const std::string& url, size_t max_bytes, std::string& out) {
 #if defined(_WIN32)
-        auto res = safe_exec::RunCapture(
-            {"powershell", "-NoProfile", "-NonInteractive", "-Command",
-             "$ProgressPreference='SilentlyContinue';"
-             "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
-             "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;"
-             "$r=Invoke-WebRequest -Uri ([uri]'" + EscapePs(url) + "') -UseBasicParsing -TimeoutSec 20;"
-             "if($r.BaseResponse.ResponseUri.Scheme -ne 'https'){exit 2};"
-             "[Console]::Out.Write($r.Content)"},
-            "", false, max_bytes + 1);
-#else
-        auto res = safe_exec::RunCapture(
-            {"curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
-             "--max-time", "30", "--max-filesize", std::to_string(max_bytes), url},
-            "", false, max_bytes + 1);
+    static std::string ResolveWindowsPowerShell() {
+        wchar_t sysDir[MAX_PATH] = {0};
+        UINT len = GetSystemDirectoryW(sysDir, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) return "";
+        fs::path ps = fs::path(std::wstring(sysDir, len)) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+        std::error_code ec;
+        if (!fs::exists(ps, ec)) return "";
+        auto u8 = ps.u8string();
+        return std::string(u8.begin(), u8.end());
+    }
 #endif
+
+    // ── network helpers (no shell; bounded output, HTTPS-only + TLS 1.2+,
+    //    per-hop redirect host allowlist enforcement) ──
+    static bool FetchSmall(const std::string& url, size_t max_bytes, std::string& out) {
+        if (!UpdateVerifier::UrlAllowed(url)) return false;
+#if defined(_WIN32)
+        const std::string psExe = ResolveWindowsPowerShell();
+        if (psExe.empty()) return false;
+        const std::string script =
+            "$ErrorActionPreference='Stop';"
+            "$ProgressPreference='SilentlyContinue';"
+            "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;"
+            "$allowed=@('github.com','objects.githubusercontent.com','release-assets.githubusercontent.com');"
+            "$u=[uri]'" + EscapePs(url) + "';"
+            "$max=" + std::to_string(max_bytes) + ";"
+            "for($hop=0;$hop -lt 6;$hop++){"
+            "  if($u.Scheme -ne 'https' -or -not $u.IsDefaultPort -or -not [string]::IsNullOrEmpty($u.UserInfo) -or -not ($allowed -contains $u.Host.ToLowerInvariant())){exit 2};"
+            "  [Net.HttpWebRequest]$req=[Net.WebRequest]::Create($u);"
+            "  $req.AllowAutoRedirect=$false;$req.Timeout=20000;$req.ReadWriteTimeout=20000;$req.UserAgent='NeuroShell-Updater';"
+            "  $resp=$req.GetResponse();"
+            "  try{"
+            "    $code=[int]$resp.StatusCode;"
+            "    if($code -in 301,302,303,307,308){"
+            "      $loc=$resp.Headers['Location'];if([string]::IsNullOrWhiteSpace($loc)){exit 3};"
+            "      $u=[uri]::new($u,$loc);continue"
+            "    }"
+            "    if($code -ne 200){exit 4};"
+            "    $s=$resp.GetResponseStream();$ms=[IO.MemoryStream]::new();$buf=New-Object byte[] 16384;$tot=0;"
+            "    while(($n=$s.Read($buf,0,$buf.Length)) -gt 0){$tot+=$n;if($tot -gt $max){exit 5};$ms.Write($buf,0,$n)};"
+            "    $stdout=[Console]::OpenStandardOutput();$bytes=$ms.ToArray();$stdout.Write($bytes,0,$bytes.Length);$stdout.Flush();exit 0"
+            "  }finally{$resp.Close()}"
+            "};exit 6";
+        auto res = safe_exec::RunCapture(
+            {psExe, "-NoProfile", "-NonInteractive", "-Command", script},
+            "", false, max_bytes + 1);
         if (!res.spawned || res.exit_code != 0) return false;
         if (res.output.empty() || res.output.size() > max_bytes) return false;
         out = res.output;
         return true;
+#else
+        std::string cur_url = url;
+        for (int hop = 0; hop < 6; ++hop) {
+            if (!UpdateVerifier::UrlAllowed(cur_url)) return false;
+            auto probe = safe_exec::RunCapture(
+                {"curl", "-sS", "--proto", "=https", "--tlsv1.2", "--max-time", "20",
+                 "-o", "/dev/null", "-w", "%{http_code}\n%{redirect_url}", "-I", cur_url},
+                "", false, 4096);
+            if (!probe.spawned || probe.exit_code != 0) return false;
+            size_t nl = probe.output.find('\n');
+            std::string code_str = TrimAscii(nl == std::string::npos ? probe.output : probe.output.substr(0, nl));
+            std::string redir = TrimAscii(nl == std::string::npos ? "" : probe.output.substr(nl + 1));
+            if (code_str == "301" || code_str == "302" || code_str == "303" || code_str == "307" || code_str == "308") {
+                if (redir.empty() || !UpdateVerifier::UrlAllowed(redir)) return false;
+                cur_url = redir;
+                continue;
+            }
+            auto res = safe_exec::RunCapture(
+                {"curl", "-fsS", "--proto", "=https", "--tlsv1.2",
+                 "--max-time", "30", "--max-filesize", std::to_string(max_bytes), cur_url},
+                "", false, max_bytes + 1);
+            if (!res.spawned || res.exit_code != 0) return false;
+            if (res.output.empty() || res.output.size() > max_bytes) return false;
+            out = res.output;
+            return true;
+        }
+        return false;
+#endif
     }
 
     static bool FetchToFile(const std::string& url, const fs::path& dest, int64_t expected_size) {
         if (expected_size <= 0) return false;
+        if (!UpdateVerifier::UrlAllowed(url)) return false;
 #if defined(_WIN32)
-        auto res = safe_exec::RunCapture(
-            {"powershell", "-NoProfile", "-NonInteractive", "-Command",
-             "$ProgressPreference='SilentlyContinue';"
-             "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;"
-             "$r=Invoke-WebRequest -Uri ([uri]'" + EscapePs(url) + "') -UseBasicParsing -TimeoutSec 300 "
-             "-OutFile '" + EscapePs(dest.string()) + "' -PassThru;"
-             "if($r.BaseResponse.ResponseUri.Scheme -ne 'https'){exit 2}"});
+        const std::string psExe = ResolveWindowsPowerShell();
+        if (psExe.empty()) return false;
+        const std::string script =
+            "$ErrorActionPreference='Stop';"
+            "$ProgressPreference='SilentlyContinue';"
+            "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;"
+            "$allowed=@('github.com','objects.githubusercontent.com','release-assets.githubusercontent.com');"
+            "$u=[uri]'" + EscapePs(url) + "';"
+            "$dest='" + EscapePs(dest.string()) + "';"
+            "$max=" + std::to_string(expected_size) + ";"
+            "for($hop=0;$hop -lt 6;$hop++){"
+            "  if($u.Scheme -ne 'https' -or -not $u.IsDefaultPort -or -not [string]::IsNullOrEmpty($u.UserInfo) -or -not ($allowed -contains $u.Host.ToLowerInvariant())){exit 2};"
+            "  [Net.HttpWebRequest]$req=[Net.WebRequest]::Create($u);"
+            "  $req.AllowAutoRedirect=$false;$req.Timeout=300000;$req.ReadWriteTimeout=300000;$req.UserAgent='NeuroShell-Updater';"
+            "  $resp=$req.GetResponse();"
+            "  try{"
+            "    $code=[int]$resp.StatusCode;"
+            "    if($code -in 301,302,303,307,308){"
+            "      $loc=$resp.Headers['Location'];if([string]::IsNullOrWhiteSpace($loc)){exit 3};"
+            "      $u=[uri]::new($u,$loc);continue"
+            "    }"
+            "    if($code -ne 200){exit 4};"
+            "    $s=$resp.GetResponseStream();$fs=[IO.File]::Create($dest);"
+            "    try{"
+            "      $buf=New-Object byte[] 65536;[int64]$tot=0;"
+            "      while(($n=$s.Read($buf,0,$buf.Length)) -gt 0){$tot+=$n;if($tot -gt $max){exit 5};$fs.Write($buf,0,$n)}"
+            "    }finally{$fs.Close()};"
+            "    exit 0"
+            "  }finally{$resp.Close()}"
+            "};exit 6";
+        auto res = safe_exec::RunCapture({psExe, "-NoProfile", "-NonInteractive", "-Command", script});
         if (!res.spawned || res.exit_code != 0) return false;
         std::error_code ec;
         auto actual = fs::file_size(dest, ec);
         return !ec && static_cast<int64_t>(actual) == expected_size;
 #else
-        auto res = safe_exec::RunCapture(
-            {"curl", "-fSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
-             "--max-time", "600", "--max-filesize", std::to_string(expected_size),
-             "-o", dest.string(), url});
-        if (!res.spawned || res.exit_code != 0) return false;
-        std::error_code ec;
-        auto actual = fs::file_size(dest, ec);
-        return !ec && static_cast<int64_t>(actual) == expected_size;
+        std::string cur_url = url;
+        for (int hop = 0; hop < 6; ++hop) {
+            if (!UpdateVerifier::UrlAllowed(cur_url)) return false;
+            auto res = safe_exec::RunCapture(
+                {"curl", "-sS", "--proto", "=https", "--tlsv1.2",
+                 "--max-time", "600", "--max-filesize", std::to_string(expected_size),
+                 "-o", dest.string(), "-w", "%{http_code}\n%{redirect_url}", cur_url},
+                "", false, 4096);
+            if (!res.spawned || res.exit_code != 0) return false;
+            size_t nl = res.output.find('\n');
+            std::string code_str = TrimAscii(nl == std::string::npos ? res.output : res.output.substr(0, nl));
+            std::string redir = TrimAscii(nl == std::string::npos ? "" : res.output.substr(nl + 1));
+            if (code_str == "301" || code_str == "302" || code_str == "303" || code_str == "307" || code_str == "308") {
+                std::error_code ec_rm;
+                fs::remove(dest, ec_rm);
+                if (redir.empty() || !UpdateVerifier::UrlAllowed(redir)) return false;
+                cur_url = redir;
+                continue;
+            }
+            if (code_str != "200") {
+                std::error_code ec_rm;
+                fs::remove(dest, ec_rm);
+                return false;
+            }
+            std::error_code ec;
+            auto actual = fs::file_size(dest, ec);
+            return !ec && static_cast<int64_t>(actual) == expected_size;
+        }
+        return false;
 #endif
     }
 

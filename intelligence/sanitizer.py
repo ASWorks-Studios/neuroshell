@@ -27,15 +27,19 @@ MAX_COMMAND_LENGTH = 2000
 # Patterns that should NEVER appear in LLM-generated commands
 FORBIDDEN_PATTERNS = [
     # Remote code execution
-    (r"curl\s+.+\|\s*(?:ba)?sh", "Remote code execution via piped curl"),
-    (r"wget\s+.+\|\s*(?:ba)?sh", "Remote code execution via piped wget"),
+    (r"curl\s+.+\|\s*(?:(?:sudo|doas|su|command|nohup|env)\s+(?:-[a-zA-Z]+\s+)*)*(?:/[\w./-]*/)?(?:ba|z|k|fi|c|pw)?sh\b", "Remote code execution via piped curl"),
+    (r"wget\s+.+\|\s*(?:(?:sudo|doas|su|command|nohup|env)\s+(?:-[a-zA-Z]+\s+)*)*(?:/[\w./-]*/)?(?:ba|z|k|fi|c|pw)?sh\b", "Remote code execution via piped wget"),
+    (r"curl\s+.+\|\s*(?:(?:sudo|doas|su|command|nohup|env)\s+(?:-[a-zA-Z]+\s+)*)*(?:python|python3|node|perl|ruby|powershell|pwsh)\b", "Remote code execution via piped interpreter"),
+    (r"(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b.+\|\s*(?:iex|invoke-expression)\b", "Remote PowerShell execution via pipe"),
     (r"eval\s+\"\$\(curl", "Remote eval via curl"),
     (r"eval\s+\"\$\(wget", "Remote eval via wget"),
     (r"python\s+-c\s+['\"]import\s+urllib", "Remote code fetch via Python"),
 
     # System destruction
-    (r"rm\s+-rf\s+/\s*$", "Root filesystem deletion"),
-    (r"rm\s+-rf\s+~\s*$", "Home directory deletion"),
+    (r"rm\s+-(?:rf|fr)\s+/(?:\*|\s|$|etc\b|usr\b|var\b|bin\b|sbin\b)", "Root/system filesystem deletion"),
+    (r"rm\s+-(?:rf|fr)\s+~\s*$", "Home directory deletion"),
+    (r"Remove-Item\b(?=.*-Recurse\b)(?=.*-Force\b).*\s+[\"']?[a-zA-Z]:[\\/]+[\"']?(?:\s|$)", "Windows drive root recursive deletion"),
+    (r"\b(?:format-volume|clear-disk|initialize-disk|remove-partition|diskpart)\b", "Destructive disk/partition command"),
     (r":\(\)\{\s*:\|:\s*&\s*\};:", "Fork bomb"),
     (r"dd\b.*\bof=/dev/", "Raw disk write"),
     (r"mkfs\.", "Filesystem format"),
@@ -47,6 +51,7 @@ FORBIDDEN_PATTERNS = [
     (r"\\x[0-9a-fA-F]{2}.*\\x[0-9a-fA-F]{2}", "Hex-encoded payload"),
     (r"base64\s+-d\s*\|\s*(?:ba)?sh", "Base64-decoded script execution"),
     (r"echo\s+[A-Za-z0-9+/=]{50,}\s*\|\s*base64", "Base64-encoded command blob"),
+    (r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n;|&]*\s-(?:e|ec|enc|encodedcommand)\s+[\"']?[A-Za-z0-9+/=]{8,}", "Encoded PowerShell payload"),
 
     # Credential theft
     (r"cat\s+.*/etc/shadow", "Shadow file access"),

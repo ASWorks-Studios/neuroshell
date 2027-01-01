@@ -6,16 +6,16 @@
          IgnorableNamespaces="uap rescap desktop">
 
   <Identity
-    Name="NeuroShellLabs.Neuroshell"
-    Version="5.0.4.0"
+    Name="ASWorksStudios.NeuroShellTerminal"
+    Version="5.20.0.0"
     Publisher="CN=5B58B7A8-8FDD-4305-9955-145112CD9EA6"
     ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>Neuroshell</DisplayName>
-    <PublisherDisplayName>NeuroShell Labs</PublisherDisplayName>
+    <DisplayName>NeuroShell Terminal</DisplayName>
+    <PublisherDisplayName>ASWorks Studios</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
-    <Description>AI-powered development environment and coding co-pilot.</Description>
+    <Description>Local-first AI-assisted developer terminal powered by offline Dual-Engine v2 models.</Description>
   </Properties>
 
   <Dependencies>
@@ -27,13 +27,13 @@
   </Resources>
 
   <Applications>
-    <Application Id="NeuroShell"
-                 Executable="NeuroShell.exe"
+    <Application Id="NeuroShellTerminal"
+                 Executable="NeuroShellTerminal.exe"
                  EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="NeuroShell"
-        Description="AI-powered development environment and coding co-pilot"
-        BackgroundColor="#1a1a2e"
+        DisplayName="NeuroShell Terminal"
+        Description="Local-first AI-assisted developer terminal powered by offline Dual-Engine v2 models."
+        BackgroundColor="#0a0c10"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" Square310x310Logo="Assets\Square310x310Logo.png" />

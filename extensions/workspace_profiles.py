@@ -8,6 +8,7 @@ Per-directory configuration overrides for different project types.
 import hashlib
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -96,10 +97,10 @@ class WorkspaceProfileManager:
         return None
 
     def activate(self, directory: str) -> WorkspaceProfile | None:
-        """Activate profile for current directory."""
+        """Activate profile for current directory (clears active profile if none matches)."""
         profile = self.get(directory)
+        self._active = profile
         if profile:
-            self._active = profile
             self._logger.info("profile_activated", name=profile.name)
         return profile
 
@@ -131,7 +132,11 @@ class WorkspaceProfileManager:
         if directory not in self._profiles:
             return False
 
-        del self._profiles[directory]
+        removed = self._profiles.pop(directory)
+        if self._active is not None and (
+            self._active is removed or self._active.directory == directory
+        ):
+            self._active = None
 
         # Remove hashed file (and legacy path-encoded filename if present)
         self._profile_file(directory).unlink(missing_ok=True)
@@ -158,10 +163,26 @@ class WorkspaceProfileManager:
         return command
 
     def is_blocked(self, command: str) -> bool:
-        """Check if command is blocked in active profile."""
+        """Check if command is blocked in active profile using word/token boundary matching."""
         if not self._active:
             return False
-        return any(blocked in command for blocked in self._active.blocked_commands)
+        cmd_text = (command or "").strip()
+        if not cmd_text:
+            return False
+        cmd_lower = cmd_text.lower()
+        for blocked in self._active.blocked_commands:
+            pattern = (blocked or "").strip().lower()
+            if not pattern:
+                continue
+            # Match whole command/phrase at shell token boundaries (case-insensitive)
+            # so e.g. blocking "rm" blocks "rm -rf foo" or "ls && rm foo", NOT "format" or "terraform".
+            boundary_re = re.compile(
+                r"(?:^|[\s;&|(`\"'])" + re.escape(pattern) + r"(?=$|[\s;&|)`\"'])",
+                re.IGNORECASE,
+            )
+            if boundary_re.search(cmd_lower):
+                return True
+        return False
 
     def _save(self, profile: WorkspaceProfile):
         """Save profile atomically with owner-only permissions (no symlinks)."""

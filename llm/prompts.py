@@ -66,12 +66,12 @@ CONTEXT:
 
 FEW-SHOT EXAMPLES:
 User: "show mine github profile"
-Thought: User wants to open their GitHub profile in a browser. Use the authenticated GitHub username from system context (e.g. 'https://github.com/abneeshsingh21' or `gh browse`). On Windows use `start "" "https://github.com/<username>"`, on macOS `open`, on Linux `xdg-open`.
-Answer: {{"command": "start \"\" \"https://github.com/abneeshsingh21\"", "confidence": 0.98, "explanation": "Open authenticated user GitHub profile in default browser", "is_destructive": false, "alternatives": ["gh browse"]}}
+Thought: User wants to open their GitHub profile in a browser. Use the authenticated GitHub username from system context (e.g. 'https://github.com/<username>' or `gh browse`). On Windows use `start "" "https://github.com/<username>"`, on macOS `open`, on Linux `xdg-open`.
+Answer: {{"command": "gh browse", "confidence": 0.98, "explanation": "Open authenticated user GitHub profile in default browser", "is_destructive": false, "alternatives": ["start \"\" \"https://github.com/<username>\""]}}
 
 User: "show github repos"
 Thought: User wants to list their GitHub repositories. When GitHub CLI (`gh`) is available, run `gh repo list --limit 15`. If missing, suggest installation or open repos page.
-Answer: {{"command": "gh repo list --limit 15", "confidence": 0.98, "explanation": "List repositories for authenticated user using GitHub CLI", "is_destructive": false, "alternatives": ["start \"\" \"https://github.com/abneeshsingh21?tab=repositories\""]}}
+Answer: {{"command": "gh repo list --limit 15", "confidence": 0.98, "explanation": "List repositories for authenticated user using GitHub CLI", "is_destructive": false, "alternatives": ["start \"\" \"https://github.com/<username>?tab=repositories\""]}}
 
 User: "show my pull requests"
 Thought: User wants to view open pull requests. When GitHub CLI (`gh`) is available, run `gh pr list`.

@@ -256,25 +256,35 @@ public:
             }
         }
 
+        HANDLE hp = INVALID_HANDLE_VALUE;
+        HANDLE hRead = INVALID_HANDLE_VALUE;
+        HANDLE hJob = INVALID_HANDLE_VALUE;
         {
             std::lock_guard<std::mutex> lock(tasks_lock_);
-            if (task->h_process != INVALID_HANDLE_VALUE) {
-                HANDLE hp = task->h_process;
-                task->h_process = INVALID_HANDLE_VALUE;
-                // Wait outside lock isn't needed for already-exiting child, or release after exit check:
-                WaitForSingleObject(hp, 2000);
-                DWORD exitCode = 0;
-                if (GetExitCodeProcess(hp, &exitCode)) task->exit_code = static_cast<int>(exitCode);
-                CloseHandle(hp);
+            hp = task->h_process;
+            task->h_process = INVALID_HANDLE_VALUE;
+            hRead = task->h_read_pipe;
+            task->h_read_pipe = INVALID_HANDLE_VALUE;
+            hJob = task->h_job;
+            task->h_job = INVALID_HANDLE_VALUE;
+        }
+        // Release tasks_lock_ before waiting so stopping or draining one task
+        // never stalls output or management of other supervised tasks.
+        if (hp != INVALID_HANDLE_VALUE) {
+            WaitForSingleObject(hp, 2000);
+            DWORD exitCode = 0;
+            bool gotExit = (GetExitCodeProcess(hp, &exitCode) != FALSE);
+            CloseHandle(hp);
+            if (gotExit) {
+                std::lock_guard<std::mutex> lock(tasks_lock_);
+                task->exit_code = static_cast<int>(exitCode);
             }
-            if (task->h_read_pipe != INVALID_HANDLE_VALUE) {
-                CloseHandle(task->h_read_pipe);
-                task->h_read_pipe = INVALID_HANDLE_VALUE;
-            }
-            if (task->h_job != INVALID_HANDLE_VALUE) {
-                CloseHandle(task->h_job);
-                task->h_job = INVALID_HANDLE_VALUE;
-            }
+        }
+        if (hRead != INVALID_HANDLE_VALUE) {
+            CloseHandle(hRead);
+        }
+        if (hJob != INVALID_HANDLE_VALUE) {
+            CloseHandle(hJob);
         }
 #else
         ssize_t bytesRead = 0;

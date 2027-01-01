@@ -97,6 +97,7 @@ class UniversalDownloader:
 
     USER_AGENT = "NeuroShell/5.0 (+https://github.com/ASWorks-Studios/neuroshell; UniversalDownloader)"
     CHUNK_SIZE = 64 * 1024  # 64 KB chunks
+    MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety ceiling when Content-Length is absent or huge
 
     # Common apps mapping to known winget/brew package IDs when shorthand is used
     APP_ALIASES: dict[str, dict[str, str]] = {
@@ -404,6 +405,10 @@ class UniversalDownloader:
                         chunk = response.read(self.CHUNK_SIZE)
                         if not chunk:
                             break
+                        if downloaded + len(chunk) > self.MAX_DOWNLOAD_BYTES:
+                            raise ValueError(
+                                f"Download exceeds maximum allowed size ({self.MAX_DOWNLOAD_BYTES} bytes)"
+                            )
                         out_f.write(chunk)
                         hasher.update(chunk)
                         downloaded += len(chunk)
@@ -869,6 +874,16 @@ class UniversalDownloader:
         if not targets:
             return DownloadResult(success=False, target=str(file_path), target_type="file", error_message="No targets found in file")
 
+        dest_dir = Path(destination) if destination else self.default_dir
+        if dest_dir.exists() and not dest_dir.is_dir():
+            return DownloadResult(
+                success=False,
+                target=str(file_path),
+                target_type="batch",
+                error_message=f"Batch download destination must be a directory, not an existing file: {dest_dir}",
+            )
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
         print(f"\n  {C_BOLD}{C_CYAN}📋 Batch Downloading {len(targets)} Targets from: {C_WHITE}{p.name}{C_RESET}\n")
         results: list[DownloadResult] = []
         summary_rows = []
@@ -879,9 +894,9 @@ class UniversalDownloader:
             # Batch URL lists may only fetch direct file URLs or explicit git URLs —
             # never recurse into nested batch files or trigger OS package installs.
             if entry.startswith(("http://", "https://", "ftp://")) and not self._is_git_target(entry):
-                res = self._download_file_url(entry, destination=destination, show_progress=True)
+                res = self._download_file_url(entry, destination=dest_dir, show_progress=True)
             elif self._is_git_target(entry) and entry.startswith(("http://", "https://", "ssh://", "git://", "git@")):
-                res = self._download_git_repo(entry, destination=destination, show_progress=True)
+                res = self._download_git_repo(entry, destination=dest_dir, show_progress=True)
             else:
                 res = DownloadResult(
                     success=False,

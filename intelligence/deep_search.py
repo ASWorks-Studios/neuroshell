@@ -23,6 +23,13 @@ IGNORED_DIRS = {
     ".vscode", ".idea", "AppData", "Windows", "Program Files",
     "Program Files (x86)", "dist", "build", "target", ".next"
 }
+_IGNORED_DIRS_LOWER = frozenset(d.lower() for d in IGNORED_DIRS)
+
+
+def _is_ignored_dir(name: str) -> bool:
+    if os.name == "nt" or sys.platform == "win32":
+        return name.lower() in _IGNORED_DIRS_LOWER
+    return name in IGNORED_DIRS or name.lower() in _IGNORED_DIRS_LOWER
 
 def format_size(size_bytes: int) -> str:
     if size_bytes < 1024:
@@ -44,12 +51,16 @@ def print_header(query: str, start_dir: str):
 
 def print_result(is_dir: bool, size: str, path: str, name: str, query: str):
     # Highlight the matching part in the name exactly
-    highlighted_name = re.sub(
-        f"({re.escape(query)})",
-        f"{COLOR_WARNING}\\1{COLOR_TEXT}",
-        name,
-        flags=re.IGNORECASE
-    )
+    clean_query = (query or "").strip()
+    if clean_query:
+        highlighted_name = re.sub(
+            f"({re.escape(clean_query)})",
+            f"{COLOR_WARNING}\\1{COLOR_TEXT}",
+            name,
+            flags=re.IGNORECASE,
+        )
+    else:
+        highlighted_name = name
 
     # Path formatting
     parent = os.path.dirname(path)
@@ -62,26 +73,59 @@ def print_result(is_dir: bool, size: str, path: str, name: str, query: str):
     print(f"{type_str} | {COLOR_SUCCESS}{size_str}{COLOR_RESET} | {COLOR_TEXT}{highlighted_name}{COLOR_RESET}")
     print(f"       |          | {COLOR_MUTED}↳ {parent}{COLOR_RESET}")
 
-def scan_directory(directory: str, query: str, results: list, start_time: float, timeout: int = 10):
-    """Recursively scan directories avoiding junk."""
+def scan_directory(
+    directory: str,
+    query: str,
+    results: list,
+    start_time: float,
+    timeout: int = 10,
+    seen_inodes: set[tuple[int, int]] | None = None,
+    _seen_paths: set[str] | None = None,
+):
+    """Recursively scan directories avoiding junk and symlink cycles."""
+    clean_query = (query or "").strip()
+    if not clean_query:
+        return
     if time.time() - start_time > timeout:
-        return # Bail out if taking too long
+        return  # Bail out if taking too long
+
+    if seen_inodes is None:
+        seen_inodes = set()
+    if _seen_paths is None:
+        _seen_paths = set()
 
     try:
-        query_lower = query.lower()
+        real_dir = os.path.realpath(directory)
+        norm_dir = os.path.normcase(real_dir)
+        if norm_dir in _seen_paths:
+            return
+        _seen_paths.add(norm_dir)
+
+        try:
+            st = os.stat(directory)
+            if st.st_ino:
+                inode_key = (st.st_dev, st.st_ino)
+                if inode_key in seen_inodes:
+                    return
+                seen_inodes.add(inode_key)
+        except OSError:
+            pass
+
+        query_lower = clean_query.lower()
         subdirs = []
 
         with os.scandir(directory) as entries:
             for entry in entries:
                 name = entry.name
-                is_dir = entry.is_dir()
+                is_symlink = entry.is_symlink()
+                is_dir = entry.is_dir(follow_symlinks=False)
 
                 # Check match
                 if query_lower in name.lower():
                     size_str = "-"
                     if not is_dir:
                         try:
-                            size_str = format_size(entry.stat().st_size)
+                            size_str = format_size(entry.stat(follow_symlinks=False).st_size)
                         except OSError:
                             size_str = "Unknown"
 
@@ -91,18 +135,26 @@ def scan_directory(directory: str, query: str, results: list, start_time: float,
                     if len(results) >= 50:
                         return
 
-                # Queue subdirs if not ignored
-                if is_dir and name not in IGNORED_DIRS and not name.startswith("."):
+                # Queue subdirs if not ignored and not a symlink (prevents cycles)
+                if is_dir and not is_symlink and not _is_ignored_dir(name) and not name.startswith("."):
                     subdirs.append(entry.path)
 
         # Recurse
         for subdir in subdirs:
-            if len(results) >= 50:
+            if len(results) >= 50 or (time.time() - start_time > timeout):
                 break
-            scan_directory(subdir, query, results, start_time, timeout)
+            scan_directory(
+                subdir,
+                clean_query,
+                results,
+                start_time,
+                timeout,
+                seen_inodes=seen_inodes,
+                _seen_paths=_seen_paths,
+            )
 
     except OSError:
-        pass # Skip unreadable dirs
+        pass  # Skip unreadable dirs
 
 class DeepSearch:
     """Programmatic deep search interface."""
@@ -112,16 +164,20 @@ class DeepSearch:
 
     def search(self, query: str, directory: str | None = None, timeout: int | None = None) -> list[tuple[bool, str, str, str]]:
         """Search recursively for matches."""
+        clean_query = (query or "").strip()
+        if not clean_query:
+            return []
         target_dir = directory or os.getcwd()
         limit_timeout = timeout if timeout is not None else self.default_timeout
         results = []
         start_time = time.time()
-        scan_directory(target_dir, query, results, start_time, timeout=limit_timeout)
+        scan_directory(target_dir, clean_query, results, start_time, timeout=limit_timeout)
         results.sort(key=lambda x: (not x[0], x[3].lower()))
         return results
 
     def format_results(self, query: str, results: list, start_dir: str = "", elapsed: float = 0.0) -> str:
         """Format search results for terminal display."""
+        clean_query = (query or "").strip()
         lines = [
             f"\n{COLOR_SECONDARY}◈◈ N-SEARCH RESULTS ◈◈{COLOR_RESET}",
             f"{COLOR_MUTED}Query:{COLOR_RESET} {COLOR_PRIMARY}{query}{COLOR_RESET}",
@@ -129,12 +185,15 @@ class DeepSearch:
             f"{COLOR_MUTED}{'-'*65}{COLOR_RESET}",
         ]
         for is_dir, size, path, name in results:
-            highlighted_name = re.sub(
-                f"({re.escape(query)})",
-                f"{COLOR_WARNING}\\1{COLOR_TEXT}",
-                name,
-                flags=re.IGNORECASE,
-            )
+            if clean_query:
+                highlighted_name = re.sub(
+                    f"({re.escape(clean_query)})",
+                    f"{COLOR_WARNING}\\1{COLOR_TEXT}",
+                    name,
+                    flags=re.IGNORECASE,
+                )
+            else:
+                highlighted_name = name
             parent = os.path.dirname(path)
             if len(parent) > 50:
                 parent = "..." + parent[-47:]
@@ -153,7 +212,10 @@ def main():
         print(f"{COLOR_WARNING}[!] No query provided.{COLOR_RESET}")
         return
 
-    query = " ".join(sys.argv[1:])
+    query = " ".join(sys.argv[1:]).strip()
+    if not query:
+        print(f"{COLOR_WARNING}[!] Empty query provided.{COLOR_RESET}")
+        return
 
     # Define start locations: prioritize current dir, then user home
     cwd = os.getcwd()

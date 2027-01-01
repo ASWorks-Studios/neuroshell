@@ -120,19 +120,26 @@ def file_action(query: str, shell: str) -> str | None:
         (rf"(?:make|create|new)\s+(?:a\s+)?(?:new\s+)?(?:directory|folder|dir)\s+(?:(?:called|named|name)\s+)?({_VALUE})", "mkdir"),
         (rf"(?:make|create|new)\s+(?:a\s+)?(?:new\s+)?file\s+(?:(?:called|named|name)\s+)?({_VALUE})", "touch"),
         (rf"(?:show|list|view)\s+(?:all\s+)?files?(?:\s+in\s+({_VALUE}))?", "list"),
-        (rf"(?:copy|cp)\s+({_VALUE})\s+to\s+({_VALUE})", "copy"),
-        (rf"(?:move|mv|rename)\s+({_VALUE})\s+to\s+({_VALUE})", "move"),
-        (rf"(?:read|display|show|view)\s+(?:the\s+)?(?:contents?\s+of\s+)?(?:file\s+)?({_VALUE})", "read"),
+        (rf"(?:copy|cp)\s+({_VALUE})\s+(?:to\s+)?({_VALUE})", "copy"),
+        (rf"(?:move|mv|rename)\s+({_VALUE})\s+(?:to\s+)?({_VALUE})", "move"),
+        (rf"(?:delete|remove|rm)\s+(?:the\s+)?(?:file\s+)?({_VALUE})", "delete"),
+        (rf"(?:read|display|show|view|open)\s+(?:the\s+)?(?:contents?\s+of\s+)?(?:file\s+)?({_VALUE})", "read"),
     ]
     for pattern, action in patterns:
         match = re.fullmatch(pattern, query, re.I)
         if not match:
             continue
-        if action == "read" and match.group(1):
+        if action in {"read", "delete"} and match.group(1):
             raw_tok = match.group(1).strip("\"'")
-            # Require either explicit `file` keyword or a path/filename (has `.` or `/` or `\`)
-            # so phrases like `show status`, `view cpu`, `show files` fall through cleanly.
+            # Reject natural clauses (`delete branch`, `read readme of repo`, `show status`, `open browser`).
             if not re.search(r"\bfile\b", query, re.I) and not any(ch in raw_tok for ch in (".", "/", "\\")):
+                continue
+            if action == "delete" and re.search(r"\b(?:branch|repo|repository|container|image|volume|pod|service|folder|directory|dir|bookmark|tag|stash|commit|process)\b", query, re.I):
+                continue
+        if action in {"copy", "move"} and not re.search(r"\bto\b", query, re.I):
+            # When omitting `to`, require both tokens to look like filenames/paths (avoid hijacking English prose).
+            g1, g2 = (match.group(1) or "").strip("\"'"), (match.group(2) or "").strip("\"'")
+            if not (any(ch in g1 for ch in (".", "/", "\\")) and any(ch in g2 for ch in (".", "/", "\\"))):
                 continue
         values = [literal_value(g) if g is not None else "." for g in match.groups()]
         args = [quote_argument(value, dialect) for value in values]
@@ -143,13 +150,28 @@ def file_action(query: str, shell: str) -> str | None:
                 "list": "Get-ChildItem -LiteralPath {0}",
                 "copy": "Copy-Item -LiteralPath {0} -Destination {1}",
                 "move": "Move-Item -LiteralPath {0} -Destination {1}",
+                "delete": "Remove-Item -LiteralPath {0}",
                 "read": "Get-Content -LiteralPath {0}",
             }
         elif dialect == "cmd":
-            templates = {"mkdir": "mkdir {0}", "touch": "if not exist {0} type nul > {0}",
-                         "list": "dir {0}", "copy": "copy {0} {1}", "move": "move {0} {1}", "read": "type {0}"}
+            templates = {
+                "mkdir": "mkdir {0}",
+                "touch": "if not exist {0} type nul > {0}",
+                "list": "dir {0}",
+                "copy": "copy {0} {1}",
+                "move": "move {0} {1}",
+                "delete": "del {0}",
+                "read": "type {0}",
+            }
         else:
-            templates = {"mkdir": "mkdir -- {0}", "touch": "touch -- {0}", "list": "ls -- {0}",
-                         "copy": "cp -- {0} {1}", "move": "mv -- {0} {1}", "read": "cat -- {0}"}
+            templates = {
+                "mkdir": "mkdir -- {0}",
+                "touch": "touch -- {0}",
+                "list": "ls -- {0}",
+                "copy": "cp -- {0} {1}",
+                "move": "mv -- {0} {1}",
+                "delete": "rm -- {0}",
+                "read": "cat -- {0}",
+            }
         return templates[action].format(*args)
     return None

@@ -172,10 +172,10 @@ const KNOWN_CLI_PREFIXES = new Set([
 const PS_CMDLET_PREFIX_RE =
   /^(?:get|set|new|remove|add|clear|copy|move|rename|start|stop|restart|test|invoke|select|where|foreach|sort|group|measure|format|out|enable|disable|install|uninstall|update|compare|resolve|export|import|convertto|convertfrom|write|read|enter|exit|push|pop|split|join)-/i;
 
-const SINGLE_WORD_NL_RE = /^(?:push|pull|stash|sync)$/i;
+const SINGLE_WORD_NL_RE = /^(?:push|pull|stash)$/i;
 
 const NATURAL_QUESTION_OR_INTENT_RE =
-  /^(?:show|list|find|search|check|get|create|make|delete|remove|open|compress|extract|zip|unzip|install|uninstall|kill|stop|restart|count|measure|what(?:'s| is)|how\s+(?:do|to|many|much)|which|where\s+(?:is|are)|display|print|monitor|watch|tell\s+me|give\s+me|navigate|switch|clone|push|pull|commit|stage|stash|undo|revert|sync|merge|compile|build\s+and\s+run|download|visit|run|read|start)\s+/i;
+  /^(?:show|list|find|search|check|get|create|make|delete|remove|open|compress|extract|zip|unzip|install|uninstall|kill|stop|restart|count|measure|explain|calculate|copy|move|rename|what(?:'s| is)|how\s+(?:do|to|many|much)|which|where\s+(?:is|are)|display|print|monitor|watch|tell\s+me|give\s+me|navigate|switch|clone|push|pull|commit|stage|stash|undo|revert|sync|merge|compile|build\s+and\s+run|download|visit|run|read|start)\s+/i;
 
 const GO_CLI_SUBCOMMANDS = new Set([
   "bug", "build", "clean", "doc", "env", "fix", "fmt", "generate", "get",
@@ -185,6 +185,12 @@ const GO_CLI_SUBCOMMANDS = new Set([
 const URL_OR_REPO_NL_PREFIX_RE =
   /^(?:clone|download|fetch|open|show|view|read|go\s+to|visit|count|delete|remove|compress|zip|unzip|extract|compile|find|search|list)\s+/i;
 
+const SIZE_COMPARE_RE =
+  /(?:>|<|>=|<=)\s*\d+\s*(?:b|kb|mb|gb|tb|bytes?|kilobytes?|megabytes?|gigabytes?)\b/i;
+
+const RAW_CMD_EXCLUDED_RE =
+  /^(?:start\s+\/[a-zA-Z]|watch\s+(?:-[a-zA-Z0-9]+\s+)?(?:ls|ps|df|du|free|nvidia-smi|docker|kubectl|git|curl|cat|tail|ss|netstat)\b|unzip\s+\S+\.zip$)/i;
+
 /**
  * Returns true ONLY when the user clearly typed a plain-English request, never for
  * native PowerShell / CMD / Bash / Zsh commands or explicit flags/paths.
@@ -193,11 +199,17 @@ export function isPlainEnglishRequest(rawInput: string): boolean {
   const input = rawInput.trim();
   if (!input) return false;
 
+  if (RAW_CMD_EXCLUDED_RE.test(input)) {
+    return false;
+  }
+
   // Shell control syntax, POSIX absolute/dot paths, flags, variables, assignments -> always raw shell
+  // Allow size comparison phrases like "find files > 50MB" without rejecting as shell redirection.
+  const strippedSizeCompare = input.replace(SIZE_COMPARE_RE, " larger than size ");
   const isClearQuestion = /^(?:what(?:'s| is)|how\s+(?:do|to)|explain|why\s+does)\s+.*\?$/i.test(input);
   if (
     /^[$({\[./\\~"'@!#]/.test(input) ||
-    /[=|><;&`]/.test(input) ||
+    /[=|><;&`]/.test(strippedSizeCompare) ||
     (!isClearQuestion && /\s--?[a-zA-Z0-9]/.test(input))
   ) {
     return false;
@@ -245,8 +257,14 @@ export function isPlainEnglishRequest(rawInput: string): boolean {
   }
 
   if (first === "find") {
-    if (/[*?]/.test(input)) return false;
+    if (/[*?]/.test(input) || /^find\s+\S+\s+-/.test(input)) return false;
     return NATURAL_QUESTION_OR_INTENT_RE.test(input);
+  }
+
+  if (first === "copy" || first === "move" || first === "rename") {
+    // Keep simple 2-arg raw commands like `copy a.txt b.txt` in shell; route English phrases to NL.
+    return /^(?:copy|move|rename)\s+(?:all|every|the|my)\s+/i.test(input) ||
+      /\b(?:files?|folders?|directories|matching|older|larger)\b/i.test(input);
   }
 
   if (first === "merge") {

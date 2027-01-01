@@ -20,6 +20,21 @@ _PII_PATTERNS = [
     (re.compile(r"\bBasic\s+[A-Za-z0-9+/]{8,}={0,2}"), "Basic [REDACTED_TOKEN]"),
     # GitHub tokens (classic ghp_/gho_/ghu_/ghs_/ghr_ and fine-grained github_pat_)
     (re.compile(r"(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{20,})"), "[REDACTED_GITHUB_TOKEN]"),
+    # GitLab personal/project/group access tokens
+    (re.compile(r"\bglpat-[A-Za-z0-9\-_]{20,}\b"), "[REDACTED_GITLAB_TOKEN]"),
+    # Slack tokens
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
+    # Google Cloud / Firebase API keys
+    (re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"), "[REDACTED_GCP_KEY]"),
+    # HuggingFace tokens
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}\b"), "[REDACTED_HF_TOKEN]"),
+    # Groq API keys
+    (re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"), "[REDACTED_GROQ_KEY]"),
+    # Stripe API keys (must precede generic sk- OpenAI pattern)
+    (re.compile(r"\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"), "[REDACTED_STRIPE_KEY]"),
+    # npm & PyPI tokens
+    (re.compile(r"\bnpm_[A-Za-z0-9]{30,}\b"), "[REDACTED_NPM_TOKEN]"),
+    (re.compile(r"\bpypi-[A-Za-z0-9\-_]{20,}\b"), "[REDACTED_PYPI_TOKEN]"),
     # Anthropic keys (must precede generic sk- OpenAI pattern)
     (re.compile(r"sk-ant-[A-Za-z0-9\-_]{20,}"), "[REDACTED_ANTHROPIC_KEY]"),
     # OpenAI keys (legacy sk-... and project/service-account sk-proj-/sk-svcacct-)
@@ -28,8 +43,16 @@ _PII_PATTERNS = [
     (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
     # Private keys (PEM & PGP)
     (re.compile(r"-----BEGIN (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[\s\S]*?-----END (?:(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----"), "[REDACTED_PRIVATE_KEY]"),
-    # Passwords in key-value / JSON strings
-    (re.compile(r"['\"]?(?:password|passwd|pwd)['\"]?\s*[=:]\s*['\"]?[^\s'\",;}{]+['\"]?", re.I), "[REDACTED_PASSWORD]"),
+    # Passwords in key-value / JSON strings (supports quoted passwords with spaces)
+    (
+        re.compile(
+            r"['\"]?(?:password|passwd|pwd)['\"]?\s*[=:]\s*(?:\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s'\",;}{]+)",
+            re.I,
+        ),
+        "[REDACTED_PASSWORD]",
+    ),
+    # HTTP/HTTPS URLs with embedded user:pass@ credentials
+    (re.compile(r"(https?://)[^\s:@/]+:[^\s@/]+@", re.I), r"\1[REDACTED_CREDENTIALS]@"),
     # Database connection strings (linear-time negated char classes — avoids ReDoS)
     (re.compile(r"(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|rediss?|amqp)://[^\s:@/]+:[^\s@/]+@", re.I), "[REDACTED_DB_CONN]://***@"),
     # Generic secrets in env vars / JSON
@@ -39,16 +62,24 @@ _PII_PATTERNS = [
 ]
 
 
-def scrub(text: str) -> str:
+def scrub(text: str | None) -> str:
     """Redact all detected PII/secrets from text."""
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
+    if not text:
+        return ""
     result = text
     for pattern, replacement in _PII_PATTERNS:
         result = pattern.sub(replacement, result)
     return result
 
 
-def contains_secrets(text: str) -> bool:
+def contains_secrets(text: str | None) -> bool:
     """Check if text contains any detectable secrets."""
+    if not text or not isinstance(text, str):
+        return False
     return any(pattern.search(text) for pattern, _ in _PII_PATTERNS)
 
 

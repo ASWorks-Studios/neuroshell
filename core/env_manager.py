@@ -35,14 +35,31 @@ class EnvManager:
         re.IGNORECASE,
     )
     _VALID_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-    _PROTECTED_LOADER_VARS = frozenset({
-        "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH", "COMSPEC", "NEUROSHELL_PYTHON", "PYTHONPATH",
+    _PROTECTED_ENV_VARS = frozenset({
+        "PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "NODE_OPTIONS",
+        "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+        "BASH_ENV", "ENV",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "GIT_SSH_COMMAND", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL",
+        "COMSPEC", "PATHEXT",
+        "NEUROSHELL_PYTHON", "NEUROSHELL_SAFETY", "NEUROSHELL_POLICY_PROFILE",
+        "NEUROSHELL_USER_ROLE", "NEUROSHELL_AIRGAP",
     })
+    _PROTECTED_LOADER_VARS = _PROTECTED_ENV_VARS
+    _PROTECTED_ENV_PREFIXES = ("NEUROSHELL_MCP_",)
 
     def __init__(self):
         self._session_vars: dict[str, str] = {}  # Vars set during this session
         self._unset_vars: set[str] = set()  # Vars unset during this session
+
+    @classmethod
+    def is_protected_var(cls, name: str) -> bool:
+        upper = name.strip().upper()
+        return (
+            upper in cls._PROTECTED_ENV_VARS
+            or any(upper.startswith(prefix) for prefix in cls._PROTECTED_ENV_PREFIXES)
+        )
 
     @staticmethod
     def _normalize_key(name: str) -> str:
@@ -58,6 +75,11 @@ class EnvManager:
             return scrub(value)
         except Exception:
             return value
+
+    @classmethod
+    def mask_value(cls, name: str, value: str) -> str:
+        """Public wrapper to mask secret/PII values for safe display."""
+        return cls._mask_display_value(name, value)
 
     def get(self, name: str) -> str | None:
         """Get an environment variable value."""
@@ -79,7 +101,7 @@ class EnvManager:
         if (
             not key
             or not self._VALID_ENV_NAME_RE.fullmatch(key)
-            or key.upper() in self._PROTECTED_LOADER_VARS
+            or self.is_protected_var(key)
             or "\x00" in value
         ):
             return False
@@ -90,8 +112,14 @@ class EnvManager:
         return True
 
     def unset_var(self, name: str) -> bool:
-        """Unset an environment variable."""
+        """Unset an environment variable (rejecting protected runtime/security vars)."""
         key = self._normalize_key(name)
+        if (
+            not key
+            or not self._VALID_ENV_NAME_RE.fullmatch(key)
+            or self.is_protected_var(key)
+        ):
+            return False
         if key in os.environ:
             del os.environ[key]
             self._unset_vars.add(key)
@@ -100,16 +128,20 @@ class EnvManager:
         return False
 
     def search(self, query: str) -> list[EnvVar]:
-        """Search environment variables by name or value (case-insensitive)."""
+        """Search environment variables by name or non-redacted value (case-insensitive)."""
         query_lower = query.lower()
         results = []
 
         for name, value in sorted(os.environ.items()):
             if name in self._unset_vars:
                 continue
-            if query_lower in name.lower() or query_lower in value.lower():
+            is_sensitive = bool(self._SENSITIVE_NAME_RE.search(name))
+            masked_value = self._mask_display_value(name, value)
+            # Never search raw secret values (prevents secret substring extraction oracle)
+            value_match = False if is_sensitive else (query_lower in masked_value.lower())
+            if query_lower in name.lower() or value_match:
                 source = "session" if name in self._session_vars else "system"
-                results.append(EnvVar(name=name, value=value, source=source))
+                results.append(EnvVar(name=name, value=masked_value if is_sensitive else value, source=source))
 
         return results
 

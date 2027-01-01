@@ -6,7 +6,7 @@ $Root = Split-Path -Parent $PSScriptRoot
 $ExeRoot = Join-Path $Root "NeuroShellTerminal.exe"
 $ExeTarget = Join-Path $Root "desktop\src-tauri\target\release\neuroshell-terminal.exe"
 
-$TargetExe = if (Test-Path $ExeRoot) { $ExeRoot } elseif (Test-Path $ExeTarget) { $ExeTarget } else { $null }
+$TargetExe = if (Test-Path $ExeTarget) { $ExeTarget } elseif (Test-Path $ExeRoot) { $ExeRoot } else { $null }
 if (-not $TargetExe) {
     Write-Error "NeuroShellTerminal.exe is not built yet. Run desktop\build_desktop.bat build first."
     exit 1

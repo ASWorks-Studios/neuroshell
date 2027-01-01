@@ -321,9 +321,7 @@ class GitOps:
     def switch_branch(self, branch: str, create: bool = False) -> str:
         """Switch to `branch`. Optionally create it if it doesn't exist."""
         self._argument(branch, 'branch')
-        args = ["switch", "--", branch]
-        if create:
-            args = ["switch", "-c", branch, "--"]
+        args = ["switch", "-c", branch] if create else ["switch", branch]
         cp = self._run(args)
         return self._check(cp, f"switch {branch}")
 
@@ -333,7 +331,7 @@ class GitOps:
         args = ["merge"]
         if fast_forward_only:
             args.append("--ff-only")
-        args.extend(["--", branch])
+        args.append(branch)
         cp = self._run(args)
         return self._check(cp, f"merge {branch}")
 

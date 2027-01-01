@@ -238,7 +238,7 @@ class ProjectDetector:
 
         if project_type == "node" and "package.json" in files:
             try:
-                with open(os.path.join(directory, "package.json")) as f:
+                with open(os.path.join(directory, "package.json"), encoding="utf-8") as f:
                     data = json.load(f)
                     return data.get("name", "")
             except Exception:
@@ -246,7 +246,7 @@ class ProjectDetector:
         elif project_type == "python" and "pyproject.toml" in files:
             try:
                 if _toml is not None:
-                    with open(os.path.join(directory, "pyproject.toml")) as f:
+                    with open(os.path.join(directory, "pyproject.toml"), encoding="utf-8") as f:
                         data = _toml.load(f)
                         return data.get("project", {}).get("name", "")
             except Exception:
@@ -254,7 +254,7 @@ class ProjectDetector:
         elif project_type == "rust" and "Cargo.toml" in files:
             try:
                 if _toml is not None:
-                    with open(os.path.join(directory, "Cargo.toml")) as f:
+                    with open(os.path.join(directory, "Cargo.toml"), encoding="utf-8") as f:
                         data = _toml.load(f)
                         return data.get("package", {}).get("name", "")
             except Exception:

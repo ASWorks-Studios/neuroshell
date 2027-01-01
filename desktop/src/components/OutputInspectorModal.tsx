@@ -1,11 +1,43 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { Copy, Download, FileText, Search, X } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Copy, Download, FileText, Search, WrapText, X } from "lucide-react";
 import { writeClipboardText } from "../utils/clipboard";
 
 interface OutputInspectorModalProps {
   command: string;
   output: string;
   onClose: () => void;
+}
+
+function renderJsonLine(line: string): React.ReactNode {
+  const tokenRe = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false)\b|\b(null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+  const parts: React.ReactNode[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let k = 0;
+  while ((m = tokenRe.exec(line)) !== null) {
+    if (m.index > last) {
+      parts.push(line.slice(last, m.index));
+    }
+    if (m[1]) {
+      if (m[2]) {
+        parts.push(<span key={k++} className="json-key">{m[1]}</span>);
+        parts.push(m[2]);
+      } else {
+        parts.push(<span key={k++} className="json-str">{m[1]}</span>);
+      }
+    } else if (m[3]) {
+      parts.push(<span key={k++} className="json-bool">{m[3]}</span>);
+    } else if (m[4]) {
+      parts.push(<span key={k++} className="json-null">{m[4]}</span>);
+    } else if (m[5]) {
+      parts.push(<span key={k++} className="json-num">{m[5]}</span>);
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < line.length) {
+    parts.push(line.slice(last));
+  }
+  return parts;
 }
 
 export const OutputInspectorModal: React.FC<OutputInspectorModalProps> = ({
@@ -15,17 +47,23 @@ export const OutputInspectorModal: React.FC<OutputInspectorModalProps> = ({
 }) => {
   const [mode, setMode] = useState<"formatted" | "raw">("formatted");
   const [copied, setCopied] = useState(false);
+  const [wrap, setWrap] = useState(false);
   const [filterText, setFilterText] = useState("");
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
   }, [onClose]);
 
   const parsedJson = useMemo(() => {
@@ -41,15 +79,22 @@ export const OutputInspectorModal: React.FC<OutputInspectorModalProps> = ({
     }
   }, [output]);
 
-  const displayedText = useMemo(() => {
-    const base = mode === "formatted" && parsedJson ? parsedJson : output || "(empty)";
+  const isJsonActive = mode === "formatted" && Boolean(parsedJson);
+
+  const { allLines, shownLines } = useMemo(() => {
+    const base = isJsonActive && parsedJson ? parsedJson : output || "(empty)";
+    const lines = base.split(/\r?\n/);
     const needle = filterText.trim().toLowerCase();
-    if (!needle) return base;
-    const matched = base
-      .split(/\r?\n/)
-      .filter((line) => line.toLowerCase().includes(needle));
-    return matched.length > 0 ? matched.join("\n") : "(no matching lines)";
-  }, [mode, parsedJson, output, filterText]);
+    if (!needle) {
+      return { allLines: lines, shownLines: lines.map((text, idx) => ({ num: idx + 1, text })) };
+    }
+    const filtered = lines
+      .map((text, idx) => ({ num: idx + 1, text }))
+      .filter((item) => item.text.toLowerCase().includes(needle));
+    return { allLines: lines, shownLines: filtered };
+  }, [isJsonActive, parsedJson, output, filterText]);
+
+  const displayedText = shownLines.map((l) => l.text).join("\n");
 
   const handleSave = () => {
     const blob = new Blob([displayedText], { type: "text/plain;charset=utf-8" });
@@ -65,10 +110,13 @@ export const OutputInspectorModal: React.FC<OutputInspectorModalProps> = ({
 
   return (
     <div
+      className="modal-backdrop"
       style={{
         position: "fixed",
         inset: 0,
-        background: "rgba(0, 0, 0, 0.65)",
+        background: "rgba(0, 0, 0, 0.58)",
+        backdropFilter: "blur(5px)",
+        WebkitBackdropFilter: "blur(5px)",
         display: "flex",
         justifyContent: "center",
         alignItems: "center",
@@ -79,61 +127,113 @@ export const OutputInspectorModal: React.FC<OutputInspectorModalProps> = ({
       <div
         onMouseDown={(e) => e.stopPropagation()}
         style={{
-          width: 780,
+          width: 820,
           maxWidth: "92vw",
-          height: "75vh",
-          background: "var(--bg-chrome)",
+          height: "76vh",
+          background: "var(--bg-elevated)",
+          backdropFilter: "blur(22px) saturate(150%)",
+          WebkitBackdropFilter: "blur(22px) saturate(150%)",
           border: "1px solid var(--border-strong)",
-          borderRadius: 8,
+          borderRadius: 12,
           display: "flex",
           flexDirection: "column",
           overflow: "hidden",
+          boxShadow: "var(--specular-top), var(--shadow-float)",
+          animation: "ns-sheet-in 0.13s cubic-bezier(0.22, 1, 0.36, 1)",
         }}
       >
         <div
           style={{
-            height: 40,
-            padding: "0 12px",
+            height: 44,
+            padding: "0 12px 0 14px",
             borderBottom: "1px solid var(--border-hairline)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            gap: 8,
+            gap: 10,
           }}
         >
-          <span className="mono" style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <span
+            className="mono"
+            style={{
+              fontSize: 12,
+              display: "flex",
+              alignItems: "center",
+              gap: 7,
+              minWidth: 0,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
             <FileText size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>Output · {command}</span>
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+              {command}
+            </span>
+            <span className="tab-badge tabular">
+              {shownLines.length}/{allLines.length} lines
+            </span>
           </span>
+
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 4, background: "var(--bg-canvas)", border: "1px solid var(--border-hairline)", borderRadius: 4, padding: "2px 6px" }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 5,
+                background: "var(--bg-canvas)",
+                border: "1px solid var(--border-hairline)",
+                borderRadius: 6,
+                padding: "3px 8px",
+              }}
+            >
               <Search size={11} style={{ color: "var(--text-muted)" }} />
               <input
+                autoFocus
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
                 placeholder="Filter lines..."
                 className="mono"
-                style={{ width: 130, background: "transparent", border: "none", outline: "none", color: "var(--text-primary)", fontSize: 11.5 }}
+                style={{
+                  width: 140,
+                  background: "transparent",
+                  border: "none",
+                  outline: "none",
+                  color: "var(--text-primary)",
+                  fontSize: 11.5,
+                }}
               />
             </div>
+
             {parsedJson && (
-              <>
+              <div className="segmented-control" style={{ width: 108 }}>
                 <button
                   type="button"
-                  className={`action-chip ${mode === "formatted" ? "primary" : ""}`}
+                  className={`segmented-btn ${mode === "formatted" ? "active" : ""}`}
+                  style={{ height: 20, fontSize: 10.5 }}
                   onClick={() => setMode("formatted")}
                 >
-                  Pretty JSON
+                  JSON
                 </button>
                 <button
                   type="button"
-                  className={`action-chip ${mode === "raw" ? "primary" : ""}`}
+                  className={`segmented-btn ${mode === "raw" ? "active" : ""}`}
+                  style={{ height: 20, fontSize: 10.5 }}
                   onClick={() => setMode("raw")}
                 >
                   Raw
                 </button>
-              </>
+              </div>
             )}
+
+            <button
+              type="button"
+              className={`action-chip ${wrap ? "primary" : ""}`}
+              onClick={() => setWrap((w) => !w)}
+              title="Toggle word wrap"
+            >
+              <WrapText size={11} />
+            </button>
             <button
               type="button"
               className="action-chip"
@@ -141,7 +241,8 @@ export const OutputInspectorModal: React.FC<OutputInspectorModalProps> = ({
                 void writeClipboardText(displayedText)
                   .then(() => {
                     setCopied(true);
-                    setTimeout(() => setCopied(false), 1500);
+                    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1500);
                   })
                   .catch(() => {});
               }}
@@ -151,27 +252,59 @@ export const OutputInspectorModal: React.FC<OutputInspectorModalProps> = ({
             <button type="button" className="action-chip" onClick={handleSave} title="Save to neuroshell-output.txt">
               <Download size={11} /> Save
             </button>
-            <button type="button" className="icon-btn" onClick={onClose} title="Close (Esc)">
+            <button type="button" className="icon-btn" style={{ padding: "0 5px" }} onClick={onClose} title="Close (Esc)">
               <X size={13} />
             </button>
           </div>
         </div>
-        <pre
+
+        <div
           className="mono"
           style={{
             flex: 1,
-            margin: 0,
-            padding: 12,
             overflow: "auto",
             background: "var(--bg-canvas)",
             color: "var(--text-primary)",
             fontSize: 12,
-            lineHeight: 1.45,
+            lineHeight: 1.5,
             userSelect: "text",
+            padding: "8px 0",
           }}
         >
-          {displayedText}
-        </pre>
+          {shownLines.length === 0 ? (
+            <div style={{ padding: "24px 16px", color: "var(--text-muted)" }}>(no matching lines)</div>
+          ) : (
+            shownLines.map((row) => (
+              <div
+                key={row.num}
+                style={{
+                  display: "flex",
+                  padding: "0 14px",
+                  whiteSpace: wrap ? "pre-wrap" : "pre",
+                  wordBreak: wrap ? "break-word" : "normal",
+                }}
+              >
+                <span
+                  className="tabular"
+                  style={{
+                    width: 42,
+                    paddingRight: 12,
+                    textAlign: "right",
+                    color: "var(--text-muted)",
+                    opacity: 0.55,
+                    userSelect: "none",
+                    flexShrink: 0,
+                  }}
+                >
+                  {row.num}
+                </span>
+                <span style={{ flex: 1 }}>
+                  {isJsonActive ? renderJsonLine(row.text) : row.text}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
       </div>
     </div>
   );

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import os
 import threading
 
 import config as config_module
 from core.provider_catalog import PROVIDERS
+
+_settings_log = logging.getLogger("neuroshell.runtime_settings")
 
 
 class RuntimeSettings:
@@ -40,8 +43,10 @@ class RuntimeSettings:
         if not isinstance(values, dict) or not values or set(values) - fields:
             raise ValueError('Unknown or empty settings fields')
         with self._lock:
-            if values.get('api_key'):
-                raise ValueError('AI provider credentials are retired; the local model requires no API key')
+            if 'api_key' in values:
+                raw_api_key = values['api_key']
+                if not isinstance(raw_api_key, str) or raw_api_key:
+                    raise ValueError('AI provider credentials are retired; the local model requires no API key')
             if values.get('provider', 'native') != 'native':
                 raise ValueError('Only the installed native model is supported; hosted providers are retired')
             if 'revision' in values and (type(values['revision']) is not int or values['revision'] != self._revision):
@@ -86,47 +91,31 @@ class RuntimeSettings:
             for env_name, setting in config_module.ENV_OVERRIDES.items():
                 path, converter = setting if isinstance(setting, tuple) else (setting, str)
                 if path.startswith('llm.') and env_name in os.environ:
-                    if converter(os.environ[env_name]) != getattr(candidate.llm, path[4:]):
+                    raw_env = os.environ[env_name]
+                    try:
+                        parsed_env = converter(raw_env)
+                        if isinstance(parsed_env, float) and not math.isfinite(parsed_env):
+                            raise ValueError(f'non-finite float {raw_env!r}')
+                    except (ValueError, TypeError) as exc:
+                        _settings_log.warning(
+                            "Ignoring malformed environment override %s=%r: %s",
+                            env_name,
+                            raw_env,
+                            exc,
+                        )
+                        continue
+                    if parsed_env != getattr(candidate.llm, path[4:]):
                         raise ValueError(f'{env_name} overrides this setting; update or unset it first')
-            api_key = values.get('api_key', '')
-            if not isinstance(api_key, str) or len(api_key) > 8192 or any(ord(c) < 32 for c in api_key):
-                raise ValueError('Invalid credential format')
-            api_key = api_key.strip()
-            key_name = entry['env_key']
-            if api_key and not key_name:
-                raise ValueError('This provider does not use an API key')
-            if api_key and os.environ.get(key_name) and os.environ[key_name] != api_key:
-                raise ValueError(f'{key_name} overrides saved credentials; update or unset it first')
-            if api_key and not config_module.HAS_FERNET:
-                raise RuntimeError('Strong credential encryption is unavailable; install cryptography')
-            if api_key:
-                candidate._secrets = {**candidate._secrets, key_name: api_key, f'{provider}_api_key': api_key}
             if candidate.llm == self.config.llm and candidate._secrets == self.config._secrets:
                 return self.snapshot()
             try:
                 prepared = self.runtime.prepare(candidate)
             except Exception:
                 raise RuntimeError('Provider client could not be initialized') from None
-            paths = (config_module.SECRETS_FILE, config_module.SECRETS_FILE.with_suffix('.json.bak'))
-            previous = {}
             try:
-                if api_key:
-                    previous = {path: path.read_bytes() if path.exists() else None for path in paths}
-                    candidate._persist_secrets()
                 candidate.save()
             except Exception:
                 self.runtime.discard(prepared)
-                restored = True
-                for path, content in previous.items():
-                    try:
-                        if content is None:
-                            path.unlink(missing_ok=True)
-                        elif not path.exists() or path.read_bytes() != content:
-                            config_module._atomic_write(path, content)
-                    except OSError:
-                        restored = False
-                if not restored:
-                    raise RuntimeError('Settings were not applied; credential storage recovery failed') from None
                 raise RuntimeError('Settings could not be saved; active settings were preserved') from None
             self.config.llm = candidate.llm
             self.config._secrets = candidate._secrets

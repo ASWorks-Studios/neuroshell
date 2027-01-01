@@ -315,6 +315,8 @@ class SettingsPanel(ctk.CTkToplevel):
         self._config = config
         self._on_save = on_save
         self._status_label = None
+        self._show_key = False
+        self._key_entry = None
 
         # Main scrollable container
         container = ctk.CTkScrollableFrame(self, fg_color="transparent")
@@ -523,7 +525,8 @@ class SettingsPanel(ctk.CTkToplevel):
 
     def _toggle_key_visibility(self):
         self._show_key = not self._show_key
-        self._key_entry.configure(show="" if self._show_key else "•")
+        if getattr(self, "_key_entry", None) is not None:
+            self._key_entry.configure(show="" if self._show_key else "•")
 
     def _reset_defaults(self):
         defaults = Config()

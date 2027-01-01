@@ -33,16 +33,21 @@
 #pragma once
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <sddl.h>
+#include <aclapi.h>
+#pragma comment(lib, "advapi32.lib")
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -111,15 +116,116 @@ private:
         return SHM_HEADER_SIZE + SHM_RING_CAPACITY;
     }
 
+#if defined(_WIN32)
+    static bool build_owner_only_sd(PSECURITY_DESCRIPTOR* outSd) {
+        *outSd = nullptr;
+        HANDLE hToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+            return false;
+        }
+        DWORD needed = 0;
+        GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+        if (needed == 0) {
+            CloseHandle(hToken);
+            return false;
+        }
+        std::vector<BYTE> buf(needed);
+        if (!GetTokenInformation(hToken, TokenUser, buf.data(), needed, &needed)) {
+            CloseHandle(hToken);
+            return false;
+        }
+        CloseHandle(hToken);
+
+        auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+        LPSTR sidStr = nullptr;
+        if (!ConvertSidToStringSidA(tu->User.Sid, &sidStr) || !sidStr) {
+            return false;
+        }
+        std::string sddl = "D:P(A;;GA;;;";
+        sddl += sidStr;
+        sddl += ")";
+        LocalFree(sidStr);
+
+        return ConvertStringSecurityDescriptorToSecurityDescriptorA(
+                   sddl.c_str(), SDDL_REVISION_1, outSd, nullptr) != FALSE &&
+               *outSd != nullptr;
+    }
+
+    static bool verify_mapping_owner(HANDLE hMap) {
+        PSID ownerSid = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (GetSecurityInfo(hMap, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                            &ownerSid, nullptr, nullptr, nullptr, &sd) != ERROR_SUCCESS ||
+            !ownerSid) {
+            if (sd) LocalFree(sd);
+            return false;
+        }
+        bool matched = false;
+        HANDLE hToken = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+            DWORD needed = 0;
+            GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+            if (needed > 0) {
+                std::vector<BYTE> userBuf(needed);
+                if (GetTokenInformation(hToken, TokenUser, userBuf.data(), needed, &needed)) {
+                    auto* tu = reinterpret_cast<TOKEN_USER*>(userBuf.data());
+                    if (tu->User.Sid && EqualSid(ownerSid, tu->User.Sid)) {
+                        matched = true;
+                    }
+                }
+            }
+            if (!matched) {
+                DWORD ownerNeeded = 0;
+                GetTokenInformation(hToken, TokenOwner, nullptr, 0, &ownerNeeded);
+                if (ownerNeeded > 0) {
+                    std::vector<BYTE> ownerBuf(ownerNeeded);
+                    if (GetTokenInformation(hToken, TokenOwner, ownerBuf.data(), ownerNeeded, &ownerNeeded)) {
+                        auto* to = reinterpret_cast<TOKEN_OWNER*>(ownerBuf.data());
+                        if (to->Owner && EqualSid(ownerSid, to->Owner)) {
+                            matched = true;
+                        }
+                    }
+                }
+            }
+            CloseHandle(hToken);
+        }
+        if (sd) LocalFree(sd);
+        return matched;
+    }
+#endif
+
     bool map_memory(bool create) {
 #if defined(_WIN32)
         if (create) {
-            h_map_ = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (!build_owner_only_sd(&sd)) return false;
+            SECURITY_ATTRIBUTES sa{};
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = sd;
+            sa.bInheritHandle = FALSE;
+
+            SetLastError(0);
+            h_map_ = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE,
                                         0, static_cast<DWORD>(TotalSize()), win_name_.c_str());
+            DWORD createErr = GetLastError();
+            LocalFree(sd);
+
+            if (!h_map_) return false;
+            // Reject pre-existing mappings to prevent IPC hijacking on fixed names.
+            if (createErr == ERROR_ALREADY_EXISTS) {
+                CloseHandle(h_map_);
+                h_map_ = nullptr;
+                return false;
+            }
         } else {
-            h_map_ = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, win_name_.c_str());
+            h_map_ = OpenFileMappingA(FILE_MAP_ALL_ACCESS | READ_CONTROL, FALSE, win_name_.c_str());
+            if (!h_map_) return false;
+            if (!verify_mapping_owner(h_map_)) {
+                CloseHandle(h_map_);
+                h_map_ = nullptr;
+                return false;
+            }
         }
-        if (!h_map_) return false;
 
         void* ptr = MapViewOfFile(h_map_, FILE_MAP_ALL_ACCESS, 0, 0, TotalSize());
         if (!ptr) {
@@ -128,19 +234,62 @@ private:
             return false;
         }
 #else
-        int flags = create ? (O_CREAT | O_RDWR) : O_RDWR;
-        shm_fd_ = shm_open(posix_name_.c_str(), flags, 0600);
-        if (shm_fd_ < 0) return false;
-        if (create && ftruncate(shm_fd_, static_cast<off_t>(TotalSize())) != 0) {
-            ::close(shm_fd_);
-            shm_fd_ = -1;
-            return false;
+        if (create) {
+            shm_fd_ = shm_open(posix_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+            if (shm_fd_ < 0 && errno == EEXIST) {
+                // Only reclaim a stale segment if it is strictly owned by our effective UID
+                // and has 0600 permissions; refuse foreign segments outright.
+                int existing = shm_open(posix_name_.c_str(), O_RDWR, 0);
+                if (existing < 0) return false;
+                struct stat st{};
+                bool ours = (fstat(existing, &st) == 0 &&
+                             S_ISREG(st.st_mode) &&
+                             st.st_uid == geteuid() &&
+                             (st.st_mode & 0777) == 0600);
+                ::close(existing);
+                if (!ours) return false;
+                if (shm_unlink(posix_name_.c_str()) != 0) return false;
+                shm_fd_ = shm_open(posix_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+            }
+            if (shm_fd_ < 0) return false;
+            if (fchmod(shm_fd_, 0600) != 0) {
+                ::close(shm_fd_);
+                shm_fd_ = -1;
+                shm_unlink(posix_name_.c_str());
+                return false;
+            }
+            struct stat st{};
+            if (fstat(shm_fd_, &st) != 0 || !S_ISREG(st.st_mode) ||
+                st.st_uid != geteuid() || (st.st_mode & 0777) != 0600) {
+                ::close(shm_fd_);
+                shm_fd_ = -1;
+                shm_unlink(posix_name_.c_str());
+                return false;
+            }
+            if (ftruncate(shm_fd_, static_cast<off_t>(TotalSize())) != 0) {
+                ::close(shm_fd_);
+                shm_fd_ = -1;
+                shm_unlink(posix_name_.c_str());
+                return false;
+            }
+        } else {
+            shm_fd_ = shm_open(posix_name_.c_str(), O_RDWR, 0);
+            if (shm_fd_ < 0) return false;
+            struct stat st{};
+            if (fstat(shm_fd_, &st) != 0 || !S_ISREG(st.st_mode) ||
+                st.st_uid != geteuid() || (st.st_mode & 0777) != 0600 ||
+                st.st_size < static_cast<off_t>(TotalSize())) {
+                ::close(shm_fd_);
+                shm_fd_ = -1;
+                return false;
+            }
         }
 
         void* ptr = mmap(nullptr, TotalSize(), PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd_, 0);
         if (ptr == MAP_FAILED) {
             ::close(shm_fd_);
             shm_fd_ = -1;
+            if (create) shm_unlink(posix_name_.c_str());
             return false;
         }
 #endif

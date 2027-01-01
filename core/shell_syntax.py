@@ -83,6 +83,7 @@ def mask_single_quoted_literals(command: str, shell: str) -> str:
         return command
     powershell = dialect in {'powershell', 'pwsh'}
     supports_ansi_c = dialect in {'bash', 'zsh', 'ksh'}
+    is_fish = dialect == 'fish'
     escape = '`' if powershell else '\\'
     result = list(command)
     quote = ''
@@ -100,7 +101,11 @@ def mask_single_quoted_literals(command: str, shell: str) -> str:
                 else:
                     quote = ''
                     ansi_literal = False
-            elif ansi_literal and character == '\\' and index + 1 < len(command):
+            elif (
+                character == '\\'
+                and index + 1 < len(command)
+                and (ansi_literal or (is_fish and command[index + 1] in ("'", "\\")))
+            ):
                 index += 1
                 result[index] = ' '
             prev_was_unescaped_dollar = False
@@ -131,30 +136,88 @@ def mask_single_quoted_literals(command: str, shell: str) -> str:
 
 def has_shell_operators(command: str, shell: str | None = None) -> bool:
     """Detect syntax that must be left to the interpreter, outside literals."""
-    dialect = shell_name(shell) if shell else None
-    is_powershell = dialect in {'powershell', 'pwsh'} if dialect else True
+    dialect = shell_name(shell)
+    is_powershell = dialect in {'powershell', 'pwsh'}
     is_cmd = dialect == 'cmd'
+    is_fish = dialect == 'fish'
+    supports_ansi_c = dialect in {'bash', 'zsh', 'ksh'}
     quote = ""
+    ansi_literal = False
+    prev_was_unescaped_dollar = False
     escaped = False
-    for character in command:
+    index = 0
+    length = len(command)
+    while index < length:
+        character = command[index]
         if escaped:
             escaped = False
+            prev_was_unescaped_dollar = False
+            index += 1
             continue
-        if is_powershell and character == "`" and quote != "'":
-            escaped = True
+        if quote == "'":
+            if character == "'":
+                if is_powershell and index + 1 < length and command[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = ""
+                ansi_literal = False
+            elif (
+                character == "\\"
+                and index + 1 < length
+                and (ansi_literal or (is_fish and command[index + 1] in ("'", "\\")))
+            ):
+                index += 2
+                continue
+            prev_was_unescaped_dollar = False
+            index += 1
             continue
-        if not is_powershell and not is_cmd and character == "\\" and quote != "'":
+
+        # Outside single quotes (unquoted or inside double quotes)
+        if is_powershell and character == "`":
             escaped = True
+            prev_was_unescaped_dollar = False
+            index += 1
+            continue
+        if not is_powershell and not is_cmd and character == "\\":
+            escaped = True
+            prev_was_unescaped_dollar = False
+            index += 1
             continue
         if is_cmd and character == "^" and not quote:
             escaped = True
+            prev_was_unescaped_dollar = False
+            index += 1
             continue
-        if quote:
-            if character == quote:
+
+        # Command substitution: $(...) in POSIX/PowerShell and `...` in POSIX (even inside double quotes)
+        if not is_cmd:
+            if character == "$" and index + 1 < length and command[index + 1] == "(":
+                return True
+            if not is_powershell and character == "`":
+                return True
+
+        if quote == '"':
+            if character == '"':
+                if is_powershell and index + 1 < length and command[index + 1] == '"':
+                    index += 2
+                    continue
                 quote = ""
+            prev_was_unescaped_dollar = False
+            index += 1
             continue
-        if character == '"' or (character == "'" and not is_cmd):
-            quote = character
+
+        if character == '"':
+            quote = '"'
+            prev_was_unescaped_dollar = False
+        elif character == "'" and not is_cmd:
+            quote = "'"
+            ansi_literal = supports_ansi_c and prev_was_unescaped_dollar
+            prev_was_unescaped_dollar = False
         elif character in ";&|<>\r\n":
             return True
-    return False
+        else:
+            prev_was_unescaped_dollar = (character == "$")
+        index += 1
+
+    # Treat unclosed quotes or dangling escape conservatively as unsafe/requiring shell
+    return bool(quote or escaped)

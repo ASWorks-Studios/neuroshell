@@ -253,9 +253,15 @@ class DeployManager:
 
     def export_audit_json(self, output_path: Path | str, limit: int = 500) -> Path:
         state = self._read_state()
-        rows = state.get("audit", [])[-limit:]
+        full_audit = state.get("audit", [])
+        rows = full_audit[-limit:] if limit > 0 else []
+        if len(rows) < len(full_audit) and rows:
+            base_hash = rows[0].get("prev_hash", "")
+        else:
+            base_hash = state.get("audit_chain_base_hash", "")
         payload = {
             "exported_at": time.time(),
+            "audit_chain_base_hash": base_hash,
             "entries": rows,
             "count": len(rows),
         }
@@ -275,7 +281,7 @@ class DeployManager:
 
         payload = json.loads(path.read_text(encoding="utf-8"))
         entries = payload.get("entries", []) if isinstance(payload, dict) else []
-        prev_hash = ""
+        prev_hash = payload.get("audit_chain_base_hash", "") if isinstance(payload, dict) else ""
         checked = 0
         for row in entries:
             if row.get("prev_hash", "") != prev_hash:
@@ -326,7 +332,13 @@ class DeployManager:
                 "entry_hash": entry_hash,
             }
         )
-        state["audit"] = audit[-2000:]
+        if len(audit) > 2000:
+            dropped = audit[:-2000]
+            state["audit_chain_base_hash"] = dropped[-1].get("entry_hash", "")
+            state["audit"] = audit[-2000:]
+        else:
+            state.setdefault("audit_chain_base_hash", "")
+            state["audit"] = audit
         self._write_state(state)
 
     @staticmethod

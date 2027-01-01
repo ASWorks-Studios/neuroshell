@@ -203,7 +203,7 @@ class RateLimiter:
 
     def acquire(self) -> bool:
         """Try to acquire a rate limit token. Returns True if allowed."""
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             # Remove expired calls
             self._calls = [t for t in self._calls if now - t < self.period]
@@ -215,8 +215,8 @@ class RateLimiter:
 
     def wait_and_acquire(self, timeout: float = 10.0) -> bool:
         """Wait up to timeout seconds for a rate limit token."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if self.acquire():
                 return True
             time.sleep(0.1)
@@ -224,18 +224,22 @@ class RateLimiter:
 
     @property
     def remaining(self) -> int:
-        now = time.time()
+        now = time.monotonic()
         with self._lock:
             active = sum(1 for t in self._calls if now - t < self.period)
         return max(0, self.max_calls - active)
 
     @property
     def stats(self) -> dict:
+        now = time.monotonic()
+        with self._lock:
+            self._calls = [t for t in self._calls if now - t < self.period]
+            usage = len(self._calls)
         return {
             "max_calls": self.max_calls,
             "period_seconds": self.period,
-            "remaining": self.remaining,
-            "current_usage": len(self._calls),
+            "remaining": max(0, self.max_calls - usage),
+            "current_usage": usage,
         }
 
 
@@ -262,16 +266,32 @@ class CrashRecovery:
         import tempfile
         state["_saved_at"] = time.time()
         state["_pid"] = os.getpid()
+        temp_path: str | None = None
+        temp_fd: int | None = None
         try:
             data = json.dumps(state, default=str, indent=2)
             temp_fd, temp_path = tempfile.mkstemp(dir=str(self.sessions_dir), prefix="state_", suffix=".tmp")
-            with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
+            fd_to_open = temp_fd
+            temp_fd = None
+            with os.fdopen(fd_to_open, "w", encoding="utf-8") as f:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temp_path, str(self._state_file))
+            temp_path = None
         except Exception as exc:
             _resilience_log.warning("Failed to save session state: %s", exc)
+        finally:
+            if temp_fd is not None:
+                try:
+                    os.close(temp_fd)
+                except OSError:
+                    pass
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
 
     def recover_state(self) -> dict | None:
         """Try to recover state from last session."""
@@ -333,8 +353,8 @@ class NetworkAware:
         if self._last_check and now - self._last_check < 30:
             return self._is_online
 
-        # Respect ScopeGuard: do not silently dial 8.8.8.8 or resolve google.com
-        # when ScopeGuard is enabled and those hosts are not authorized.
+        # Respect ScopeGuard (fail closed): do not silently dial 8.8.8.8 or resolve
+        # google.com if ScopeGuard blocks them OR if ScopeGuard cannot be consulted.
         try:
             from core.scope_guard import ScopeGuard
             scope = ScopeGuard.get_scope()
@@ -343,8 +363,12 @@ class NetworkAware:
                 self._dns_working = False
                 self._last_check = now
                 return False
-        except Exception:
-            pass
+        except Exception as exc:
+            _resilience_log.warning("ScopeGuard unavailable during network check; failing closed: %s", exc)
+            self._is_online = False
+            self._dns_working = False
+            self._last_check = now
+            return False
 
         try:
             socket.create_connection(("8.8.8.8", 53), timeout=3).close()
@@ -352,13 +376,14 @@ class NetworkAware:
         except (TimeoutError, OSError):
             self._is_online = False
 
-        # DNS check (only if google.com is also permitted)
+        # DNS check (fail closed: only probe if google.com is explicitly permitted)
         try:
             from core.scope_guard import ScopeGuard
             scope = ScopeGuard.get_scope()
             allow_dns = (not scope.enabled) or ScopeGuard.is_in_scope("google.com")
-        except Exception:
-            allow_dns = True
+        except Exception as exc:
+            _resilience_log.warning("ScopeGuard unavailable during DNS check; failing closed: %s", exc)
+            allow_dns = False
 
         if allow_dns:
             try:

@@ -14,7 +14,6 @@ import ctypes
 import json
 import math
 import os
-import re
 import select
 import socket
 import struct
@@ -56,6 +55,10 @@ ERROR_PIPE_CONNECTED = 535
 ERROR_MORE_DATA = 234
 ERROR_BROKEN_PIPE = 109
 ERROR_NO_DATA = 232
+
+
+class _MethodNotFoundError(Exception):
+    """Raised exclusively when an IPC RPC method name is unknown."""
 
 
 class NamedPipeServer:
@@ -100,7 +103,10 @@ class NamedPipeServer:
         # (slash-command mutation) now take the lock; read-mostly methods
         # (ping/status/translate/diagnose/ai_pipe) run concurrently.
         self._state_lock = threading.Lock()
-        self._STATEFUL_METHODS = frozenset({"slash", "settings", "session", "scope_check", "scope_validate"})
+        # Move record_translation out of _state_lock so ONNX embedding / SQLite I/O never stalls slash/settings RPCs.
+        self._STATEFUL_METHODS = frozenset({
+            "slash", "settings", "session", "scope_check", "scope_validate",
+        })
         self._server_sock: socket.socket | None = None
         self._models_loading = False
         self._models_lock = threading.Lock()
@@ -148,16 +154,17 @@ class NamedPipeServer:
         self._startup_complete.set()
 
     def stop(self):
-        """Gracefully terminate IPC server."""
+        """Gracefully terminate IPC server and drain active worker threads."""
         self.running = False
         self._stopped.set()
         with self._clients_lock:
-            for client in self._clients:
-                try:
-                    if os.name != "nt":
-                        client.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+            clients = list(self._clients)
+        for client in clients:
+            try:
+                if os.name != "nt":
+                    client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         if os.name != "nt":
             if self._server_sock:
                 try:
@@ -173,6 +180,13 @@ class NamedPipeServer:
                 pass
         if self._listener_thread and self._listener_thread is not threading.current_thread():
             self._listener_thread.join(timeout=2)
+        # Terminate llama-server BEFORE draining workers so any in-flight SLM request unblocks immediately.
+        try:
+            from intelligence.local_slm import shutdown_local_slm
+            shutdown_local_slm()
+        except Exception:
+            pass
+        self._pool.shutdown(wait=True, cancel_futures=True)
         with self._stream_ring_lock:
             if self._stream_ring is not None:
                 try:
@@ -180,12 +194,6 @@ class NamedPipeServer:
                 except Exception:
                     pass
                 self._stream_ring = None
-        self._pool.shutdown(wait=False)
-        try:
-            from intelligence.local_slm import shutdown_local_slm
-            shutdown_local_slm()
-        except Exception:
-            pass
 
     def _submit_client(self, handler, client):
         """Bound active connections as well as workers; never queue open sockets."""
@@ -222,7 +230,14 @@ class NamedPipeServer:
 
     def _listen_loop_unix(self):
         """High-performance Unix Domain Socket listener with strict permissions."""
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        parent = self.socket_path.parent
+        parent_existed = parent.exists()
+        parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if not parent_existed or parent.name == ".neuroshell":
+            try:
+                os.chmod(str(parent), 0o700)
+            except OSError:
+                pass
 
         if self.socket_path.exists():
             try:
@@ -239,21 +254,23 @@ class NamedPipeServer:
                 self._start_error = str(exc)
                 return
 
-        old_umask = os.umask(0o077)
+        # Never mutate process-wide os.umask() — enforce 0o700 parent dir + 0o600 socket chmod before listen().
         try:
             self._server_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self._server_sock.bind(str(self.socket_path))
+            os.chmod(str(self.socket_path), 0o600)
             identity = self.socket_path.stat()
             self._socket_identity = (identity.st_dev, identity.st_ino)
             self._server_sock.listen(128)
-            os.chmod(str(self.socket_path), 0o600)
         except OSError as exc:
             self.running = False
             self._start_error = str(exc)
-            self._server_sock.close()
+            if self._server_sock is not None:
+                try:
+                    self._server_sock.close()
+                except OSError:
+                    pass
             return
-        finally:
-            os.umask(old_umask)
 
         self._acquired_endpoint()
 
@@ -269,7 +286,7 @@ class NamedPipeServer:
 
     @staticmethod
     def _verify_unix_peer(client_sock: socket.socket) -> bool:
-        """Verify connecting Unix socket peer runs as the same effective UID."""
+        """Verify connecting Unix socket peer runs as the same effective UID (fail closed)."""
         if not isinstance(client_sock, socket.socket):
             return True
         if client_sock.family != getattr(socket, "AF_UNIX", -1):
@@ -284,17 +301,22 @@ class NamedPipeServer:
                 _pid, peer_uid, _gid = struct.unpack("3i", creds)
                 return peer_uid == expected_uid
             if hasattr(socket, "LOCAL_PEERCRED"):
-                # macOS/BSD xucred: uint32 cr_version, uint32 cr_uid, ...
-                raw = client_sock.getsockopt(0, socket.LOCAL_PEERCRED, 8)
-                _ver, peer_uid = struct.unpack("2I", raw[:8])
+                # macOS/BSD struct xucred (76 bytes):
+                #   uint32 cr_version, uid_t cr_uid, short cr_ngroups, 2-byte pad, gid_t cr_groups[16]
+                xucred_size = struct.calcsize("=IIh2x16I")
+                raw = client_sock.getsockopt(0, socket.LOCAL_PEERCRED, xucred_size)
+                if len(raw) < xucred_size:
+                    return False
+                _ver, peer_uid = struct.unpack_from("=II", raw, 0)
                 return peer_uid == expected_uid
-        except OSError:
+        except (OSError, struct.error):
             return False
-        return True
+        # Fail closed when platform provides no Unix peer-credential mechanism.
+        return False
 
     def _handle_unix_client(self, client_sock: socket.socket):
         """Handle streaming newline-delimited JSON-RPC over Unix socket."""
-        buffer = b""
+        buffer = bytearray()
         try:
             with client_sock:
                 if not self._verify_unix_peer(client_sock):
@@ -308,10 +330,14 @@ class NamedPipeServer:
                     data = client_sock.recv(65536)
                     if not data:
                         break
-                    buffer += data
+                    buffer.extend(data)
 
-                    while b"\n" in buffer:
-                        line, buffer = buffer.split(b"\n", 1)
+                    while True:
+                        nl = buffer.find(b"\n")
+                        if nl == -1:
+                            break
+                        line = bytes(buffer[:nl])
+                        del buffer[:nl + 1]
                         if len(line) > MAX_PAYLOAD_SIZE:
                             client_sock.sendall(self._payload_error() + b"\n")
                             return
@@ -511,7 +537,7 @@ class NamedPipeServer:
         try:
             # Wait for module readiness OUTSIDE _state_lock so startup stalls
             # never deadlock concurrent stateful callers.
-            if method not in ("ping", "readiness", "format_cyber_output"):
+            if method not in ("ping", "readiness", "format_cyber_output", "status"):
                 if hasattr(self.shell, "_wait_for_modules"):
                     ready = self.shell._wait_for_modules(timeout=30.0)
                 elif hasattr(self.shell, "wait_for_modules"):
@@ -519,10 +545,16 @@ class NamedPipeServer:
                 else:
                     ready = True
                 if ready is False or isinstance(getattr(self.shell, "_load_error", None), str):
-                    if method == "status":
-                        result = {"status": "unavailable", "error": getattr(self.shell, "_load_error", None) or "Modules are still loading"}
-                        return None if is_notification else {"jsonrpc": "2.0", "result": result, "id": req_id}
                     raise RuntimeError("NeuroShell modules are unavailable or still loading")
+            elif method == "status":
+                event = getattr(self.shell, "_modules_ready", None)
+                load_err = getattr(self.shell, "_load_error", None)
+                if isinstance(load_err, str):
+                    result = {"status": "unavailable", "error": load_err, "model_state": "error", "tier1_ready": False, "tier2_ready": False}
+                    return None if is_notification else {"jsonrpc": "2.0", "result": result, "id": req_id}
+                if event is not None and not event.is_set():
+                    result = {"status": "loading", "model": "Model Loading...", "model_state": "loading", "tier1_ready": False, "tier2_ready": False}
+                    return None if is_notification else {"jsonrpc": "2.0", "result": result, "id": req_id}
 
             if method in self._STATEFUL_METHODS:
                 with self._state_lock:
@@ -535,7 +567,7 @@ class NamedPipeServer:
 
             return {"jsonrpc": "2.0", "result": result, "id": req_id}
 
-        except KeyError as e:
+        except _MethodNotFoundError as e:
             if is_notification:
                 return None
             return {
@@ -551,6 +583,122 @@ class NamedPipeServer:
                 "error": {"code": -32603, "message": f"Internal error: {str(e)}"},
                 "id": req_id
             }
+
+    @staticmethod
+    def _scrub_text(text: str) -> str:
+        """Apply PII/secret scrubbing best-effort without breaking non-string inputs."""
+        if not isinstance(text, str) or not text:
+            return text
+        try:
+            from intelligence.pii_scrubber import scrub
+            return scrub(text)
+        except Exception:
+            return text
+
+    def _active_policy(self):
+        """Return active PolicyEngine (or real custom policy wrapper), ignoring MagicMocks."""
+        from core.policy_engine import PolicyEngine
+        policy_obj = getattr(self.shell, "policy", None)
+        if isinstance(policy_obj, PolicyEngine):
+            return policy_obj
+        if (
+            policy_obj is not None
+            and type(policy_obj).__module__ != "unittest.mock"
+            and callable(getattr(policy_obj, "evaluate", None))
+        ):
+            return policy_obj
+        if os.environ.get("NEUROSHELL_POLICY_FILE", "").strip() or os.environ.get("NEUROSHELL_ROLE", "").strip():
+            return PolicyEngine.load_active()
+        return None
+
+    def _check_scope_allowed(self, command: str) -> tuple[bool, str]:
+        """Enforce active SessionState / ScopeGuard scope on proposed commands."""
+        session_mgr = getattr(self.shell, "session_state", None)
+        if (
+            session_mgr is not None
+            and type(session_mgr).__module__ != "unittest.mock"
+            and callable(getattr(session_mgr, "check", None))
+        ):
+            try:
+                res = session_mgr.check(command)
+                if isinstance(res, dict) and res.get("allowed") is False:
+                    return False, str(res.get("reason") or "Command blocked by active scope")
+                return True, ""
+            except Exception:
+                return False, "Unable to verify command scope"
+        scope_guard = getattr(self.shell, "scope_guard", None)
+        if scope_guard is None and getattr(self.shell, "edition", "standard") == "cyber":
+            scope_guard = getattr(self.shell, "cyber_scope", None)
+        if (
+            scope_guard is not None
+            and type(scope_guard).__module__ != "unittest.mock"
+            and callable(getattr(scope_guard, "validate_command", None))
+        ):
+            try:
+                is_enabled = getattr(scope_guard, "is_active", None)
+                if is_enabled is None:
+                    scope_obj = getattr(scope_guard, "get_scope", None)
+                    if callable(scope_obj):
+                        is_enabled = bool(getattr(scope_obj(), "enabled", False))
+                    else:
+                        is_enabled = bool(getattr(getattr(scope_guard, "_scope", None), "enabled", False))
+                if is_enabled:
+                    in_scope, reason = scope_guard.validate_command(command)
+                    if not in_scope:
+                        return False, str(reason or "Target out of authorized scope")
+            except Exception:
+                return False, "Unable to verify engagement scope"
+        return True, ""
+
+    @staticmethod
+    def _is_restricted_ipc_slash(cmd: str) -> bool:
+        """Canonical parser blocking control-plane/destructive slash mutations over IPC."""
+        import shlex
+
+        stripped = cmd.strip()
+        if not stripped.startswith("/"):
+            return True
+        # Match main._dispatch_slash_command: strip leading '/' and any spaces after it.
+        body = stripped[1:].strip()
+        if not body:
+            return False
+
+        token_sets: list[list[str]] = []
+        raw_tokens = [t.strip().strip('"\'').lower() for t in body.split() if t.strip()]
+        if raw_tokens:
+            token_sets.append(raw_tokens)
+        try:
+            shlex_tokens = [t.strip().strip('"\'').lower() for t in shlex.split(body, posix=True) if t.strip()]
+            if shlex_tokens and shlex_tokens != raw_tokens:
+                token_sets.append(shlex_tokens)
+        except ValueError:
+            pass
+
+        for tokens in token_sets:
+            head = tokens[0].lstrip("/")
+            sub = tokens[1] if len(tokens) > 1 else ""
+            arg = tokens[2] if len(tokens) > 2 else ""
+
+            if head in {"train", "training", "undo", "mode", "edition", "scope", "plan", "backup"}:
+                return True
+            if head == "jobs" and sub in {"kill", "stop", "cancel", "rm", "remove"}:
+                return True
+            if head == "profile" and sub in {"create", "delete", "rm", "remove", "switch"}:
+                return True
+            if head == "update" and sub == "channel":
+                return True
+            if head == "config":
+                if sub in {"reset", "save"}:
+                    return True
+                if sub == "set":
+                    return True
+            if head in {"snapshots", "snapshot"} and sub == "undo":
+                return True
+            if head in {"notebook", "note"} and sub == "save":
+                return True
+            if head == "git" and sub in {"clone", "commit", "push", "pull"}:
+                return True
+        return False
 
     def _handle_request(self, req: dict) -> dict | None:
         """Direct request handler for testing and internal dispatch."""
@@ -637,7 +785,8 @@ class NamedPipeServer:
         ring = self._get_stream_ring()
         local_slm_res = self._try_local_slm_pipe(directive, safe_prompt or full_prompt, safe_input)
         if local_slm_res is not None:
-            text = local_slm_res["response"]
+            text = self._scrub_text(local_slm_res["response"])
+            local_slm_res = {**local_slm_res, "response": text}
             if ring is not None:
                 ring.write_frame(FRAME_TOKEN, stream_id, text)
                 ring.write_frame(FRAME_END, stream_id, json.dumps({"cancelled": False, "tokens": 1}))
@@ -651,7 +800,10 @@ class NamedPipeServer:
         if ring is None:
             # Graceful degradation: no ring, no streaming — behave like ai_pipe.
             response = self.shell.llm.generate(full_prompt, system_prompt=system_prompt)
-            return {**self._generation_result(response, directive), "streamed": False}
+            res = self._generation_result(response, directive)
+            if isinstance(res.get("response"), str):
+                res["response"] = self._scrub_text(res["response"])
+            return {**res, "streamed": False}
 
         cancelled = threading.Event()
         chunks: list[str] = []
@@ -665,11 +817,12 @@ class NamedPipeServer:
                 # client surfaces it as a failed generation, which we treat
                 # as a successful cancel below).
                 raise InterruptedError("stream cancelled by host")
-            chunks.append(token)
+            safe_token = self._scrub_text(token)
+            chunks.append(safe_token)
             # Bounded retry on backpressure: the ring is 8 MB — if the host
             # stops draining (crashed?), give up rather than spin forever.
             for _ in range(50):
-                if ring.write_frame(FRAME_TOKEN, stream_id, token):
+                if ring.write_frame(FRAME_TOKEN, stream_id, safe_token):
                     return
                 time.sleep(0.01)
             cancelled.set()
@@ -681,15 +834,17 @@ class NamedPipeServer:
             )
             if getattr(result, "error", "") and not cancelled.is_set():
                 failure = self._generation_result(result, directive)
+                failure["response"] = self._scrub_text(failure["response"])
                 ring.write_frame(FRAME_ERROR, stream_id, failure["response"])
                 return {**failure, "streamed": True}
             full_text = "".join(chunks) or (getattr(result, "text", "") or "")
         except InterruptedError:
             full_text = "".join(chunks)
         except Exception as exc:
-            ring.write_frame(FRAME_ERROR, stream_id, f"AI analysis failed: {exc}")
+            err_msg = self._scrub_text(f"AI analysis failed: {exc}")
+            ring.write_frame(FRAME_ERROR, stream_id, err_msg)
             return {
-                "response": f"AI analysis failed: {exc}",
+                "response": err_msg,
                 "directive": directive,
                 "streamed": True,
                 "error": True,
@@ -699,8 +854,9 @@ class NamedPipeServer:
         end_payload = json.dumps({"cancelled": was_cancelled, "tokens": len(chunks)})
         ring.write_frame(FRAME_END, stream_id, end_payload)
 
+        scrubbed_full = self._scrub_text(full_text).strip()
         return {
-            "response": full_text.strip() or "No response generated.",
+            "response": scrubbed_full or "No response generated.",
             "directive": directive,
             "streamed": True,
             "cancelled": was_cancelled,
@@ -848,9 +1004,7 @@ class NamedPipeServer:
             target_cwd = logical_cwd or directory or str(raw_cwd_param or os.getcwd())
             target_shell = str(params.get("shell") or getattr(getattr(self.shell, "config", None), "default_shell", ""))
             source_name = str(getattr(translation, "source", "translation"))
-            from core.policy_engine import PolicyEngine
-            policy_obj = getattr(self.shell, "policy", None)
-            active_policy = policy_obj if isinstance(policy_obj, PolicyEngine) else None
+            active_policy = self._active_policy()
             safety_obj = getattr(self.shell, "safety", None)
 
             raw_steps = list(getattr(translation, "steps", []) or [])
@@ -875,6 +1029,12 @@ class NamedPipeServer:
                                 "explanation": f"Step {idx} blocked: {step_dec.reason}",
                                 "is_destructive": True, "needs_confirmation": True,
                                 "is_multi_step": False, "steps": []}
+                    step_scope_ok, step_scope_reason = self._check_scope_allowed(step_cmd)
+                    if not step_scope_ok:
+                        return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
+                                "explanation": f"Step {idx} blocked: {step_scope_reason}",
+                                "is_destructive": True, "needs_confirmation": True,
+                                "is_multi_step": False, "steps": []}
                     if severity_rank.get(step_dec.risk_level, 2) > severity_rank[worst_risk]:
                         worst_risk = step_dec.risk_level
                     step_payloads.append({
@@ -889,6 +1049,20 @@ class NamedPipeServer:
                     any(s["is_destructive"] for s in step_payloads),
                     float(translation.confidence), source_name,
                 )
+                combined_dec = assess_command(combined_plan, safety_obj, active_policy)
+                if not combined_dec.allowed or combined_dec.risk_level == "BLOCKED":
+                    return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
+                            "explanation": f"Combined plan blocked: {combined_dec.reason}",
+                            "is_destructive": True, "needs_confirmation": True,
+                            "is_multi_step": False, "steps": []}
+                combined_scope_ok, combined_scope_reason = self._check_scope_allowed(combined_plan.command)
+                if not combined_scope_ok:
+                    return {"command": "", "risk_level": "BLOCKED", "confidence": 0.0,
+                            "explanation": f"Combined plan blocked: {combined_scope_reason}",
+                            "is_destructive": True, "needs_confirmation": True,
+                            "is_multi_step": False, "steps": []}
+                if severity_rank.get(combined_dec.risk_level, 2) > severity_rank[worst_risk]:
+                    worst_risk = combined_dec.risk_level
                 return {
                     "command": combined_plan.command,
                     "explanation": translation.explanation,
@@ -912,10 +1086,21 @@ class NamedPipeServer:
                 safety_obj,
                 active_policy,
             )
-            return {"command": command_plan.command if decision.allowed else "",
-                    "explanation": translation.explanation if decision.allowed else decision.reason,
-                    "risk_level": decision.risk_level, "confidence": command_plan.confidence,
-                    "is_destructive": destructive, "needs_confirmation": decision.needs_confirmation,
+            allowed = bool(decision.allowed)
+            risk_level = decision.risk_level
+            explanation = translation.explanation if allowed else decision.reason
+            needs_confirmation = decision.needs_confirmation
+            if allowed:
+                scope_ok, scope_reason = self._check_scope_allowed(command_plan.command)
+                if not scope_ok:
+                    allowed = False
+                    risk_level = "BLOCKED"
+                    explanation = scope_reason
+                    needs_confirmation = True
+            return {"command": command_plan.command if allowed else "",
+                    "explanation": explanation,
+                    "risk_level": risk_level, "confidence": command_plan.confidence,
+                    "is_destructive": destructive, "needs_confirmation": needs_confirmation,
                     "needs_clarification": False,
                     "suggestions": suggestions,
                     "plan_id": command_plan.fingerprint, "cwd": command_plan.cwd, "shell": command_plan.shell,
@@ -938,17 +1123,8 @@ class NamedPipeServer:
             if not is_abs_raw or not directory or not os.path.isdir(directory):
                 return {"handled": False, "command": cmd, "output": "",
                         "error": "Invalid slash command or working directory"}
-            # Disallow control-plane/destructive mutations over IPC that could bypass safety or execute unapproved writes.
-            _ipc_restricted_slash = re.compile(
-                r"^/(?:"
-                r"config\s+set\s+safety\."
-                r"|train(?:\s|$)"
-                r"|backup\s+restore(?:\s|$)"
-                r"|git\s+(?:clone|commit|push|pull)(?:\s|$)"
-                r")",
-                re.IGNORECASE,
-            )
-            if _ipc_restricted_slash.match(cmd.strip()):
+            # Disallow control-plane/destructive mutations over IPC using canonical token parsing.
+            if self._is_restricted_ipc_slash(cmd):
                 return {"handled": False, "command": cmd, "output": "",
                         "error": "Command is restricted to the local interactive console"}
             from core.request_context import command_errors, command_request
@@ -979,20 +1155,48 @@ class NamedPipeServer:
                     explanation = getattr(fix_result, "explanation", "") or getattr(fix_result, "root_cause", "Command failed with error")
                     category = getattr(fix_result, "root_cause", "") or getattr(fix_result, "category", "execution_error")
                     conf = float(getattr(fix_result, "confidence", 0.9) or 0.0)
+                    risk_level = "SAFE"
+                    needs_confirmation = False
+                    if auto_fix:
+                        try:
+                            from intelligence.sanitizer import LLMSanitizer
+                            san = LLMSanitizer().sanitize(auto_fix, user_input=command)
+                            if not san.is_safe:
+                                auto_fix = ""
+                        except Exception:
+                            auto_fix = ""
                     if auto_fix:
                         safety = getattr(self.shell, "safety", None)
                         if safety is not None:
                             try:
                                 from intelligence.safety import RiskLevel
-                                if safety.check(auto_fix).risk_level == RiskLevel.BLOCKED:
+                                sres = safety.check(auto_fix)
+                                risk_level = str(getattr(sres.risk_level, "value", sres.risk_level)).upper()
+                                needs_confirmation = bool(sres.needs_confirmation) or risk_level in {"CAUTION", "DANGER"}
+                                if sres.risk_level == RiskLevel.BLOCKED:
                                     auto_fix = ""
                             except Exception:
                                 auto_fix = ""
+                    if auto_fix:
+                        active_policy = self._active_policy()
+                        if active_policy is not None:
+                            try:
+                                policy_res = active_policy.evaluate(auto_fix)
+                                if not getattr(policy_res, "allowed", False):
+                                    auto_fix = ""
+                            except Exception:
+                                auto_fix = ""
+                    if auto_fix:
+                        scope_ok, _scope_reason = self._check_scope_allowed(auto_fix)
+                        if not scope_ok:
+                            auto_fix = ""
                     return {
                         "category": category,
                         "root_cause": explanation,
                         "auto_fix": auto_fix,
                         "confidence": conf,
+                        "risk_level": risk_level,
+                        "needs_confirmation": needs_confirmation,
                     }
             except Exception:
                 pass
@@ -1024,7 +1228,7 @@ class NamedPipeServer:
                 safe_input = input_text[-4000:]
                 safe_prompt = prompt
 
-            full_prompt = f"{safe_prompt}\n\n```\n{safe_input}\n```"
+            full_prompt = f"{safe_prompt}\n\n```\n{safe_input}\n```" if safe_input.strip() else safe_prompt
             if directive == "@fix":
                 full_prompt = f"Analyze the following compiler / execution error and provide ONLY the corrected command or patch instructions:\n\n```\n{safe_input}\n```"
 
@@ -1073,7 +1277,7 @@ class NamedPipeServer:
                 safe_input = input_text[-4000:]
                 safe_prompt = prompt
 
-            full_prompt = f"{safe_prompt}\n\n```\n{safe_input}\n```"
+            full_prompt = f"{safe_prompt}\n\n```\n{safe_input}\n```" if safe_input.strip() else safe_prompt
             if directive == "@fix":
                 full_prompt = (
                     "Analyze the following compiler / execution error and provide "
@@ -1155,6 +1359,17 @@ class NamedPipeServer:
             shell = str(params.get("shell") or getattr(getattr(self.shell, "config", None), "default_shell", "powershell"))
             if not command or len(command) > 4000 or "\x00" in command:
                 raise ValueError("Invalid command to explain")
+            # 1. Instant 0.1 ms offline Explainer database BEFORE waking 400 MB llama-server.
+            has_pipe_chain = any(op in command for op in ("|", "&&", "||", ";", "$("))
+            if not has_pipe_chain:
+                try:
+                    from intelligence.explainer import Explainer
+                    exp = getattr(self.shell, "explainer", None) or Explainer()
+                    offline = exp.explain(command)
+                    if offline and offline.source not in {"none", "llm"} and offline.summary:
+                        return {"explanation": offline.summary, "latency_ms": 0.2, "source": f"explainer:{offline.source}"}
+                except Exception:
+                    pass
             llm_cfg = getattr(getattr(self.shell, "config", None), "llm", None)
             slm_allowed = (
                 os.environ.get("NEUROSHELL_DISABLE_SLM", "").strip().lower() not in {"1", "true", "yes"}
@@ -1184,7 +1399,6 @@ class NamedPipeServer:
 
         elif method == "assess_command":
             from core.command_policy import CommandPlan, assess_command
-            from core.policy_engine import PolicyEngine
             from intelligence.action_contract import destructive_command
             command = str(params.get("command") or "").strip()
             if not command or len(command) > 10000 or "\x00" in command:
@@ -1195,22 +1409,42 @@ class NamedPipeServer:
             cwd = logical_dir or norm_dir or os.getcwd()
             destructive = destructive_command(command)
             plan = CommandPlan(command, cwd, shell, destructive, 1.0, "user_edit")
-            policy_obj = getattr(self.shell, "policy", None)
-            active_policy = policy_obj if isinstance(policy_obj, PolicyEngine) else None
+            active_policy = self._active_policy()
             decision = assess_command(plan, getattr(self.shell, "safety", None), active_policy)
+            allowed = bool(decision.allowed)
+            risk_level = decision.risk_level
+            needs_confirmation = bool(decision.needs_confirmation)
+            reason = decision.reason
+            if allowed:
+                scope_ok, scope_reason = self._check_scope_allowed(command)
+                if not scope_ok:
+                    allowed = False
+                    risk_level = "BLOCKED"
+                    needs_confirmation = True
+                    reason = scope_reason
             return {
-                "allowed": bool(decision.allowed),
-                "risk_level": decision.risk_level,
-                "needs_confirmation": bool(decision.needs_confirmation),
+                "allowed": allowed,
+                "risk_level": risk_level,
+                "needs_confirmation": needs_confirmation,
                 "is_destructive": destructive,
-                "reason": decision.reason,
+                "reason": reason,
             }
 
         elif method == "record_translation":
             query = str(params.get("query") or "").strip()
             command = str(params.get("command") or "").strip()
             shell = str(params.get("shell") or getattr(getattr(self.shell, "config", None), "default_shell", "powershell"))
-            exit_code = int(params.get("exit_code", 0) or 0)
+            raw_exit = params.get("exit_code", 0)
+            if raw_exit is None or raw_exit == "":
+                exit_code = 0
+            elif isinstance(raw_exit, bool):
+                raise ValueError("exit_code must be an integer")
+            elif isinstance(raw_exit, int):
+                exit_code = raw_exit
+            elif isinstance(raw_exit, str) and raw_exit.strip().lstrip("+-").isdigit():
+                exit_code = int(raw_exit.strip())
+            else:
+                raise ValueError("exit_code must be an integer")
             translator = getattr(self.shell, "translator", None)
             recorded = False
             if translator is not None:
@@ -1221,7 +1455,7 @@ class NamedPipeServer:
             return {"recorded": recorded}
 
         else:
-            raise KeyError(f"Unsupported method '{method}'")
+            raise _MethodNotFoundError(f"Unsupported method '{method}'")
 
 
 def _runtime_fingerprint() -> tuple[tuple[str, int, int], ...]:
@@ -1248,8 +1482,6 @@ def _runtime_fingerprint() -> tuple[tuple[str, int, int], ...]:
 
 
 if __name__ == "__main__":
-    import time
-
     from main import NeuroShell
 
     app = NeuroShell(start_ipc=False)

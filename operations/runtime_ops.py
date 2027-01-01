@@ -83,19 +83,43 @@ class RuntimeSLOMonitor:
         return alerts
 
 
+_SHELL_META_CHARS = frozenset(";&|`$<>()\r\n\x00")
+
+
 def run_local_command(cmd: str, timeout_s: int = 30) -> str:
-    """Execute a local shell command safely and return output."""
+    """Execute a validated single local command without a shell and return output."""
+    import shlex
     import subprocess
     import sys
 
+    cleaned = (cmd or "").strip()
+    if not cleaned:
+        return "Refused to execute empty command."
+    if any(ch in _SHELL_META_CHARS for ch in cleaned):
+        return f"Refused to execute command with shell metacharacters: '{cleaned}'"
+
     # Cross-platform normalization for tree command
-    if cmd.strip().lower() == "tree /f" and sys.platform != "win32":
-        cmd = "tree"
+    if cleaned.lower() == "tree /f" and sys.platform != "win32":
+        cleaned = "tree"
+
+    try:
+        argv = shlex.split(cleaned, posix=(sys.platform != "win32"))
+    except ValueError as e:
+        return f"Failed to parse command '{cleaned}': {e}"
+
+    if not argv:
+        return "Refused to execute empty command."
+
+    try:
+        from core.scope_client import require_scope
+        require_scope("unconfined", "runtime_ops.run_local_command")
+    except Exception as e:
+        return f"Refused to execute command '{cleaned}': {e}"
 
     try:
         res = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
+            shell=False,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -104,5 +128,5 @@ def run_local_command(cmd: str, timeout_s: int = 30) -> str:
         )
         return res.stdout if res.returncode == 0 else (res.stderr or f"Exit code {res.returncode}")
     except Exception as e:
-        return f"Failed to execute command '{cmd}': {e}"
+        return f"Failed to execute command '{cleaned}': {e}"
 

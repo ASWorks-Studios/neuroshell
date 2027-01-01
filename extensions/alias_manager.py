@@ -39,8 +39,8 @@ class AliasManager:
 
     # Built-in default aliases
     DEFAULTS = {
-        "ll": "ls -la",
-        "la": "ls -A",
+        "ll": "dir" if os.name == "nt" else "ls -la",
+        "la": "dir /a" if os.name == "nt" else "ls -A",
         "gs": "git status",
         "gp": "git push",
         "gl": "git log --oneline -10",
@@ -49,7 +49,7 @@ class AliasManager:
         "gc": "git commit -m",
         "gco": "git checkout",
         "gb": "git branch",
-        "cls": "clear",
+        "cls": "cls" if os.name == "nt" else "clear",
         "py": "python",
         "py3": "python3",
         "ipy": "ipython",

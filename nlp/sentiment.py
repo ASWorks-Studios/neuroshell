@@ -6,6 +6,7 @@ Adaptive responses, success celebration, learning mode detection,
 session tracking with decay, and proactive intervention.
 """
 
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -97,6 +98,11 @@ class SentimentDetector:
             self._vader = SentimentIntensityAnalyzer()
             return True
         except Exception:
+            if any(
+                os.environ.get(var, "").strip().lower() in {"1", "true", "yes", "on"}
+                for var in ("NEUROSHELL_AIRGAP", "NEUROSHELL_OFFLINE")
+            ):
+                return False
             try:
                 import nltk
                 nltk.download("vader_lexicon", quiet=True)
@@ -153,8 +159,8 @@ class SentimentDetector:
                 suggestion="I'll prioritize speed. Here's the fastest approach.",
             )
 
-        # Check frustration
-        frustration = self._check_frustration(text_lower)
+        # Check frustration (pass original text to detect ALL-CAPS shouting before lowercasing)
+        frustration = self._check_frustration(text_lower, original_text=text.strip())
         if frustration > 0.5:
             suggestion = self._frustration_suggestion()
             return SentimentResult(
@@ -235,9 +241,10 @@ class SentimentDetector:
 
     # ── Detectors ─────────────────────────────────────────
 
-    def _check_frustration(self, text: str) -> float:
+    def _check_frustration(self, text: str, original_text: str | None = None) -> float:
         score = 0.0
-        words = set(text.split())
+        lowered = text.lower()
+        words = set(lowered.split())
         matches = words & self.FRUSTRATION_WORDS
         score += len(matches) * 0.2
 
@@ -254,8 +261,9 @@ class SentimentDetector:
             if len(set(last_3)) == 1:
                 score += 0.4
 
-        score += text.count("!") * 0.1
-        if text.isupper() and len(text) > 3:
+        raw_for_caps = original_text if original_text is not None else text
+        score += raw_for_caps.count("!") * 0.1
+        if raw_for_caps.isupper() and len(raw_for_caps) > 3:
             score += 0.3
 
         return min(1.0, score)

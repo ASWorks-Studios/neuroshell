@@ -130,8 +130,32 @@ def _clean_segment(text: str, limit: int = 48) -> str:
     return cleaned[:limit]
 
 
+def _resolve_git_dir(start: Path) -> Path | None:
+    """Walk parent directories and resolve `.git` directories or worktree/submodule files."""
+    for root in (start, *start.parents):
+        dot_git = root / ".git"
+        if dot_git.is_dir():
+            return dot_git
+        if dot_git.is_file():
+            try:
+                raw = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw.lower().startswith("gitdir:"):
+                    gd = raw.split(":", 1)[1].strip()
+                    gd_path = Path(gd)
+                    if not gd_path.is_absolute():
+                        gd_path = (root / gd_path).resolve()
+                    if gd_path.is_dir():
+                        return gd_path
+            except OSError:
+                pass
+    return None
+
+
 def _read_git_branch(cwd_path: Path) -> str:
-    head_path = cwd_path / ".git" / "HEAD"
+    git_dir = _resolve_git_dir(cwd_path)
+    if git_dir is None:
+        return ""
+    head_path = git_dir / "HEAD"
     try:
         if head_path.is_file():
             raw = head_path.read_text(encoding="utf-8", errors="ignore").strip()

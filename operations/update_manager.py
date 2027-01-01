@@ -63,13 +63,37 @@ class UpdateManager:
         return out
 
     def validate_manifest_integrity(self, manifest: dict) -> dict:
+        artifacts = manifest.get("artifacts", [])
+        if not isinstance(artifacts, list) or not artifacts:
+            return {"ok": False, "reason": "no_artifacts", "checked": 0}
+        release_root = self.release_dir.resolve()
         checked = 0
-        for row in manifest.get("artifacts", []):
-            path = Path(row.get("path", ""))
-            expected = row.get("sha256", "")
-            if not path.exists():
+        for row in artifacts:
+            if not isinstance(row, dict):
+                return {"ok": False, "reason": "invalid_artifact_entry", "checked": checked}
+            raw_path = row.get("path", "")
+            if not raw_path:
                 return {"ok": False, "reason": "artifact_missing", "checked": checked}
-            observed = self.sha256_file(path)
+            path = Path(raw_path)
+            if not path.is_absolute():
+                path = self.release_dir / path
+            try:
+                resolved = path.resolve()
+            except OSError:
+                return {"ok": False, "reason": "artifact_invalid_path", "checked": checked}
+            if not resolved.is_relative_to(release_root):
+                return {"ok": False, "reason": "artifact_outside_release_dir", "checked": checked}
+            expected = row.get("sha256", "")
+            if not resolved.exists() or not resolved.is_file():
+                return {"ok": False, "reason": "artifact_missing", "checked": checked}
+            if "size_bytes" in row:
+                try:
+                    expected_size = int(row["size_bytes"])
+                except (TypeError, ValueError):
+                    return {"ok": False, "reason": "artifact_size_mismatch", "checked": checked}
+                if resolved.stat().st_size != expected_size:
+                    return {"ok": False, "reason": "artifact_size_mismatch", "checked": checked}
+            observed = self.sha256_file(resolved)
             if observed != expected:
                 return {"ok": False, "reason": "artifact_hash_mismatch", "checked": checked}
             checked += 1
@@ -94,7 +118,10 @@ class UpdateManager:
             str(sig),
             str(target),
         ]
-        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+        except FileNotFoundError as exc:
+            raise RuntimeError("openssl binary not found on PATH; cannot sign manifest") from exc
         return sig
 
     def verify_manifest_signature(
@@ -119,7 +146,10 @@ class UpdateManager:
             str(sig),
             str(target),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True)
+        except FileNotFoundError:
+            return False
         return result.returncode == 0
 
     @staticmethod

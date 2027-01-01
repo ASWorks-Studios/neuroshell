@@ -34,11 +34,15 @@ v5.10 (ABI v3, Phase 2 — token streaming):
 
 from __future__ import annotations
 
+import logging
 import os
+import stat
 import struct
 import sys
 import threading
 from typing import Any
+
+_shm_log = logging.getLogger("neuroshell.shm_bridge")
 
 SHM_RING_CAPACITY = 8 * 1024 * 1024  # 8 MB — must match C++ host
 SHM_MAGIC = 0x4E455552  # "NEUR"
@@ -69,45 +73,142 @@ class SHMClientBridge:
     stream ring instead.
     """
 
+    # Class defaults allow __new__-constructed test fixtures to operate safely.
+    _buf: Any = None
+    _posix_shm: Any = None
+    _win_map_handle: Any = None
+    _is_connected: bool = False
+    _write_lock: threading.Lock | None = None
+    _overflow_count: int = 0
+    _desync_count: int = 0
+
     def __init__(self, stream: bool = False):
         self._buf = None
         self._posix_shm: Any = None
+        self._win_map_handle: Any = None
         self._is_connected = False
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._overflow_count = 0
+        self._desync_count = 0
         self._win_name = SHM_STREAM_WIN_NAME if stream else SHM_WIN_NAME
         self._posix_name = SHM_STREAM_POSIX_NAME if stream else SHM_POSIX_NAME
         self._connect()
 
+    def _get_write_lock(self) -> threading.Lock:
+        lock = self._write_lock
+        if lock is None:
+            lock = self._lock
+        return lock
+
     # ── Connection ────────────────────────────────────────────
+
+    def _open_windows_mapping(self, total: int):
+        """Attach to an existing owner-verified mapping, or create one with owner-only DACL."""
+        import ctypes
+        import mmap
+        from ctypes import wintypes
+
+        from core import windows_pipe as wp
+
+        FILE_MAP_ALL_ACCESS = 0x000F001F
+        READ_CONTROL = 0x00020000
+        PAGE_READWRITE = 0x04
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        kernel32 = wp.kernel32
+        kernel32.OpenFileMappingW.restype = wintypes.HANDLE
+        kernel32.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateFileMappingW.restype = wintypes.HANDLE
+        kernel32.CreateFileMappingW.argtypes = [
+            wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+            wintypes.DWORD, wintypes.DWORD, wintypes.LPCWSTR,
+        ]
+
+        # 1. Try opening an existing host-created section and verify owner SID.
+        handle = kernel32.OpenFileMappingW(FILE_MAP_ALL_ACCESS | READ_CONTROL, False, self._win_name)
+        if handle:
+            try:
+                wp.verify_handle_owner(handle)
+            except Exception:
+                kernel32.CloseHandle(handle)
+                raise
+            self._win_map_handle = handle
+            return mmap.mmap(-1, total, tagname=self._win_name)
+
+        # 2. If absent, create with an explicit owner-only SECURITY_ATTRIBUTES DACL.
+        sa, sd = wp.create_owner_only_security_attributes()
+        try:
+            hi = (total >> 32) & 0xFFFFFFFF
+            lo = total & 0xFFFFFFFF
+            handle = kernel32.CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                ctypes.byref(sa),
+                PAGE_READWRITE,
+                hi,
+                lo,
+                self._win_name,
+            )
+            if not handle:
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            wp.free_security_descriptor(sd)
+
+        try:
+            wp.verify_handle_owner(handle)
+        except Exception:
+            kernel32.CloseHandle(handle)
+            raise
+        self._win_map_handle = handle
+        return mmap.mmap(-1, total, tagname=self._win_name)
+
+    def _open_posix_mapping(self, total: int):
+        """Open /dev/shm safely with O_NOFOLLOW + fstat owner/mode/size verification."""
+        import mmap
+
+        path = "/dev/shm" + self._posix_name
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            # macOS / BSD POSIX shm_open fallback via stdlib multiprocessing.shared_memory
+            from multiprocessing import shared_memory
+            shm_name = self._posix_name.lstrip("/")
+            self._posix_shm = shared_memory.SharedMemory(name=shm_name, create=False)
+            if self._posix_shm.size < total:
+                raise ValueError(f"POSIX SHM {shm_name!r} too small: {self._posix_shm.size} < {total}")
+            return self._posix_shm.buf
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"SHM path {path!r} is not a regular file")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise PermissionError(f"SHM path {path!r} owned by uid {st.st_uid}, expected {os.getuid()}")
+            if (st.st_mode & 0o077) != 0:
+                raise PermissionError(f"SHM path {path!r} has insecure permissions {oct(st.st_mode & 0o777)}")
+            if st.st_size < total:
+                raise ValueError(f"SHM path {path!r} size {st.st_size} < expected {total}")
+            return mmap.mmap(fd, total)
+        finally:
+            os.close(fd)
 
     def _connect(self) -> None:
         total = SHM_HEADER_SIZE + SHM_RING_CAPACITY
         self._posix_shm = None
+        self._win_map_handle = None
         try:
-            import mmap
-
             if sys.platform == "win32":
-                self._buf = mmap.mmap(-1, total, tagname=self._win_name)
+                self._buf = self._open_windows_mapping(total)
             else:
-                path = "/dev/shm" + self._posix_name
-                if os.path.exists(path):
-                    fd = os.open(path, os.O_RDWR)
-                    try:
-                        self._buf = mmap.mmap(fd, total)
-                    finally:
-                        os.close(fd)
-                else:
-                    # macOS / BSD POSIX shm_open fallback via stdlib multiprocessing.shared_memory
-                    from multiprocessing import shared_memory
-                    shm_name = self._posix_name.lstrip("/")
-                    self._posix_shm = shared_memory.SharedMemory(name=shm_name, create=False)
-                    self._buf = self._posix_shm.buf
+                self._buf = self._open_posix_mapping(total)
 
             if not self._validate_header():
                 self.close()
                 return
             self._is_connected = True
-        except Exception:
+        except Exception as exc:
+            _shm_log.debug("SHM connect failed for %s: %s", self._win_name if sys.platform == "win32" else self._posix_name, exc)
             self._is_connected = False
             self.close()
 
@@ -148,32 +249,43 @@ class SHMClientBridge:
 
     # ── Public API ────────────────────────────────────────────
 
+    def _write_raw(self, data: bytes) -> bool:
+        """Producer write honoring SPSC cursor ownership (never mutates read_cursor)."""
+        data_len = len(data)
+        if data_len + 4 > SHM_RING_CAPACITY // 2:
+            return False
+
+        with self._get_write_lock():
+            if not self._is_connected or self._buf is None:
+                return False
+            write_cursor, read_cursor = self._get_cursors()
+            if write_cursor < read_cursor:
+                # SPSC invariant violation (reader ahead of writer): never write _OFF_READ from producer.
+                self._desync_count += 1
+                _shm_log.warning(
+                    "SHM producer detected cursor desync (write=%d < read=%d); refusing write.",
+                    write_cursor,
+                    read_cursor,
+                )
+                return False
+            if (write_cursor - read_cursor) + data_len + 4 > SHM_RING_CAPACITY:
+                self._overflow_count += 1
+                return False  # Ring full — backpressure
+
+            self._ring_write(write_cursor, struct.pack("<I", data_len))
+            self._ring_write(write_cursor + 4, data)
+
+            # Publish: cursor last (matches release semantics on C++ side)
+            struct.pack_into("<Q", self._buf, _OFF_WRITE, write_cursor + 4 + data_len)
+            (seq,) = struct.unpack_from("<I", self._buf, _OFF_SEQ)
+            struct.pack_into("<I", self._buf, _OFF_SEQ, (seq + 1) & 0xFFFFFFFF)
+        return True
+
     def write_message(self, message: str) -> bool:
         if not self._is_connected or self._buf is None:
             return False
-
         try:
-            data = message.encode("utf-8")
-            data_len = len(data)
-            if data_len + 4 > SHM_RING_CAPACITY // 2:
-                return False
-
-            with self._lock:
-                write_cursor, read_cursor = self._get_cursors()
-                if write_cursor < read_cursor:
-                    struct.pack_into("<Q", self._buf, _OFF_READ, write_cursor)
-                    read_cursor = write_cursor
-                if (write_cursor - read_cursor) + data_len + 4 > SHM_RING_CAPACITY:
-                    return False  # Ring full — backpressure
-
-                self._ring_write(write_cursor, struct.pack("<I", data_len))
-                self._ring_write(write_cursor + 4, data)
-
-                # Publish: cursor last (matches release semantics on C++ side)
-                struct.pack_into("<Q", self._buf, _OFF_WRITE, write_cursor + 4 + data_len)
-                (seq,) = struct.unpack_from("<I", self._buf, _OFF_SEQ)
-                struct.pack_into("<I", self._buf, _OFF_SEQ, (seq + 1) & 0xFFFFFFFF)
-            return True
+            return self._write_raw(message.encode("utf-8"))
         except Exception:
             return False
 
@@ -189,7 +301,8 @@ class SHMClientBridge:
 
                 (data_len,) = struct.unpack("<I", self._ring_read(read_cursor, 4))
                 if data_len > SHM_RING_CAPACITY // 2 or read_cursor + 4 + data_len > write_cursor:
-                    # Desync recovery — fast-forward to writer position
+                    # Desync recovery — fast-forward to writer position (consumer owns _OFF_READ)
+                    self._desync_count += 1
                     struct.pack_into("<Q", self._buf, _OFF_READ, write_cursor)
                     return None
 
@@ -211,6 +324,7 @@ class SHMClientBridge:
                     return None
                 (data_len,) = struct.unpack("<I", self._ring_read(read_cursor, 4))
                 if data_len > SHM_RING_CAPACITY // 2 or read_cursor + 4 + data_len > write_cursor:
+                    self._desync_count += 1
                     struct.pack_into("<Q", self._buf, _OFF_READ, write_cursor)
                     return None
                 payload = self._ring_read(read_cursor + 4, data_len)
@@ -230,22 +344,7 @@ class SHMClientBridge:
             return False
         try:
             data = struct.pack("<BI", frame_type, stream_id) + payload.encode("utf-8")
-            data_len = len(data)
-            if data_len + 4 > SHM_RING_CAPACITY // 2:
-                return False
-            with self._lock:
-                write_cursor, read_cursor = self._get_cursors()
-                if write_cursor < read_cursor:
-                    struct.pack_into("<Q", self._buf, _OFF_READ, write_cursor)
-                    read_cursor = write_cursor
-                if (write_cursor - read_cursor) + data_len + 4 > SHM_RING_CAPACITY:
-                    return False  # Ring full — backpressure
-                self._ring_write(write_cursor, struct.pack("<I", data_len))
-                self._ring_write(write_cursor + 4, data)
-                struct.pack_into("<Q", self._buf, _OFF_WRITE, write_cursor + 4 + data_len)
-                (seq,) = struct.unpack_from("<I", self._buf, _OFF_SEQ)
-                struct.pack_into("<I", self._buf, _OFF_SEQ, (seq + 1) & 0xFFFFFFFF)
-            return True
+            return self._write_raw(data)
         except Exception:
             return False
 
@@ -278,19 +377,31 @@ class SHMClientBridge:
             struct.pack_into("<I", self._buf, _OFF_CANCEL, 0)
 
     def close(self) -> None:
-        if self._buf is not None:
+        buf = self._buf
+        self._buf = None
+        if buf is not None:
             try:
-                self._buf.close()
+                if isinstance(buf, memoryview):
+                    buf.release()
+                else:
+                    buf.close()
             except Exception:
                 pass
-            self._buf = None
         posix_shm = self._posix_shm
+        self._posix_shm = None
         if posix_shm is not None:
             try:
                 posix_shm.close()
             except Exception:
                 pass
-            self._posix_shm = None
+        win_handle = self._win_map_handle
+        self._win_map_handle = None
+        if win_handle is not None and sys.platform == "win32":
+            try:
+                from core import windows_pipe as wp
+                wp.kernel32.CloseHandle(win_handle)
+            except Exception:
+                pass
         self._is_connected = False
 
     def __enter__(self):
