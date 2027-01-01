@@ -2,8 +2,8 @@ cask "neuroshell-terminal" do
   version "5.20.0"
 
   on_arm do
-    sha256 "REPLACE_AT_RELEASE"
-    url "https://github.com/ASWorks-Studios/neuroshell/releases/download/v#{version}/NeuroShell-Terminal-#{version}-aarch64.dmg"
+    sha256 "98479e25148381d7afe69d5cdf6e1c383f4f945ef3b57021dcb609032af8594a"
+    url "https://github.com/ASWorks-Studios/neuroshell/releases/download/v#{version}/NeuroShell-Terminal-#{version}-arm64.dmg"
   end
 
   on_intel do

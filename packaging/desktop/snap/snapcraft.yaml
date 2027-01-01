@@ -25,7 +25,7 @@ apps:
 parts:
   neuroshell-terminal:
     plugin: dump
-    source: https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.20.0/NeuroShell-Terminal-5.20.0-amd64.deb
+    source: https://github.com/ASWorks-Studios/neuroshell/releases/download/v5.20.0/NeuroShell-Terminal-5.20.0-linux-x64.deb
     source-type: deb
     stage-packages:
       - libwebkit2gtk-4.1-0

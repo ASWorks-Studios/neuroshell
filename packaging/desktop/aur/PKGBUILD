@@ -16,13 +16,13 @@ optdepends=(
 provides=('neuroshell-terminal')
 conflicts=('neuroshell-terminal')
 options=('!strip')
-source_x86_64=("NeuroShell-Terminal-${pkgver}-amd64.AppImage::https://github.com/ASWorks-Studios/neuroshell/releases/download/v${pkgver}/NeuroShell-Terminal-${pkgver}-amd64.AppImage"
+source_x86_64=("NeuroShell-Terminal-${pkgver}-linux-x64.AppImage::https://github.com/ASWorks-Studios/neuroshell/releases/download/v${pkgver}/NeuroShell-Terminal-${pkgver}-linux-x64.AppImage"
                "dev.neuroshell.terminal.desktop::https://raw.githubusercontent.com/ASWorks-Studios/neuroshell/v${pkgver}/packaging/desktop/linux/dev.neuroshell.terminal.desktop")
-sha256sums_x86_64=('REPLACE_AT_RELEASE'
-                   'REPLACE_AT_RELEASE')
+sha256sums_x86_64=('58e2008fd29f657456ffafeddd7a58ad71e98255cbcfb0a57c88a8fd14af936a'
+                   'ab6fc0a277b25a630d07a556db6434ec9d7ce14f6ba653f98a19d5d383bb71c5')
 
 package() {
-  install -Dm755 "${srcdir}/NeuroShell-Terminal-${pkgver}-amd64.AppImage" "${pkgdir}/opt/neuroshell-terminal/neuroshell-terminal.AppImage"
+  install -Dm755 "${srcdir}/NeuroShell-Terminal-${pkgver}-linux-x64.AppImage" "${pkgdir}/opt/neuroshell-terminal/neuroshell-terminal.AppImage"
   install -dm755 "${pkgdir}/usr/bin"
   ln -s "/opt/neuroshell-terminal/neuroshell-terminal.AppImage" "${pkgdir}/usr/bin/neuroshell-terminal"
   install -Dm644 "${srcdir}/dev.neuroshell.terminal.desktop" "${pkgdir}/usr/share/applications/dev.neuroshell.terminal.desktop"
